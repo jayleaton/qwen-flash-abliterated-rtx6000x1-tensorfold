@@ -32,6 +32,7 @@ repository [README](../README.md) and [RUNBOOK](../RUNBOOK.md), and what is stil
 | `default` | one GPU, `--context 16384 --parallel 16`, `KEPT=device` | the shipped profile: every lane off, gated and soaked, and the reproduction reference; `KEPT=device` pins main's memory layout for that check |
 | `optimised` | `--parallel 12`: `GDN_SPLIT`, `CHUNK_SOLO` 8192, `ATTN_LANES`, `ROLL_BATCH`, `ROUTE_FUSED`, `READOUT_DECODE`, `MOE_RT4`, `KEPT=host` | every one-GPU lever: cold 8K +4.6%, x12 +8% code and +12% chat over `default`, one stream flat; not soaked yet |
 | `agent` | `optimised` less `CHUNK_SOLO` at `--context 262144 --parallel 8`, every stream on one shared K/V page pool, prompt cache 32 GiB in host RAM and on disk ([below](#prompt-states-on-nvme)) | the coding-agent window, where agents stop compacting and mis-quoting `edit` text: short chats cost little, one session can grow to 262,144 tokens; gated and soaked on a GB10 and on a 6000 (RUNBOOK G2-G9) |
+| `fast` | `optimised` plus `HC_SLOT16` | opt-in, not shipped: the prefill levers that change long-prompt tokens, each with default's eval; cold 8K +4.6% over `optimised` on a GB10 ([below](#the-fast-profile)) |
 | `w4a4` | `optimised` plus `--precision checkpoint` | opt-in, not shipped: the routed experts in the pack's own NVFP4 x NVFP4 math; other tokens, its own hash rows; measured on a GB10 only ([below](#the-w4a4-profile)) |
 
 ## Levers and switches
@@ -52,6 +53,7 @@ lever alone.
 | `TF_FLASHNEXT_ROUTE_FUSED` | `optimised` | the NVFP4 plan path never ran on a GPU | no |
 | `TF_FLASHNEXT_READOUT_DECODE` | `optimised` | small decode gain elsewhere | no |
 | `TF_FLASHNEXT_MOE_RT4` | `optimised` | **measured** on one GB10 (`patches/moe-rt4`): the same tokens, 12 decode hashes and the cold 8K and 32K rows; cold 8K +1.4%, 32K +1.4% between two `optimised` arms within 0.1% | on a GB10; not on a 6000 |
+| `TF_FLASHNEXT_HC_SLOT16` | `fast` | **measured** on one GB10 (`patches/hc-slot16`): cold 8K +4.6%, 32K +4.1% over `optimised`; other long-prompt tokens, default's eval ([below](#the-fast-profile)) | on a GB10; not on a 6000 |
 | `TF_FLASHNEXT_KV_PAGES=256`, `_KV_PAGES_ALL=1` | `agent` | **measured** on one GB10: the same tokens as fixed windows, ABBA within 0.3% at the 3% bar, and on one 6000 within 1% ([CAPACITY](docs/CAPACITY.md#one-shared-kv-pool-agent)) | |
 | `TF_FLASHNEXT_KEPT=host` | `optimised`, `agent` | frees VRAM for KV, restores cross PCIe; tokens should not depend on it | no |
 | `TF_FLASHNEXT_KEPT=device` | `default` | main's memory layout, for the reproduction check | n/a (a placement, not a lever) |
@@ -146,6 +148,29 @@ gate w4a4` 12/12, cold 8K and 32K), the same eval (0/50, 0/30, MMLU 83.0%, Human
 the kernel contract on sm_120 (46 checks); but against `optimised` cold 8K is **-12.7%** (7,553 against 8,647 tok/s),
 code x1 +5.6%, chat x1 +9.4%, code x12 -4.9%, chat x12 -3.4%, and on `default`'s 3,072-row passes cold 8K is -38.4%.
 nsys puts the FP4 experts at 326 ms of an 8K prompt against the BF16-row path's 195. Use it on a GB10 only.
+
+## The `fast` profile
+
+`fast` is `optimised` plus the prefill levers whose long-prompt tokens differ from `default`'s. Each joins only after
+an eval against `default` as good as `default`'s own, gated before any timing run. Short prompts keep the 12 recorded
+decode hashes. It is opt-in and not in `ships`.
+
+`TF_FLASHNEXT_HC_SLOT16` (`patches/hc-slot16`) needs `TF_FLASHNEXT_MOE_RT4`. A prompt pass's routed expert rows go to
+the hyper-connection writeback rounded once to bf16, with the shared expert's rows kept in fp32, instead of nine fp32
+slots a row. That halves the bytes the pass writes and reads back there. Decode passes and every path that adds to or
+keeps the MoE output keep the fp32 slots. Unset, the existing kernels' SASS is unchanged on all five served SMs.
+
+Measured on one GB10 (served `--context 65536 --parallel 4`, ABBA, a fresh server a cell, cold prompts, tok/s):
+
+| arm | cold 8K | cold 32K |
+| --- | --- | --- |
+| `optimised` | 2,348 and 2,360 | 2,290 and 2,293 |
+| `optimised` + `HC_SLOT16` | 2,464 and 2,460: **+4.6%** | 2,388 and 2,385: **+4.1%** |
+
+With the switch on, all 12 decode hashes match, 16 copies sent together agree, and the cold rows give one answer each
+(8K `c9224ae8522b`, 32K `b3f8e73c2e55`). The writeback kernel passes the engine's kernel contract (7 writeback
+kernels, gates 1 to 4). Quality against `default`, the recipe's [eval](eval/README.md) with the same flags: refusal
+0/50, over-refusal 0/30, MMLU 85.0%, HumanEval 82.5%, all the same as `default`. Not yet measured on a 6000.
 
 ## Gates
 

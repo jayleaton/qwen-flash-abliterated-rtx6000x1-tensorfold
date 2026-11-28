@@ -88,6 +88,11 @@ class Profiles_(unittest.TestCase):
         for name, row in hashes.expected(table, "w4a4").items():
             self.assertNotEqual(row["greedy"], table["expected"]["*"][name]["greedy"], name)
 
+    def test_the_fast_profile_is_optimised_plus_its_token_changing_prefill_levers(self):
+        rendered = profiles.render(plan(), "fast", {})
+        self.assertEqual(rendered.env, profiles.render(plan(), "optimised", {}).env | {"TF_FLASHNEXT_HC_SLOT16": "1"})
+        self.assertNotIn("fast", manifest.load(ROOT).ships)
+
     def test_the_one_experiment_is_measured_by_its_own_arm(self):
         rendered = profiles.render(plan(), "drafts-greedy", {})
         self.assertEqual(rendered.experiments, {"TF_FLASHNEXT_DRAFTS_GREEDY": "12"})
