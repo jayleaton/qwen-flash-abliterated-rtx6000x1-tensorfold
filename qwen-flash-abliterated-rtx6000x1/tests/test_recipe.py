@@ -72,6 +72,7 @@ class Profiles_(unittest.TestCase):
                 "TF_FLASHNEXT_CHUNK_SOLO": "8192",
                 "TF_FLASHNEXT_GDN_SPLIT": "1",
                 "TF_FLASHNEXT_KEPT": "host",
+                "TF_FLASHNEXT_MOE_RT4": "1",
                 "TF_FLASHNEXT_READOUT_DECODE": "1",
                 "TF_FLASHNEXT_ROLL_BATCH": "1",
                 "TF_FLASHNEXT_ROUTE_FUSED": "1",

@@ -1,0 +1,412 @@
+From 92735babb7683d4053e30ceaa8fd577813f74b96 Mon Sep 17 00:00:00 2001
+From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
+Date: Sat, 28 Nov 2026 17:18:38 +0700
+Subject: [PATCH 1/2] flashnext cuda: TF_FLASHNEXT_MOE_RT4 runs the routed down
+ projection four row tiles a stage
+
+flashnext_moe_rt4.cu adds tf_nvfp4_tile_down_f32_rt4: the prompt pass routed down projection with up to four
+16-row tiles a stage (each weight block read once for 64 rows), a four-stage cp.async pipeline, and fp32 rows
+staged in shared memory for coalesced stores. Each row sums in the order of tf_nvfp4_tile_down_f32, so the bits
+are the same. With TF_FLASHNEXT_MOE_RT4 unset (default 0) the image is not loaded and the served launches are
+unchanged.
+---
+ zig/build/cuda_kernels.zig                    |   1 +
+ zig/kernels/cuda/flashnext_moe_rt4.cu         | 185 ++++++++++++++++++
+ .../contract/flashnext_moe_rt4_records.zig    |  19 ++
+ zig/src/core/contract/registry_joins.zig      |   2 +
+ zig/src/cuda/kernels.zig                      |   1 +
+ .../families/flashnext/cuda_batch_kernels.zig |  24 +++
+ .../families/flashnext/cuda_nvfp4_tile.zig    |  20 ++
+ zig/src/platform/environment.zig              |   1 +
+ zig/tests/cuda/contract_limits.zig            |   1 +
+ 9 files changed, 254 insertions(+)
+ create mode 100644 zig/kernels/cuda/flashnext_moe_rt4.cu
+ create mode 100644 zig/src/core/contract/flashnext_moe_rt4_records.zig
+
+diff --git a/zig/build/cuda_kernels.zig b/zig/build/cuda_kernels.zig
+index 36eef8ec6..c22891e1f 100644
+--- a/zig/build/cuda_kernels.zig
++++ b/zig/build/cuda_kernels.zig
+@@ -65,6 +65,7 @@ pub const kernels = [_]Kernel{
+     .{ .name = "flashnext_train", .flags = &.{"-O3"} },
+     .{ .name = "flashnext_gdn", .flags = &.{ "-O3", "--fmad=false" } }, // qwen4_exp/cuda/gdn.cu chain, one row
+     .{ .name = "flashnext_batch", .flags = &.{ "-O3", "--fmad=false" } }, // ours: Flash Next's batched prompt pass glue
++    .{ .name = "flashnext_moe_rt4", .flags = &.{"-O3"} }, // ours: Flash Next's bit-exact RT=4 coalesced NVFP4 MoE down
+     .{ .name = "flashnext_mtp", .flags = &.{"-O3"} }, // ours: Flash Next's MTP drafts, a row's best score and log-sum-exp
+     .{ .name = "qmm", .flags = &.{"-O3"} }, // cuda/kernels/qmm.py lane matmul, groups of 32
+     .{ .name = "experts_rows", .flags = &.{"-O3"} }, // experts.cu's decode sums over a window or prompt chunk's rows
+diff --git a/zig/kernels/cuda/flashnext_moe_rt4.cu b/zig/kernels/cuda/flashnext_moe_rt4.cu
+new file mode 100644
+index 000000000..f1de7983f
+--- /dev/null
++++ b/zig/kernels/cuda/flashnext_moe_rt4.cu
+@@ -0,0 +1,185 @@
++// TF_FLASHNEXT_MOE_RT4: tf_nvfp4_tile_down_f32 with 4 row tiles a stage and coalesced fp32 stores, the same bits.
++#include <cuda_bf16.h>
++#include <cuda_fp8.h>
++#include <stdint.h>
++
++#include "experts.cuh"
++#include "common/fp_pairs.cuh"
++
++namespace tf_nvfp4_rt4 {
++
++constexpr int BLOCK4 = 36;
++constexpr int XBYTES_PER_TILE = 2 * 32 * 16;
++
++using tf_common::cp4;
++using tf_common::e4m3f;
++using tf_common::fp4pair;
++
++__device__ __forceinline__ void mma0(float (&d)[4], uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3, uint32_t b0, uint32_t b1) {
++    qmm_frag::mma0(d, a0, a1, a2, a3, b0, b1);
++}
++
++struct WStage1 {
++    uint4 w;
++    uint4 s;
++};
++
++template <int RT>
++__device__ __forceinline__ void scompute1(float (&acc)[RT][NTW][4], const WStage1& st, const char* xs, int lane) {
++    uint4 xf[RT][2];
++#pragma unroll
++    for (int r = 0; r < RT; ++r)
++#pragma unroll
++        for (int h = 0; h < 2; ++h) xf[r][h] = *reinterpret_cast<const uint4*>(xs + (r * XBYTES_PER_TILE) + (h * 32 + lane) * 16);
++    constexpr int NF = 2 * NTW;
++    float pp[2][RT][4];
++    float sc[2][2];
++#pragma unroll
++    for (int f = 0; f <= NF; ++f) {
++        if (f < NF) {
++            const int h = (f / NTW) & 1, j = f % NTW;
++            const uint32_t word = comp(st.w, j);
++            const uint32_t b0 = fp4pair(word, 8 * h), b1 = fp4pair(word, 8 * h + 4);
++            const uint32_t sw = comp(st.s, 2 * h + (j >> 1));
++            const int sh = (j & 1) * 16;
++            sc[f & 1][0] = e4m3f((sw >> sh) & 0xFFu);
++            sc[f & 1][1] = e4m3f((sw >> (sh + 8)) & 0xFFu);
++#pragma unroll
++            for (int r = 0; r < RT; ++r) mma0(pp[f & 1][r], xf[r][h].x, xf[r][h].y, xf[r][h].z, xf[r][h].w, b0, b1);
++        }
++        if (f > 0) {
++            const int g = f - 1, j = g % NTW;
++#pragma unroll
++            for (int r = 0; r < RT; ++r) {
++                float (&a)[4] = acc[r][j];
++                a[0] = fmaf(pp[g & 1][r][0], sc[g & 1][0], a[0]);
++                a[1] = fmaf(pp[g & 1][r][1], sc[g & 1][1], a[1]);
++                a[2] = fmaf(pp[g & 1][r][2], sc[g & 1][0], a[2]);
++                a[3] = fmaf(pp[g & 1][r][3], sc[g & 1][1], a[3]);
++            }
++        }
++    }
++}
++
++template <int RT, int S>
++__device__ __forceinline__ void qchunk_down_f32(
++        char* smem, const __nv_bfloat16* __restrict__ X, int x_stride,
++        const uint4* blk, bool active, const float* __restrict__ scale, int e, int KG,
++        const int* __restrict__ members, int first, int cnt, int r0,
++        float* __restrict__ out, int N, int cb, int tid, int lane, int gq, int t, int wp) {
++    constexpr int WARPS = 4, NT = 128;
++    constexpr int CP = (RT * 256 + NT - 1) / NT;
++    constexpr int WSLAB = BLOCK4 * 16, XBYTES = 4 * XBYTES_PER_TILE, STRIDE = XBYTES + WARPS * WSLAB;
++    const __nv_bfloat16* csrc[CP];
++    int cdst[CP];
++    bool cok[CP];
++#pragma unroll
++    for (int i = 0; i < CP; ++i) {
++        const int idx = tid + i * NT, rr = idx >> 4, w = idx & 15;
++        cok[i] = idx < RT * 256 && r0 + rr < cnt;
++        const int pr = cok[i] ? __ldg(members + first + r0 + rr) : 0;
++        csrc[i] = X + static_cast<size_t>(pr) * x_stride + 2 * w;
++        const int lane2 = (rr & 7) * 4 + ((w & 7) >> 1);
++        cdst[i] = (rr >> 4) * XBYTES_PER_TILE + ((w >> 3) * 32 + lane2) * 16 + ((w & 1) * 2 + ((rr >> 3) & 1)) * 4;
++    }
++    auto stage = [&](int g, int slot) {
++        char* base = smem + slot * STRIDE;
++#pragma unroll
++        for (int i = 0; i < CP; ++i)
++            if (cok[i]) cp4(base + cdst[i], csrc[i] + g * 32);
++        if (active) {
++            const uint4* src = blk + static_cast<size_t>(g) * BLOCK4;
++            char* dst = base + XBYTES + wp * WSLAB;
++            cp16(dst + lane * 16, src + lane);
++            if (lane < 4) cp16(dst + (32 + lane) * 16, src + 32 + lane);
++        }
++    };
++    float acc[RT][NTW][4];
++#pragma unroll
++    for (int r = 0; r < RT; ++r)
++#pragma unroll
++        for (int j = 0; j < NTW; ++j) acc[r][j][0] = acc[r][j][1] = acc[r][j][2] = acc[r][j][3] = 0.f;
++#pragma unroll
++    for (int s = 0; s < S - 1; ++s) {
++        if (s < KG) stage(s, s);
++        cp_commit();
++    }
++    for (int g = 0; g < KG; ++g) {
++        cp_wait<S - 2>();
++        __syncthreads();
++        if (g + S - 1 < KG) stage(g + S - 1, (g + S - 1) % S);
++        cp_commit();
++        if (active) {
++            const char* base = smem + (g % S) * STRIDE;
++            const char* wsm = base + XBYTES + wp * WSLAB;
++            WStage1 st;
++            st.w = *reinterpret_cast<const uint4*>(wsm + lane * 16);
++            st.s = *reinterpret_cast<const uint4*>(wsm + (32 + t) * 16);
++            scompute1<RT>(acc, st, base, lane);
++        }
++    }
++    cp_wait<0>();
++    __syncthreads();
++    if (active) {
++        const float gs = __ldg(scale + e);
++        float (*ebuf)[16][32] = reinterpret_cast<float (*)[16][32]>(smem);
++        const int col_base = cb * COLS;
++#pragma unroll
++        for (int r = 0; r < RT; ++r) {
++            const int b = r0 + 16 * r;
++#pragma unroll
++            for (int j = 0; j < NTW; ++j) {
++                ebuf[wp][gq + 0][8 * j + 2 * t + 0] = acc[r][j][0] * gs;
++                ebuf[wp][gq + 0][8 * j + 2 * t + 1] = acc[r][j][1] * gs;
++                ebuf[wp][gq + 8][8 * j + 2 * t + 0] = acc[r][j][2] * gs;
++                ebuf[wp][gq + 8][8 * j + 2 * t + 1] = acc[r][j][3] * gs;
++            }
++            __syncwarp();
++            for (int rr = 0; rr < 16; ++rr) {
++                if (b + rr >= cnt) break;
++                const int pr = __ldg(members + first + b + rr);
++                out[static_cast<size_t>(pr) * N + col_base + lane] = ebuf[wp][rr][lane];
++            }
++            __syncwarp();
++        }
++    }
++    __syncthreads();
++}
++
++}  // namespace tf_nvfp4_rt4
++
++extern "C" __global__ void __launch_bounds__(128) tf_nvfp4_tile_down_f32_rt4(
++        const __nv_bfloat16* __restrict__ X, int x_stride, int, const uint4* __restrict__ W,
++        const float* __restrict__ scale, int KG, int NB, const int* __restrict__ items,
++        const int* __restrict__ counts, const int* __restrict__ members, void* __restrict__ out, int N,
++        float, int skip) {
++    extern __shared__ __align__(16) char smem[];
++    const int tid = threadIdx.x, lane = tid & 31, gq = lane >> 2, t = lane & 3, wp = tid >> 5;
++    const int groups = (NB + 3) / 4;
++    const int units = __ldg(counts) * groups;
++    float* out_f = static_cast<float*>(out);
++    for (int unit = blockIdx.x; unit < units; unit += gridDim.x) {
++        const int it = unit / groups, cg = unit - it * groups;
++        const int e = __ldg(items + 3 * it), first = __ldg(items + 3 * it + 1), cnt = __ldg(items + 3 * it + 2);
++        if (e == skip) continue;
++        const int cb = cg * 4 + wp;
++        const bool active = cb < NB;
++        const uint4* blk = W + (static_cast<size_t>(e) * NB + (active ? cb : 0)) * static_cast<size_t>(KG) * tf_nvfp4_rt4::BLOCK4;
++        for (int r0 = 0; r0 < cnt;) {
++            const int rt = (cnt - r0 + 15) >> 4;
++            if (rt >= 4) {
++                tf_nvfp4_rt4::qchunk_down_f32<4, 4>(smem, X, x_stride, blk, active, scale, e, KG, members, first, cnt, r0, out_f, N, cb, tid, lane, gq, t, wp);
++                r0 += 64;
++            } else if (rt == 3) {
++                tf_nvfp4_rt4::qchunk_down_f32<3, 4>(smem, X, x_stride, blk, active, scale, e, KG, members, first, cnt, r0, out_f, N, cb, tid, lane, gq, t, wp);
++                r0 += 48;
++            } else if (rt >= 2) {
++                tf_nvfp4_rt4::qchunk_down_f32<2, 4>(smem, X, x_stride, blk, active, scale, e, KG, members, first, cnt, r0, out_f, N, cb, tid, lane, gq, t, wp);
++                r0 += 32;
++            } else {
++                tf_nvfp4_rt4::qchunk_down_f32<1, 4>(smem, X, x_stride, blk, active, scale, e, KG, members, first, cnt, r0, out_f, N, cb, tid, lane, gq, t, wp);
++                r0 += 16;
++            }
++        }
++    }
++}
+diff --git a/zig/src/core/contract/flashnext_moe_rt4_records.zig b/zig/src/core/contract/flashnext_moe_rt4_records.zig
+new file mode 100644
+index 000000000..b6e8df948
+--- /dev/null
++++ b/zig/src/core/contract/flashnext_moe_rt4_records.zig
+@@ -0,0 +1,19 @@
++//! Flash Next RT=4 NVFP4 expert down kernel (flashnext_moe_rt4.cu): nvcc 13.0 usage across five SMs.
++const std = @import("std");
++const registry = @import("registry.zig");
++
++pub const smem_rt4: u32 = 4 * (4096 + 4 * 576);
++
++pub const records = [_]registry.CudaRecord{
++    .{ .launch = .{ .name = "flashnext_moe_rt4 tf_nvfp4_tile_down_f32_rt4", .symbol = "tf_nvfp4_tile_down_f32_rt4", .image = "flashnext_moe_rt4", .threads = 128, .dynamic = smem_rt4, .min_sm = 80 }, .usage = .{
++        .{ .regs = 215, .static = 0, .bound = 128 },
++        .{ .regs = 216, .static = 0, .bound = 128 },
++        .{ .regs = 234, .static = 0, .bound = 128 },
++        .{ .regs = 177, .static = 0, .bound = 128 },
++        .{ .regs = 177, .static = 0, .bound = 128 },
++    }, .later_pending = true },
++};
++
++test "Flash Next MoE RT4 down kernel fits every served SM within its register and shared-memory limits" {
++    try std.testing.expectEqual(@as(usize, 0), try registry.checkCuda(std.testing.allocator, &records, false));
++}
+diff --git a/zig/src/core/contract/registry_joins.zig b/zig/src/core/contract/registry_joins.zig
+index 0bf3e772c..626e84270 100644
+--- a/zig/src/core/contract/registry_joins.zig
++++ b/zig/src/core/contract/registry_joins.zig
+@@ -154,6 +154,7 @@ pub const all_cuda = @import("qmmf_prompt_records.zig").records ++
+     @import("gb10_many_records.zig").records ++
+     @import("nvfp4_tile_pending.zig").records ++
+     @import("flashnext_ck_records.zig").records ++
++    @import("flashnext_moe_rt4_records.zig").records ++
+     landed_cuda ++
+     dsv41_pending ++
+     @import("inc4_pending.zig").trees ++
+@@ -168,6 +169,7 @@ pub const dsv41_pending = @import("registry_union.zig").extra(
+ test {
+     _ = @import("mla_cuda_records.zig");
+     _ = @import("flashnext_ck_records.zig");
++    _ = @import("flashnext_moe_rt4_records.zig");
+     _ = @import("inkling2_cuda_records.zig");
+     _ = @import("inkling2_attention_metal_records.zig");
+     _ = @import("inkling2_glue_metal_records.zig");
+diff --git a/zig/src/cuda/kernels.zig b/zig/src/cuda/kernels.zig
+index aa8ba1144..2f2b0c3f9 100644
+--- a/zig/src/cuda/kernels.zig
++++ b/zig/src/cuda/kernels.zig
+@@ -39,6 +39,7 @@ pub const qwen4_projection: []const u8 = if (available) &Blob("fatbin_qwen4_proj
+ pub const gdn: []const u8 = if (available) &Blob("fatbin_gdn").bytes else &.{};
+ pub const flashnext_gdn: []const u8 = if (available) &Blob("fatbin_flashnext_gdn").bytes else &.{};
+ pub const flashnext_batch: []const u8 = if (available) &Blob("fatbin_flashnext_batch").bytes else &.{};
++pub const flashnext_moe_rt4: []const u8 = if (available) &Blob("fatbin_flashnext_moe_rt4").bytes else &.{};
+ pub const flashnext_mtp: []const u8 = if (available) &Blob("fatbin_flashnext_mtp").bytes else &.{};
+ pub const probe: []const u8 = if (available) &Blob("fatbin_probe").bytes else &.{};
+ pub const qmm_group: []const u8 = if (available) &Blob("fatbin_qmm_group").bytes else &.{};
+diff --git a/zig/src/families/flashnext/cuda_batch_kernels.zig b/zig/src/families/flashnext/cuda_batch_kernels.zig
+index c777492a8..564c8615b 100644
+--- a/zig/src/families/flashnext/cuda_batch_kernels.zig
++++ b/zig/src/families/flashnext/cuda_batch_kernels.zig
+@@ -41,12 +41,25 @@ pub const Gdn = struct {
+     }
+ };
+ 
++/// Bit-exact RT=4 coalesced NVFP4 expert down kernel (flashnext_moe_rt4.cu).
++pub const MoeRt4 = struct {
++    down: cuda.Function,
++    resident: usize,
++    pub const shared: u32 = 4 * (4096 + 4 * 576);
++
++    pub fn load(m: cuda.Module, sms: usize) !MoeRt4 {
++        const f = try m.function("tf_nvfp4_tile_down_f32_rt4");
++        return .{ .down = f, .resident = @max(1, try f.occupancy(128, shared)) * sms };
++    }
++};
++
+ /// The prompt pass's kernel forms, each switch read once at load: the pass and the disk key read these.
+ pub const Forms = struct {
+     gdn_fused: bool = true, // TF_FLASHNEXT_GDN_FUSED
+     gdn_chain_tpr: bool = false, // TF_FLASHNEXT_GDN_CHAIN_TPR
+     sms: u32 = 0, // the device's multiprocessors: the fused block's passes split their chains on enough (splitOn)
+     gdn_split: bool = false, // TF_FLASHNEXT_GDN_SPLIT
++    moe_rt4: bool = false, // TF_FLASHNEXT_MOE_RT4
+     hc_fuse: bool = true, // TF_FLASHNEXT_HC_FUSE
+     in_pass: bool = true, // TF_FLASHNEXT_KEEP_INPASS
+     readout_rows: usize = 64, // TF_FLASHNEXT_READOUT_ROWS (maxInt: never)
+@@ -58,6 +71,7 @@ pub const Forms = struct {
+         return .{
+             .gdn_fused = gdn_fused.on(),
+             .gdn_split = gdn_fused.splitWanted(),
++            .moe_rt4 = @import("sys").environment.read(bool, "TF_FLASHNEXT_MOE_RT4", false) catch false,
+             .gdn_chain_tpr = @import("cuda_gdn.zig").chainTpr(),
+             .hc_fuse = @import("cuda_batch_hc.zig").on(),
+             .in_pass = @import("cuda_lanes_snap.zig").keepInPass(),
+@@ -102,6 +116,8 @@ pub const Kernels = struct {
+     /// The DeltaNet kernels for the whole layer's heads and for a rank's half under the head split (gdnSet).
+     gdn: Gdn,
+     gdn_h8: Gdn,
++    moe_rt4_mod: ?cuda.Module = null,
++    moe_rt4: ?MoeRt4 = null,
+     /// TF_FLASHNEXT_KEEP_LATE (whole heads only): the front into a stream's pending-row log, the chain with them.
+     front_log: cuda.Function,
+     chain_late: cuda.Function,
+@@ -168,6 +184,13 @@ pub const Kernels = struct {
+         k.select_lanes = try k.batch.function("fn_qsa_select_lanes");
+         k.gdn = try Gdn.load(k.batch, "");
+         k.gdn_h8 = try Gdn.load(k.batch, "_h8");
++        k.moe_rt4_mod = null;
++        k.moe_rt4 = null;
++        if (k.forms.moe_rt4) {
++            k.moe_rt4_mod = try cuda.Module.load(d, cuda.kernels.flashnext_moe_rt4);
++            errdefer if (k.moe_rt4_mod) |*m| m.unload();
++            k.moe_rt4 = try MoeRt4.load(k.moe_rt4_mod.?, @intCast(sms));
++        }
+         k.front_log = try k.batch.function("fn_gdn_front_log");
+         k.chain_late = try k.batch.function("fn_gdn_rows_late");
+         k.lanes_keep = try k.batch.function("fn_gdn_lanes_keep");
+@@ -212,6 +235,7 @@ pub const Kernels = struct {
+         k.fp8.unload();
+         k.nvfp4.unload();
+         k.native_lane.unload();
++        if (k.moe_rt4_mod) |*m| m.unload();
+         k.batch.unload();
+         k.rows.unload();
+         k.experts.unload();
+diff --git a/zig/src/families/flashnext/cuda_nvfp4_tile.zig b/zig/src/families/flashnext/cuda_nvfp4_tile.zig
+index 3c513a81d..97adbfbbb 100644
+--- a/zig/src/families/flashnext/cuda_nvfp4_tile.zig
++++ b/zig/src/families/flashnext/cuda_nvfp4_tile.zig
+@@ -16,6 +16,26 @@ pub fn size(k: anytype, n: usize) usize {
+ 
+ /// Prompt tiles may select the K32 pipeline; decode calls take the decode form in equal waves; same bits.
+ pub fn run(k: anytype, pt: usize, s: cuda.Stream, epi: cuda.experts.Epi, in: cuda.experts.Rows, l: cuda.experts.Layer, p: cuda.grouped.Plan, out: u64, items: usize, skip: i32) !void {
++    if (pt != 16 and epi == .down_f32 and @hasField(@TypeOf(k.*), "moe_rt4")) if (k.moe_rt4) |rt4| {
++        const n = l.dims;
++        const kk = l.width;
++        if (n == 0 or kk == 0 or n % 32 != 0 or kk % 32 != 0 or in.stride < kk) return error.BadExpertShape;
++        const grid = @min(items * ((n / 32 + 3) / 4), rt4.resident);
++        if (grid == 0) return;
++        var a: cuda.Args = .{};
++        a.add(in.x);
++        a.add(@as(i32, @intCast(in.stride)));
++        a.add(@as(i32, 0));
++        a.add(l.down);
++        a.add(l.down_scale);
++        a.add(@as(i32, @intCast(kk / 32)));
++        a.add(@as(i32, @intCast(n / 32)));
++        for ([_]u64{ p.items, p.counts, p.members, out }) |v| a.add(v);
++        a.add(@as(i32, @intCast(n)));
++        a.add(@as(f32, 0));
++        a.add(skip);
++        return cuda.launch.launch(rt4.down, .{ .grid = .{ .x = @intCast(grid) }, .block = .{ .x = 128 }, .shared = @TypeOf(rt4).shared }, s, &a);
++    };
+     if (pt != 16) if (k.expert_tile) |*tile| if (tile.takes(epi)) return tile.run(s, epi, in, l, p, out, items, skip);
+     const launch = if (pt == 16) &cuda.experts_waves.run else &cuda.experts.Nvfp4Experts.runFact;
+     return launch(&k.nvfp4, s, epi, in, l, p, out, items, skip);
+diff --git a/zig/src/platform/environment.zig b/zig/src/platform/environment.zig
+index 4bbc223a9..009ee5bf8 100644
+--- a/zig/src/platform/environment.zig
++++ b/zig/src/platform/environment.zig
+@@ -308,6 +308,7 @@ const stock_rules = [_]Rule{
+     .{ .name = "TF_FLASHNEXT_BATCH_GDN_WIDE", .scope = .flashnext, .kind = .flag, .forms = "0 or 1 (default 0)" },
+     .{ .name = "TF_FLASHNEXT_GDN_FUSED", .scope = .flashnext, .kind = .flag, .forms = "0 or 1 (default 1)" },
+     .{ .name = "TF_FLASHNEXT_GDN_SPLIT", .scope = .flashnext, .kind = .flag, .forms = "0 or 1 (default 0)" },
++    .{ .name = "TF_FLASHNEXT_MOE_RT4", .scope = .flashnext, .kind = .flag, .forms = "0 or 1 (default 0; 1: bit-exact RT=4 coalesced NVFP4 MoE down)" },
+     .{ .name = "TF_FLASHNEXT_GDN_CHAIN_TPR", .scope = .flashnext, .kind = .flag, .forms = "0 or 1 (default 0)" },
+     .{ .name = "TF_FLASHNEXT_ROUTE_FUSED", .scope = .flashnext, .kind = .flag, .forms = "0 or 1 (default 0)" },
+     .{ .name = "TF_FLASHNEXT_GDN_LANES", .scope = .flashnext, .kind = .flag, .forms = "0 or 1 (default 1)" },
+diff --git a/zig/tests/cuda/contract_limits.zig b/zig/tests/cuda/contract_limits.zig
+index 1d27d4fef..001bb66a7 100644
+--- a/zig/tests/cuda/contract_limits.zig
++++ b/zig/tests/cuda/contract_limits.zig
+@@ -37,6 +37,7 @@ pub fn image(name: []const u8) error{UnknownContractImage}![]const u8 {
+     if (std.mem.eql(u8, name, "mla")) return kk.mla;
+     if (std.mem.eql(u8, name, "h3")) return &h3_image.bytes;
+     if (std.mem.eql(u8, name, "flashnext_hcn")) return kk.flashnext_hcn;
++    if (std.mem.eql(u8, name, "flashnext_moe_rt4")) return kk.flashnext_moe_rt4;
+     if (std.mem.eql(u8, name, "h3_image_decoder")) return &h3_image_decoder.bytes;
+     if (std.mem.eql(u8, name, "h3_image_prompt")) return &h3_image_prompt.bytes;
+     inline for (.{ "qwen4_projection", "qwen4_hc", "qwen4_gdn", "qwen4_ple", "gemma4_ple" }) |n|
+-- 
+2.43.0
+
