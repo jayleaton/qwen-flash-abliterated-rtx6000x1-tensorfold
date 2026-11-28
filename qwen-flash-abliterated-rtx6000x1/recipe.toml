@@ -17,7 +17,7 @@ port = 8090
 rev = "af19cdc4f6d3d5adb718dd9c53508722a575e597"
 testkit = ">=0.1,<1"
 
-# Upstream main plus six series, applied in order: patches/loader reads the shipped pack's ModelOpt config
+# Upstream main plus seven series, applied in order: patches/loader reads the shipped pack's ModelOpt config
 # and fused BF16 MTP experts; patches/tp1 (to 0011) the one-GPU lanes, each series switch off by default
 # except TF_FLASHNEXT_KEPT; patches/re-pin reconciles the two series' own re-pin patches, which were each
 # written against its series alone and do not stack: it carries their union, every row the hash of this
@@ -25,12 +25,13 @@ testkit = ">=0.1,<1"
 # staging permit to one whole state at the served window, so one long prompt reaches --prompt-cache-disk.
 # patches/dynkv puts the engine's own stream on upstream's K/V page pool too under TF_FLASHNEXT_KV_PAGES_ALL,
 # so every stream shares one pool. patches/precision adds --precision checkpoint (the w4a4 profile) and its own
-# re-pin; --precision full, the default, runs as before.
+# re-pin; --precision full, the default, runs as before. patches/moe-rt4 adds TF_FLASHNEXT_MOE_RT4: a prompt pass's
+# routed down projection four row tiles a stage with coalesced fp32 stores, the same bits; unset, nothing loads.
 [engine.cuda]
 repo = "https://github.com/ashhart/TensorFold.git"
 rev = "1a3a10d9194c58decd228ce3084f1ccae885a26a"  # upstream main, 2026-11-26
-tree = "776a50508dca1af3b20d6e32c3e67ba08532f2b5"
-series = ["patches/loader", "patches/tp1:0011", "patches/re-pin", "patches/disk", "patches/dynkv", "patches/precision"]
+tree = "ac54545531287174bba85857115cf3394b77ce29"
+series = ["patches/loader", "patches/tp1:0011", "patches/re-pin", "patches/disk", "patches/dynkv", "patches/precision", "patches/moe-rt4"]
 
 # vars are defaults that the environment overrides (NVCC=... GPU=... recipe prepare).
 # GPU is the -Dgpu target: sm_80, sm_86, sm_89, sm_110, sm_120, sm_121 or spark. CPU is the -Dcpu target: native
@@ -105,7 +106,7 @@ settings = { TF_FLASHNEXT_KEPT = "device" }
 [profile.optimised]
 inherits = "default"
 parallel = 12
-settings = { TF_FLASHNEXT_KEPT = "host", TF_FLASHNEXT_GDN_SPLIT = "1", TF_FLASHNEXT_CHUNK_SOLO = "8192", TF_FLASHNEXT_ATTN_LANES = "1", TF_FLASHNEXT_ROLL_BATCH = "1", TF_FLASHNEXT_ROUTE_FUSED = "1", TF_FLASHNEXT_READOUT_DECODE = "1" }
+settings = { TF_FLASHNEXT_KEPT = "host", TF_FLASHNEXT_GDN_SPLIT = "1", TF_FLASHNEXT_CHUNK_SOLO = "8192", TF_FLASHNEXT_ATTN_LANES = "1", TF_FLASHNEXT_ROLL_BATCH = "1", TF_FLASHNEXT_ROUTE_FUSED = "1", TF_FLASHNEXT_READOUT_DECODE = "1", TF_FLASHNEXT_MOE_RT4 = "1" }
 
 # The long-context agent window: the model's own 262,144 tokens, so coding agents stop compacting their history
 # and mis-quoting edit text. Every stream takes K/V pages of one shared pool as its request needs them
@@ -187,6 +188,13 @@ hardware = ["rtx6000x1"]
 name = "TF_FLASHNEXT_READOUT_DECODE"
 kind = "product"
 reason = "a decode pass's BF16 hyper-connection read-out in two launches for passes under 64 rows; expected, not yet proven exact at TP1"
+doc = "README.md#levers-and-switches"
+hardware = ["rtx6000x1"]
+
+[[switch]]
+name = "TF_FLASHNEXT_MOE_RT4"
+kind = "product"
+reason = "a prompt pass's routed down projection four row tiles a stage with coalesced fp32 stores (patches/moe-rt4): on one GB10 the same tokens (12 decode hashes, cold 8K and 32K rows) and cold 8K +1.4%, 32K +1.4% between two optimised arms within 0.1%; not yet measured on a 6000"
 doc = "README.md#levers-and-switches"
 hardware = ["rtx6000x1"]
 
