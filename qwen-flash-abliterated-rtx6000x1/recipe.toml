@@ -147,11 +147,11 @@ settings = { TF_FLASHNEXT_HC_SLOT16 = "1", TF_FLASHNEXT_GDN_WY = "1", TF_FLASHNE
 
 # Opt-in, not shipped: fast plus --precision checkpoint on the SM120/SM121 TMA warp-specialized and W-resident
 # FP4xFP4 routed MoE kernels (patches/moe-fp4). Short prompts keep w4a4's 12 decode hashes; long prompts use
-# HC_SLOT16 bf16 routed slots (README.md#the-moe-fp4-profile). QSA_TC stays off: moe-fp4 was measured without it.
+# HC_SLOT16 bf16 routed slots (README.md#the-moe-fp4-profile). It keeps fast's QSA_TC: +0.8% at 8K, +1.8% at 32K.
 [profile.moe-fp4]
 inherits = "fast"
 flags = { precision = "checkpoint" }
-settings = { TF_FLASHNEXT_MOE_FP4 = "1", TF_FLASHNEXT_QSA_TC = false }
+settings = { TF_FLASHNEXT_MOE_FP4 = "1" }
 
 # The one lever outside the ship profile: NVFP4 accepts fewer drafts than FP8, so 12 greedy drafts is
 # measured by its own arm before it joins anything.
