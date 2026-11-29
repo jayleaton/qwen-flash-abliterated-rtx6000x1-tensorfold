@@ -1,0 +1,1194 @@
+From 58b9777c3997351db37129c7378d0e2ff4c93086 Mon Sep 17 00:00:00 2001
+From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 16:25:40 +0700
+Subject: [PATCH] flashnext cuda: TF_FLASHNEXT_MOE_FP4 v2 persistent (it,ct)
+ 5-stage down and streaming gather
+
+---
+ zig/kernels/cuda/flashnext_moe_fp4.cu         | 414 ++++++------------
+ zig/kernels/cuda/flashnext_moe_fp4_tma.cuh    | 237 +++++-----
+ .../contract/flashnext_moe_fp4_records.zig    |  23 +-
+ zig/src/cuda/moe_fp4.zig                      |  97 ++--
+ .../families/flashnext/cuda_ck_experts.zig    |   7 +-
+ zig/tests/cuda/contract_moe_fp4.zig           |   9 +-
+ 6 files changed, 295 insertions(+), 492 deletions(-)
+
+diff --git a/zig/kernels/cuda/flashnext_moe_fp4.cu b/zig/kernels/cuda/flashnext_moe_fp4.cu
+index fc714aa32..7d4587e4e 100644
+--- a/zig/kernels/cuda/flashnext_moe_fp4.cu
++++ b/zig/kernels/cuda/flashnext_moe_fp4.cu
+@@ -1,161 +1,11 @@
+-// TF_FLASHNEXT_MOE_FP4: SM120/SM121 TMA warp-specialized & W-resident FP4xFP4 grouped MoE GEMM.
++// TF_FLASHNEXT_MOE_FP4: SM120/SM121 TMA warp-specialized persistent FP4xFP4 grouped MoE GEMM.
+ #include "flashnext_moe_fp4_tma.cuh"
+ 
+ namespace tf_moe_fp4 {
+ 
+ #if defined(__CUDA_ARCH_FEAT_SM120_ALL) || defined(__CUDA_ARCH_FEAT_SM121_ALL)
+ 
+-struct DownWresSmem {
+-    uint2 b[2][MAX_WRES_KG][256];
+-    uint32_t sb[2][MAX_WRES_KG][64];
+-    uint4 a[2][MAX_WRES_KG][BM][2];
+-    uint32_t sa[2][MAX_WRES_KG][BM];
+-    float epi[8][4][32];
+-    uint64_t w_full_mbar;
+-    uint64_t w_empty_mbar;
+-    uint64_t a_full_mbar[2];
+-    uint64_t a_empty_mbar[2];
+-};
+-
+-template <bool Y_BF16>
+-__device__ __forceinline__ void run_down_wres(
+-        const uint4* __restrict__ a_tiled, const uint32_t* __restrict__ sa_tiled,
+-        const uint32_t* __restrict__ w, const uint8_t* __restrict__ ws,
+-        const float* __restrict__ alpha, int K, int N, int E,
+-        const int* __restrict__ exp_first, const int* __restrict__ exp_nitems,
+-        const int* __restrict__ items, const int* __restrict__ members,
+-        void* __restrict__ out) {
+-    extern __shared__ __align__(128) char raw_smem[];
+-    DownWresSmem& sm = *reinterpret_cast<DownWresSmem*>(raw_smem);
+-    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+-    if (tid == 0) {
+-        mbar_init(&sm.w_full_mbar, 1);
+-        mbar_init(&sm.w_empty_mbar, 8);
+-        mbar_init(&sm.a_full_mbar[0], 1);
+-        mbar_init(&sm.a_full_mbar[1], 1);
+-        mbar_init(&sm.a_empty_mbar[0], 8);
+-        mbar_init(&sm.a_empty_mbar[1], 8);
+-        fence_mbar_init();
+-    }
+-    __syncthreads();
+-
+-    const int NB = N / 64, NT = (NB + 1) / 2, KG = K / 64;
+-    const int total_units = E * NT;
+-    const uint32_t w_bytes = static_cast<uint32_t>(KG) * 2048;
+-    const uint32_t ws_bytes = static_cast<uint32_t>(KG) * 256;
+-    const uint32_t a_bytes = static_cast<uint32_t>(KG) * 2048;
+-    const uint32_t sa_bytes = static_cast<uint32_t>(KG) * 256;
+-
+-    if (warp == 8) {
+-        if (lane == 0) {
+-            int w_idx = 0, a_idx = 0;
+-            for (int u = blockIdx.x; u < total_units; u += gridDim.x) {
+-                const int e = u / NT, ct = u - e * NT;
+-                const int n_it = __ldg(exp_nitems + e);
+-                if (n_it == 0) continue;
+-                const int it0 = __ldg(exp_first + e);
+-                if (w_idx > 0) mbar_wait(&sm.w_empty_mbar, (w_idx - 1) & 1);
+-                const size_t t0 = static_cast<size_t>(e) * NB + ct * 2;
+-                const size_t t1 = static_cast<size_t>(e) * NB + min(ct * 2 + 1, NB - 1);
+-                mbar_arrive_expect_tx(&sm.w_full_mbar, 2 * (w_bytes + ws_bytes));
+-                load_1d(&sm.b[0][0][0], reinterpret_cast<const uint8_t*>(w) + t0 * w_bytes, w_bytes, &sm.w_full_mbar);
+-                load_1d(&sm.b[1][0][0], reinterpret_cast<const uint8_t*>(w) + t1 * w_bytes, w_bytes, &sm.w_full_mbar);
+-                load_1d(&sm.sb[0][0][0], ws + t0 * ws_bytes, ws_bytes, &sm.w_full_mbar);
+-                load_1d(&sm.sb[1][0][0], ws + t1 * ws_bytes, ws_bytes, &sm.w_full_mbar);
+-                ++w_idx;
+-                for (int m = 0; m < n_it; ++m) {
+-                    const int it = it0 + m, ab = a_idx & 1;
+-                    if (a_idx >= 2) mbar_wait(&sm.a_empty_mbar[ab], ((a_idx - 2) >> 1) & 1);
+-                    mbar_arrive_expect_tx(&sm.a_full_mbar[ab], a_bytes + sa_bytes);
+-                    load_1d(&sm.a[ab][0][0][0], reinterpret_cast<const uint8_t*>(a_tiled) + static_cast<size_t>(it) * a_bytes, a_bytes, &sm.a_full_mbar[ab]);
+-                    load_1d(&sm.sa[ab][0][0], reinterpret_cast<const uint8_t*>(sa_tiled) + static_cast<size_t>(it) * sa_bytes, sa_bytes, &sm.a_full_mbar[ab]);
+-                    ++a_idx;
+-                }
+-            }
+-        }
+-        return;
+-    }
+-
+-    const int wm = warp >> 2, wn = warp & 3, g = lane >> 2, t = lane & 3;
+-    const int lrow = (lane & 7) + ((lane >> 3) & 1) * 8, lchunk = lane >> 4;
+-    int w_idx = 0, a_idx = 0;
+-    for (int u = blockIdx.x; u < total_units; u += gridDim.x) {
+-        const int e = u / NT, ct = u - e * NT;
+-        const int n_it = __ldg(exp_nitems + e);
+-        if (n_it == 0) continue;
+-        const int it0 = __ldg(exp_first + e);
+-        const float al = __ldg(alpha + e);
+-        const int col_base = ct * BN + wn * 32;
+-        const bool col_ok = col_base < N;
+-        mbar_wait(&sm.w_full_mbar, w_idx & 1);
+-        ++w_idx;
+-        for (int m = 0; m < n_it; ++m) {
+-            const int it = it0 + m, ab = a_idx & 1;
+-            const int first = __ldg(items + 3 * it + 1), cnt = __ldg(items + 3 * it + 2);
+-            mbar_wait(&sm.a_full_mbar[ab], (a_idx >> 1) & 1);
+-            float acc[2][4][4] = {};
+-            if (col_ok) {
+-                for (int kg = 0; kg < KG; ++kg) {
+-                    uint2 b[4];
+-                    uint32_t sb[4];
+-#pragma unroll
+-                    for (int j = 0; j < 4; ++j) {
+-                        const int nt = (wn & 1) * 4 + j;
+-                        b[j] = sm.b[wn >> 1][kg][nt * 32 + lane];
+-                        sb[j] = sm.sb[wn >> 1][kg][nt * 8 + g];
+-                    }
+-#pragma unroll
+-                    for (int i = 0; i < 2; ++i) {
+-                        const int r0 = wm * 32 + i * 16;
+-                        uint32_t a[4];
+-                        const int r = r0 + lrow;
+-                        qmm_frag::ldmatrix4(a, &sm.a[ab][kg][r][mma4::chunk<mma4::A4>(r, lchunk)]);
+-                        const uint32_t sa = sm.sa[ab][kg][r0 + g + (t & 1) * 8];
+-#pragma unroll
+-                        for (int j = 0; j < 4; ++j) mma4::mma_fp4(acc[i][j], a, b[j].x, b[j].y, sa, sb[j]);
+-                    }
+-                }
+-            }
+-            __syncwarp();
+-            if (lane == 0) {
+-                mbar_arrive(&sm.a_empty_mbar[ab]);
+-                if (m + 1 == n_it) mbar_arrive(&sm.w_empty_mbar);
+-            }
+-            ++a_idx;
+-            if (!col_ok) continue;
+-#pragma unroll
+-            for (int i = 0; i < 2; ++i)
+-#pragma unroll
+-                for (int h = 0; h < 2; ++h)
+-#pragma unroll
+-                    for (int hg = 0; hg < 2; ++hg) {
+-                        if ((g >> 2) == hg) {
+-                            const int lr = g & 3;
+-#pragma unroll
+-                            for (int j = 0; j < 4; ++j) {
+-                                sm.epi[warp][lr][j * 8 + 2 * t + 0] = acc[i][j][2 * h + 0] * al;
+-                                sm.epi[warp][lr][j * 8 + 2 * t + 1] = acc[i][j][2 * h + 1] * al;
+-                            }
+-                        }
+-                        __syncwarp();
+-                        const int base_r = wm * 32 + i * 16 + h * 8 + hg * 4;
+-#pragma unroll
+-                        for (int lr = 0; lr < 4; ++lr) {
+-                            const int r = base_r + lr;
+-                            if (r >= cnt) break;
+-                            const size_t dst = static_cast<size_t>(__ldg(members + first + r)) * N + col_base;
+-                            if constexpr (Y_BF16) {
+-                                static_cast<__nv_bfloat16*>(out)[dst + lane] = __float2bfloat16_rn(sm.epi[warp][lr][lane]);
+-                            } else {
+-                                static_cast<float*>(out)[dst + lane] = sm.epi[warp][lr][lane];
+-                            }
+-                        }
+-                        __syncwarp();
+-                    }
+-        }
+-    }
+-}
+-
++template <int STAGES>
+ struct DownStreamSmem {
+     struct Stage {
+         uint4 a[2][BM][2];
+@@ -163,28 +13,30 @@ struct DownStreamSmem {
+         uint2 b[2][2][256];
+         uint32_t sb[2][2][64];
+     };
+-    Stage st[3];
+-    float epi[8][2][32];
+-    uint64_t full_mbar[3];
+-    uint64_t empty_mbar[3];
++    Stage st[STAGES];
++    union {
++        __nv_bfloat16 bf16[8][8][32];
++        float f32[8][4][32];
++    } epi;
++    uint64_t full_mbar[STAGES];
++    uint64_t empty_mbar[STAGES];
+ };
+ 
+-static_assert(sizeof(SwigluSmem<2, 3>) == 43824, "SwigluSmem<2,3> size mismatch");
+-static_assert(sizeof(SwigluSmem<4, 3>) == 85296, "SwigluSmem<4,3> size mismatch");
+-static_assert(sizeof(DownWresSmem) == 96304, "DownWresSmem size mismatch");
+-static_assert(sizeof(DownStreamSmem) == 43568, "DownStreamSmem size mismatch");
++static_assert(sizeof(SwigluSmem<2, 3>) == 46128, "SwigluSmem<2,3> size mismatch");
++static_assert(sizeof(SwigluSmem<4, 3>) == 87600, "SwigluSmem<4,3> size mismatch");
++static_assert(sizeof(DownStreamSmem<5>) == 73296, "DownStreamSmem<5> size mismatch");
++static_assert(sizeof(DownStreamSmem<3>) == 45616, "DownStreamSmem<3> size mismatch");
+ 
+-template <bool Y_BF16>
++// Persistent (it, ct) tile-scheduled warp-specialized down GEMM with vectorized 16B stores.
++template <int STAGES, bool Y_BF16>
+ __device__ __forceinline__ void run_down_stream(
+         const uint4* __restrict__ a_tiled, const uint32_t* __restrict__ sa_tiled,
+         const uint32_t* __restrict__ w, const uint8_t* __restrict__ ws,
+         const float* __restrict__ alpha, int K, int N, int E,
+-        const int* __restrict__ exp_first, const int* __restrict__ exp_nitems,
+-        const int* __restrict__ items, const int* __restrict__ members,
+-        void* __restrict__ out) {
+-    constexpr int STAGES = 3;
++        const int* __restrict__ items, const int* __restrict__ counts, int skip,
++        const int* __restrict__ members, void* __restrict__ out) {
+     extern __shared__ __align__(128) char raw_smem[];
+-    DownStreamSmem& sm = *reinterpret_cast<DownStreamSmem*>(raw_smem);
++    DownStreamSmem<STAGES>& sm = *reinterpret_cast<DownStreamSmem<STAGES>*>(raw_smem);
+     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+     if (tid == 0) {
+ #pragma unroll
+@@ -196,41 +48,38 @@ __device__ __forceinline__ void run_down_stream(
+     }
+     __syncthreads();
+ 
++    const int n_items = __ldg(counts);
+     const int NB = N / 64, NT = (NB + 1) / 2, KG = K / 64, KGRP = (KG + 1) / 2;
+-    const int total_units = E * NT;
++    const int total_tiles = n_items * NT;
+ 
+     if (warp == 8) {
+         if (lane == 0) {
+             int p_idx = 0;
+-            for (int u = blockIdx.x; u < total_units; u += gridDim.x) {
+-                const int e = u / NT, ct = u - e * NT;
+-                const int n_it = __ldg(exp_nitems + e);
+-                if (n_it == 0) continue;
+-                const int it0 = __ldg(exp_first + e);
++            for (int tile = blockIdx.x; tile < total_tiles; tile += gridDim.x) {
++                const int it = tile / NT, ct = tile - it * NT;
++                const int e = __ldg(items + 3 * it);
++                if (e == skip || e >= E) continue;
+                 const size_t t0 = static_cast<size_t>(e) * NB + ct * 2;
+                 const size_t t1 = static_cast<size_t>(e) * NB + min(ct * 2 + 1, NB - 1);
+                 const uint8_t* w0_base = reinterpret_cast<const uint8_t*>(w) + t0 * KG * 2048;
+                 const uint8_t* w1_base = reinterpret_cast<const uint8_t*>(w) + t1 * KG * 2048;
+                 const uint8_t* ws0_base = ws + t0 * KG * 256;
+                 const uint8_t* ws1_base = ws + t1 * KG * 256;
+-                for (int m = 0; m < n_it; ++m) {
+-                    const int it = it0 + m;
+-                    const uint8_t* a_base = reinterpret_cast<const uint8_t*>(a_tiled) + static_cast<size_t>(it) * KG * 2048;
+-                    const uint8_t* sa_base = reinterpret_cast<const uint8_t*>(sa_tiled) + static_cast<size_t>(it) * KG * 256;
+-                    for (int kg = 0; kg < KGRP; ++kg) {
+-                        const int s = p_idx % STAGES, k0 = kg * 2, rem = min(2, KG - k0);
+-                        if (p_idx >= STAGES) mbar_wait(&sm.empty_mbar[s], ((p_idx - STAGES) / STAGES) & 1);
+-                        const uint32_t ab = static_cast<uint32_t>(rem) * 2048;
+-                        const uint32_t sab = static_cast<uint32_t>(rem) * 256;
+-                        mbar_arrive_expect_tx(&sm.full_mbar[s], 3 * (ab + sab));
+-                        load_1d(&sm.st[s].a[0][0][0], a_base + k0 * 2048, ab, &sm.full_mbar[s]);
+-                        load_1d(&sm.st[s].sa[0][0], sa_base + k0 * 256, sab, &sm.full_mbar[s]);
+-                        load_1d(&sm.st[s].b[0][0][0], w0_base + k0 * 2048, ab, &sm.full_mbar[s]);
+-                        load_1d(&sm.st[s].b[1][0][0], w1_base + k0 * 2048, ab, &sm.full_mbar[s]);
+-                        load_1d(&sm.st[s].sb[0][0][0], ws0_base + k0 * 256, sab, &sm.full_mbar[s]);
+-                        load_1d(&sm.st[s].sb[1][0][0], ws1_base + k0 * 256, sab, &sm.full_mbar[s]);
+-                        ++p_idx;
+-                    }
++                const uint8_t* a_base = reinterpret_cast<const uint8_t*>(a_tiled) + static_cast<size_t>(it) * KG * 2048;
++                const uint8_t* sa_base = reinterpret_cast<const uint8_t*>(sa_tiled) + static_cast<size_t>(it) * KG * 256;
++                for (int kg = 0; kg < KGRP; ++kg) {
++                    const int s = p_idx % STAGES, k0 = kg * 2, rem = min(2, KG - k0);
++                    if (p_idx >= STAGES) mbar_wait(&sm.empty_mbar[s], ((p_idx - STAGES) / STAGES) & 1);
++                    const uint32_t ab = static_cast<uint32_t>(rem) * 2048;
++                    const uint32_t sab = static_cast<uint32_t>(rem) * 256;
++                    mbar_arrive_expect_tx(&sm.full_mbar[s], 3 * (ab + sab));
++                    load_1d(&sm.st[s].a[0][0][0], a_base + k0 * 2048, ab, &sm.full_mbar[s]);
++                    load_1d(&sm.st[s].sa[0][0], sa_base + k0 * 256, sab, &sm.full_mbar[s]);
++                    load_1d(&sm.st[s].b[0][0][0], w0_base + k0 * 2048, ab, &sm.full_mbar[s]);
++                    load_1d(&sm.st[s].b[1][0][0], w1_base + k0 * 2048, ab, &sm.full_mbar[s]);
++                    load_1d(&sm.st[s].sb[0][0][0], ws0_base + k0 * 256, sab, &sm.full_mbar[s]);
++                    load_1d(&sm.st[s].sb[1][0][0], ws1_base + k0 * 256, sab, &sm.full_mbar[s]);
++                    ++p_idx;
+                 }
+             }
+         }
+@@ -240,77 +89,92 @@ __device__ __forceinline__ void run_down_stream(
+     const int wm = warp >> 2, wn = warp & 3, g = lane >> 2, t = lane & 3;
+     const int lrow = (lane & 7) + ((lane >> 3) & 1) * 8, lchunk = lane >> 4;
+     int c_idx = 0;
+-    for (int u = blockIdx.x; u < total_units; u += gridDim.x) {
+-        const int e = u / NT, ct = u - e * NT;
+-        const int n_it = __ldg(exp_nitems + e);
+-        if (n_it == 0) continue;
+-        const int it0 = __ldg(exp_first + e);
++    for (int tile = blockIdx.x; tile < total_tiles; tile += gridDim.x) {
++        const int it = tile / NT, ct = tile - it * NT;
++        const int e = __ldg(items + 3 * it);
++        if (e == skip || e >= E) continue;
++        const int first = __ldg(items + 3 * it + 1), cnt = __ldg(items + 3 * it + 2);
+         const float al = __ldg(alpha + e);
+         const int col_base = ct * BN + wn * 32;
+         const bool col_ok = col_base < N;
+-        for (int m = 0; m < n_it; ++m) {
+-            const int it = it0 + m;
+-            const int first = __ldg(items + 3 * it + 1), cnt = __ldg(items + 3 * it + 2);
+-            float acc[2][4][4] = {};
+-            for (int kg = 0; kg < KGRP; ++kg) {
+-                const int s = c_idx % STAGES, k0 = kg * 2, rem = min(2, KG - k0);
+-                mbar_wait(&sm.full_mbar[s], (c_idx / STAGES) & 1);
+-                if (col_ok) {
+-                    const auto& st = sm.st[s];
++        float acc[2][4][4] = {};
++        for (int kg = 0; kg < KGRP; ++kg) {
++            const int s = c_idx % STAGES, k0 = kg * 2, rem = min(2, KG - k0);
++            mbar_wait(&sm.full_mbar[s], (c_idx / STAGES) & 1);
++            if (col_ok) {
++                const auto& st = sm.st[s];
+ #pragma unroll
+-                    for (int ks = 0; ks < 2; ++ks) {
+-                        if (ks >= rem) break;
+-                        uint2 b[4];
+-                        uint32_t sb[4];
++                for (int ks = 0; ks < 2; ++ks) {
++                    if (ks >= rem) break;
++                    uint2 b[4];
++                    uint32_t sb[4];
+ #pragma unroll
+-                        for (int j = 0; j < 4; ++j) {
+-                            const int nt = (wn & 1) * 4 + j;
+-                            b[j] = st.b[wn >> 1][ks][nt * 32 + lane];
+-                            sb[j] = st.sb[wn >> 1][ks][nt * 8 + g];
+-                        }
++                    for (int j = 0; j < 4; ++j) {
++                        const int nt = (wn & 1) * 4 + j;
++                        b[j] = st.b[wn >> 1][ks][nt * 32 + lane];
++                        sb[j] = st.sb[wn >> 1][ks][nt * 8 + g];
++                    }
+ #pragma unroll
+-                        for (int i = 0; i < 2; ++i) {
+-                            const int r0 = wm * 32 + i * 16;
+-                            uint32_t a[4];
+-                            const int r = r0 + lrow;
+-                            qmm_frag::ldmatrix4(a, &st.a[ks][r][mma4::chunk<mma4::A4>(r, lchunk)]);
+-                            const uint32_t sa = st.sa[ks][r0 + g + (t & 1) * 8];
++                    for (int i = 0; i < 2; ++i) {
++                        const int r0 = wm * 32 + i * 16;
++                        uint32_t a[4];
++                        const int r = r0 + lrow;
++                        qmm_frag::ldmatrix4(a, &st.a[ks][r][mma4::chunk<mma4::A4>(r, lchunk)]);
++                        const uint32_t sa = st.sa[ks][r0 + g + (t & 1) * 8];
+ #pragma unroll
+-                            for (int j = 0; j < 4; ++j) mma4::mma_fp4(acc[i][j], a, b[j].x, b[j].y, sa, sb[j]);
+-                        }
++                        for (int j = 0; j < 4; ++j) mma4::mma_fp4(acc[i][j], a, b[j].x, b[j].y, sa, sb[j]);
+                     }
+                 }
+-                __syncwarp();
+-                if (lane == 0) mbar_arrive(&sm.empty_mbar[s]);
+-                ++c_idx;
+             }
+-            if (!col_ok) continue;
++            __syncwarp();
++            if (lane == 0) mbar_arrive(&sm.empty_mbar[s]);
++            ++c_idx;
++        }
++        if (!col_ok) continue;
++        if constexpr (Y_BF16) {
++            const int store_lr = lane >> 2, store_vec = lane & 3;
++            __nv_bfloat16* dst_base = static_cast<__nv_bfloat16*>(out);
++#pragma unroll
++            for (int i = 0; i < 2; ++i)
++#pragma unroll
++                for (int h = 0; h < 2; ++h) {
++#pragma unroll
++                    for (int j = 0; j < 4; ++j) {
++                        sm.epi.bf16[warp][g][j * 8 + 2 * t + 0] = __float2bfloat16_rn(acc[i][j][2 * h + 0] * al);
++                        sm.epi.bf16[warp][g][j * 8 + 2 * t + 1] = __float2bfloat16_rn(acc[i][j][2 * h + 1] * al);
++                    }
++                    __syncwarp();
++                    const int r = wm * 32 + i * 16 + h * 8 + store_lr;
++                    if (r < cnt) {
++                        const size_t dst = static_cast<size_t>(__ldg(members + first + r)) * N + col_base + store_vec * 8;
++                        const uint4 val = *reinterpret_cast<const uint4*>(&sm.epi.bf16[warp][store_lr][store_vec * 8]);
++                        __stcs(reinterpret_cast<uint4*>(dst_base + dst), val);
++                    }
++                    __syncwarp();
++                }
++        } else {
++            const int store_lr = lane >> 3, store_vec = lane & 7;
++            float* dst_base = static_cast<float*>(out);
+ #pragma unroll
+             for (int i = 0; i < 2; ++i)
+ #pragma unroll
+                 for (int h = 0; h < 2; ++h)
+ #pragma unroll
+-                    for (int qg = 0; qg < 4; ++qg) {
+-                        if ((g >> 1) == qg) {
+-                            const int lr = g & 1;
++                    for (int hg = 0; hg < 2; ++hg) {
++                        if ((g >> 2) == hg) {
++                            const int lr = g & 3;
+ #pragma unroll
+                             for (int j = 0; j < 4; ++j) {
+-                                sm.epi[warp][lr][j * 8 + 2 * t + 0] = acc[i][j][2 * h + 0] * al;
+-                                sm.epi[warp][lr][j * 8 + 2 * t + 1] = acc[i][j][2 * h + 1] * al;
++                                sm.epi.f32[warp][lr][j * 8 + 2 * t + 0] = acc[i][j][2 * h + 0] * al;
++                                sm.epi.f32[warp][lr][j * 8 + 2 * t + 1] = acc[i][j][2 * h + 1] * al;
+                             }
+                         }
+                         __syncwarp();
+-                        const int base_r = wm * 32 + i * 16 + h * 8 + qg * 2;
+-#pragma unroll
+-                        for (int lr = 0; lr < 2; ++lr) {
+-                            const int r = base_r + lr;
+-                            if (r >= cnt) break;
+-                            const size_t dst = static_cast<size_t>(__ldg(members + first + r)) * N + col_base;
+-                            if constexpr (Y_BF16) {
+-                                static_cast<__nv_bfloat16*>(out)[dst + lane] = __float2bfloat16_rn(sm.epi[warp][lr][lane]);
+-                            } else {
+-                                static_cast<float*>(out)[dst + lane] = sm.epi[warp][lr][lane];
+-                            }
++                        const int r = wm * 32 + i * 16 + h * 8 + hg * 4 + store_lr;
++                        if (r < cnt) {
++                            const size_t dst = static_cast<size_t>(__ldg(members + first + r)) * N + col_base + store_vec * 4;
++                            const float4 val = *reinterpret_cast<const float4*>(&sm.epi.f32[warp][store_lr][store_vec * 4]);
++                            __stcs(reinterpret_cast<float4*>(dst_base + dst), val);
+                         }
+                         __syncwarp();
+                     }
+@@ -322,24 +186,6 @@ __device__ __forceinline__ void run_down_stream(
+ 
+ }  // namespace tf_moe_fp4
+ 
+-extern "C" __global__ void __launch_bounds__(256)
+-tf_moe_fp4_spans(const int* __restrict__ items, const int* __restrict__ counts, int E, int skip,
+-                 int* __restrict__ exp_first, int* __restrict__ exp_nitems) {
+-    const int n_items = __ldg(counts);
+-    for (int e = threadIdx.x; e < E; e += blockDim.x) {
+-        exp_first[e] = 0;
+-        exp_nitems[e] = 0;
+-    }
+-    __syncthreads();
+-    for (int it = threadIdx.x; it < n_items; it += blockDim.x) {
+-        const int e = __ldg(items + 3 * it);
+-        if (e == skip || e >= E) continue;
+-        const int prev_e = (it > 0) ? __ldg(items + 3 * (it - 1)) : -1;
+-        if (prev_e != e) exp_first[e] = it;
+-        atomicAdd(&exp_nitems[e], 1);
+-    }
+-}
+-
+ extern "C" __global__ void __launch_bounds__(256)
+ tf_moe_fp4_gather_a(const uint8_t* __restrict__ codes, const uint8_t* __restrict__ xs, int slots, int K,
+                     const int* __restrict__ items, const int* __restrict__ counts,
+@@ -356,12 +202,11 @@ extern "C" __global__ void __launch_bounds__(288, 2)
+ tf_moe_fp4_swiglu_128(const uint4* __restrict__ a_tiled, const uint32_t* __restrict__ sa_tiled,
+                       const uint32_t* __restrict__ w, const uint8_t* __restrict__ ws,
+                       const float* __restrict__ alpha, int K, int N, int E,
+-                      const int* __restrict__ exp_first, const int* __restrict__ exp_nitems,
+-                      const int* __restrict__ items,
++                      const int* __restrict__ items, const int* __restrict__ counts, int skip,
+                       uint4* __restrict__ out_codes, uint32_t* __restrict__ out_scales,
+                       const float* __restrict__ g_e, float limit) {
+ #if defined(__CUDA_ARCH_FEAT_SM120_ALL) || defined(__CUDA_ARCH_FEAT_SM121_ALL)
+-    tf_moe_fp4::run_swiglu<2, 3>(a_tiled, sa_tiled, w, ws, alpha, K, N, E, exp_first, exp_nitems, items,
++    tf_moe_fp4::run_swiglu<2, 3>(a_tiled, sa_tiled, w, ws, alpha, K, N, E, items, counts, skip,
+                                  out_codes, out_scales, g_e, limit);
+ #else
+     __trap();
+@@ -372,12 +217,11 @@ extern "C" __global__ void __launch_bounds__(288, 1)
+ tf_moe_fp4_swiglu_256(const uint4* __restrict__ a_tiled, const uint32_t* __restrict__ sa_tiled,
+                       const uint32_t* __restrict__ w, const uint8_t* __restrict__ ws,
+                       const float* __restrict__ alpha, int K, int N, int E,
+-                      const int* __restrict__ exp_first, const int* __restrict__ exp_nitems,
+-                      const int* __restrict__ items,
++                      const int* __restrict__ items, const int* __restrict__ counts, int skip,
+                       uint4* __restrict__ out_codes, uint32_t* __restrict__ out_scales,
+                       const float* __restrict__ g_e, float limit) {
+ #if defined(__CUDA_ARCH_FEAT_SM120_ALL) || defined(__CUDA_ARCH_FEAT_SM121_ALL)
+-    tf_moe_fp4::run_swiglu<4, 3>(a_tiled, sa_tiled, w, ws, alpha, K, N, E, exp_first, exp_nitems, items,
++    tf_moe_fp4::run_swiglu<4, 3>(a_tiled, sa_tiled, w, ws, alpha, K, N, E, items, counts, skip,
+                                  out_codes, out_scales, g_e, limit);
+ #else
+     __trap();
+@@ -385,28 +229,26 @@ tf_moe_fp4_swiglu_256(const uint4* __restrict__ a_tiled, const uint32_t* __restr
+ }
+ 
+ extern "C" __global__ void __launch_bounds__(288, 1)
+-tf_moe_fp4_down_wres_f32(const uint4* __restrict__ a_tiled, const uint32_t* __restrict__ sa_tiled,
+-                         const uint32_t* __restrict__ w, const uint8_t* __restrict__ ws,
+-                         const float* __restrict__ alpha, int K, int N, int E,
+-                         const int* __restrict__ exp_first, const int* __restrict__ exp_nitems,
+-                         const int* __restrict__ items, const int* __restrict__ members,
+-                         void* __restrict__ out) {
++tf_moe_fp4_down_s5_f32(const uint4* __restrict__ a_tiled, const uint32_t* __restrict__ sa_tiled,
++                       const uint32_t* __restrict__ w, const uint8_t* __restrict__ ws,
++                       const float* __restrict__ alpha, int K, int N, int E,
++                       const int* __restrict__ items, const int* __restrict__ counts, int skip,
++                       const int* __restrict__ members, void* __restrict__ out) {
+ #if defined(__CUDA_ARCH_FEAT_SM120_ALL) || defined(__CUDA_ARCH_FEAT_SM121_ALL)
+-    tf_moe_fp4::run_down_wres<false>(a_tiled, sa_tiled, w, ws, alpha, K, N, E, exp_first, exp_nitems, items, members, out);
++    tf_moe_fp4::run_down_stream<5, false>(a_tiled, sa_tiled, w, ws, alpha, K, N, E, items, counts, skip, members, out);
+ #else
+     __trap();
+ #endif
+ }
+ 
+ extern "C" __global__ void __launch_bounds__(288, 1)
+-tf_moe_fp4_down_wres_bf16(const uint4* __restrict__ a_tiled, const uint32_t* __restrict__ sa_tiled,
+-                          const uint32_t* __restrict__ w, const uint8_t* __restrict__ ws,
+-                          const float* __restrict__ alpha, int K, int N, int E,
+-                          const int* __restrict__ exp_first, const int* __restrict__ exp_nitems,
+-                          const int* __restrict__ items, const int* __restrict__ members,
+-                          void* __restrict__ out) {
++tf_moe_fp4_down_s5_bf16(const uint4* __restrict__ a_tiled, const uint32_t* __restrict__ sa_tiled,
++                        const uint32_t* __restrict__ w, const uint8_t* __restrict__ ws,
++                        const float* __restrict__ alpha, int K, int N, int E,
++                        const int* __restrict__ items, const int* __restrict__ counts, int skip,
++                        const int* __restrict__ members, void* __restrict__ out) {
+ #if defined(__CUDA_ARCH_FEAT_SM120_ALL) || defined(__CUDA_ARCH_FEAT_SM121_ALL)
+-    tf_moe_fp4::run_down_wres<true>(a_tiled, sa_tiled, w, ws, alpha, K, N, E, exp_first, exp_nitems, items, members, out);
++    tf_moe_fp4::run_down_stream<5, true>(a_tiled, sa_tiled, w, ws, alpha, K, N, E, items, counts, skip, members, out);
+ #else
+     __trap();
+ #endif
+@@ -416,11 +258,10 @@ extern "C" __global__ void __launch_bounds__(288, 2)
+ tf_moe_fp4_down_stream_f32(const uint4* __restrict__ a_tiled, const uint32_t* __restrict__ sa_tiled,
+                            const uint32_t* __restrict__ w, const uint8_t* __restrict__ ws,
+                            const float* __restrict__ alpha, int K, int N, int E,
+-                           const int* __restrict__ exp_first, const int* __restrict__ exp_nitems,
+-                           const int* __restrict__ items, const int* __restrict__ members,
+-                           void* __restrict__ out) {
++                           const int* __restrict__ items, const int* __restrict__ counts, int skip,
++                           const int* __restrict__ members, void* __restrict__ out) {
+ #if defined(__CUDA_ARCH_FEAT_SM120_ALL) || defined(__CUDA_ARCH_FEAT_SM121_ALL)
+-    tf_moe_fp4::run_down_stream<false>(a_tiled, sa_tiled, w, ws, alpha, K, N, E, exp_first, exp_nitems, items, members, out);
++    tf_moe_fp4::run_down_stream<3, false>(a_tiled, sa_tiled, w, ws, alpha, K, N, E, items, counts, skip, members, out);
+ #else
+     __trap();
+ #endif
+@@ -430,11 +271,10 @@ extern "C" __global__ void __launch_bounds__(288, 2)
+ tf_moe_fp4_down_stream_bf16(const uint4* __restrict__ a_tiled, const uint32_t* __restrict__ sa_tiled,
+                             const uint32_t* __restrict__ w, const uint8_t* __restrict__ ws,
+                             const float* __restrict__ alpha, int K, int N, int E,
+-                            const int* __restrict__ exp_first, const int* __restrict__ exp_nitems,
+-                            const int* __restrict__ items, const int* __restrict__ members,
+-                            void* __restrict__ out) {
++                            const int* __restrict__ items, const int* __restrict__ counts, int skip,
++                            const int* __restrict__ members, void* __restrict__ out) {
+ #if defined(__CUDA_ARCH_FEAT_SM120_ALL) || defined(__CUDA_ARCH_FEAT_SM121_ALL)
+-    tf_moe_fp4::run_down_stream<true>(a_tiled, sa_tiled, w, ws, alpha, K, N, E, exp_first, exp_nitems, items, members, out);
++    tf_moe_fp4::run_down_stream<3, true>(a_tiled, sa_tiled, w, ws, alpha, K, N, E, items, counts, skip, members, out);
+ #else
+     __trap();
+ #endif
+diff --git a/zig/kernels/cuda/flashnext_moe_fp4_tma.cuh b/zig/kernels/cuda/flashnext_moe_fp4_tma.cuh
+index 3ea026858..670c6d20d 100644
+--- a/zig/kernels/cuda/flashnext_moe_fp4_tma.cuh
++++ b/zig/kernels/cuda/flashnext_moe_fp4_tma.cuh
+@@ -1,4 +1,4 @@
+-// PTX TMA/mbarrier helpers, tiled A gather, and warp-specialized SwiGLU body for flashnext_moe_fp4.cu.
++// PTX TMA/mbarrier helpers, coalesced tiled A gather, and warp-specialized SwiGLU body for flashnext_moe_fp4.cu.
+ #pragma once
+ #include <cuda_bf16.h>
+ #include <cuda_fp8.h>
+@@ -96,52 +96,50 @@ __device__ __forceinline__ uint2 quant_quad(const float (&f)[4], float g, int t,
+ 
+ constexpr int BM = 64;
+ constexpr int BN = 128;
+-constexpr int MAX_WRES_KG = 10;
+ 
++// Warp-coalesced streaming gather: 1 warp per K-block (8 K-blocks/CTA), 16B __stcs stores.
+ __device__ __forceinline__ void run_gather_a(
+         const uint8_t* __restrict__ codes, const uint8_t* __restrict__ xs, int slots, int K,
+         const int* __restrict__ items, const int* __restrict__ counts, const int* __restrict__ members,
+         int skip, uint4* __restrict__ out_codes, uint32_t* __restrict__ out_scales) {
+     const int n_items = __ldg(counts);
+     const int KG = K / 64;
+-    const int KGRP = (KG + 3) / 4;
++    const int KGRP = (KG + 7) / 8;
+     const int total = n_items * KGRP;
+-    const int tid = threadIdx.x, r = tid >> 2, q = tid & 3;
+-    const int sw0 = mma4::chunk<mma4::A4>(r, 0), sw1 = mma4::chunk<mma4::A4>(r, 1);
++    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
++    const int lr = lane >> 1;
++    const int hc = lane & 1;
+     for (int bid = blockIdx.x; bid < total; bid += gridDim.x) {
+         const int it = bid / KGRP;
+-        const int kg0 = (bid - it * KGRP) * 4;
+-        const int rem = min(4, KG - kg0);
++        const int kg = (bid - it * KGRP) * 8 + warp;
++        if (kg >= KG) continue;
+         const int e = __ldg(items + 3 * it);
+         if (e == skip) continue;
+         const int first = __ldg(items + 3 * it + 1), cnt = __ldg(items + 3 * it + 2);
+-        const bool ok = r < cnt;
+-        const int pair = ok ? __ldg(members + first + r) : 0;
+-        const size_t xr = slots ? (pair / slots) : pair;
+-        if (q < rem) {
+-            uint4 v0 = make_uint4(0, 0, 0, 0), v1 = make_uint4(0, 0, 0, 0);
+-            if (ok) {
+-                const uint4* src = reinterpret_cast<const uint4*>(codes + xr * (K / 2) + (kg0 + q) * 32);
+-                v0 = __ldg(src + 0);
+-                v1 = __ldg(src + 1);
++        uint4* dst_c = out_codes + (static_cast<size_t>(it) * KG + kg) * 128;
++        uint32_t* dst_s = out_scales + (static_cast<size_t>(it) * KG + kg) * 64;
++#pragma unroll
++        for (int b = 0; b < 4; ++b) {
++            const int r = b * 16 + lr;
++            const int src_c = hc ^ ((r >> 2) & 1);
++            uint4 v = make_uint4(0, 0, 0, 0);
++            if (r < cnt) {
++                const int pair = __ldg(members + first + r);
++                const size_t xr = slots ? (pair / slots) : pair;
++                v = __ldg(reinterpret_cast<const uint4*>(codes + xr * (K / 2) + kg * 32) + src_c);
+             }
+-            uint4* dst = out_codes + (static_cast<size_t>(it) * KG + (kg0 + q)) * 128 + r * 2;
+-            dst[sw0] = v0;
+-            dst[sw1] = v1;
++            __stcs(&dst_c[r * 2 + hc], v);
+         }
+-        if (q == 0) {
+-            const size_t sbase = static_cast<size_t>(it) * KG * 64 + static_cast<size_t>(kg0) * 64 + r;
+-            if (rem == 4) {
+-                uint4 sv = make_uint4(0, 0, 0, 0);
+-                if (ok) sv = __ldg(reinterpret_cast<const uint4*>(xs + xr * (K / 16) + kg0 * 4));
+-                out_scales[sbase + 0 * 64] = sv.x;
+-                out_scales[sbase + 1 * 64] = sv.y;
+-                out_scales[sbase + 2 * 64] = sv.z;
+-                out_scales[sbase + 3 * 64] = sv.w;
+-            } else {
+-                const uint32_t* ssrc = reinterpret_cast<const uint32_t*>(xs + xr * (K / 16) + kg0 * 4);
+-                for (int j = 0; j < rem; ++j) out_scales[sbase + j * 64] = ok ? __ldg(ssrc + j) : 0u;
++#pragma unroll
++        for (int b = 0; b < 2; ++b) {
++            const int r = b * 32 + lane;
++            uint32_t sv = 0u;
++            if (r < cnt) {
++                const int pair = __ldg(members + first + r);
++                const size_t xr = slots ? (pair / slots) : pair;
++                sv = __ldg(reinterpret_cast<const uint32_t*>(xs + xr * (K / 16) + kg * 4));
+             }
++            __stcs(&dst_s[r], sv);
+         }
+     }
+ }
+@@ -155,19 +153,19 @@ struct SwigluSmem {
+         uint32_t sb[2][KSUB][64];
+     };
+     Stage st[STAGES];
+-    uint2 epi_codes[BM][4];
+-    uint8_t epi_scales[BM][4];
++    uint2 epi_codes[2][BM][4];
++    uint8_t epi_scales[2][BM][4];
+     uint64_t full_mbar[STAGES];
+     uint64_t empty_mbar[STAGES];
+ };
+ 
++// Persistent (it, ct) tile-scheduled warp-specialized SwiGLU with double-buffered TMA epilogue.
+ template <int KSUB, int STAGES>
+ __device__ __forceinline__ void run_swiglu(
+         const uint4* __restrict__ a_tiled, const uint32_t* __restrict__ sa_tiled,
+         const uint32_t* __restrict__ w, const uint8_t* __restrict__ ws,
+         const float* __restrict__ alpha, int K, int N, int E,
+-        const int* __restrict__ exp_first, const int* __restrict__ exp_nitems,
+-        const int* __restrict__ items,
++        const int* __restrict__ items, const int* __restrict__ counts, int skip,
+         uint4* __restrict__ out_codes, uint32_t* __restrict__ out_scales,
+         const float* __restrict__ g_e, float limit) {
+     extern __shared__ __align__(128) char raw_smem[];
+@@ -183,43 +181,40 @@ __device__ __forceinline__ void run_swiglu(
+     }
+     __syncthreads();
+ 
++    const int n_items = __ldg(counts);
+     const int NB = N / 64, NT = (NB + 1) / 2, KG = K / 64;
+     const int KGRP = (KG + KSUB - 1) / KSUB;
+-    const int total_units = E * NT;
++    const int total_tiles = n_items * NT;
+ 
+     if (warp == 8) {
+         if (lane == 0) {
+             int p_idx = 0;
+-            for (int u = blockIdx.x; u < total_units; u += gridDim.x) {
+-                const int e = u / NT, ct = u - e * NT;
+-                const int n_it = __ldg(exp_nitems + e);
+-                if (n_it == 0) continue;
+-                const int it0 = __ldg(exp_first + e);
++            for (int tile = blockIdx.x; tile < total_tiles; tile += gridDim.x) {
++                const int it = tile / NT, ct = tile - it * NT;
++                const int e = __ldg(items + 3 * it);
++                if (e == skip || e >= E) continue;
+                 const size_t t0 = static_cast<size_t>(e) * NB + ct * 2;
+                 const size_t t1 = static_cast<size_t>(e) * NB + min(ct * 2 + 1, NB - 1);
+                 const uint8_t* w0_base = reinterpret_cast<const uint8_t*>(w) + t0 * KG * 2048;
+                 const uint8_t* w1_base = reinterpret_cast<const uint8_t*>(w) + t1 * KG * 2048;
+                 const uint8_t* ws0_base = ws + t0 * KG * 256;
+                 const uint8_t* ws1_base = ws + t1 * KG * 256;
+-                for (int m = 0; m < n_it; ++m) {
+-                    const int it = it0 + m;
+-                    const uint8_t* a_base = reinterpret_cast<const uint8_t*>(a_tiled) + static_cast<size_t>(it) * KG * 2048;
+-                    const uint8_t* sa_base = reinterpret_cast<const uint8_t*>(sa_tiled) + static_cast<size_t>(it) * KG * 256;
+-                    for (int kg = 0; kg < KGRP; ++kg) {
+-                        const int s = p_idx % STAGES, k0 = kg * KSUB, rem = min(KSUB, KG - k0);
+-                        if (p_idx >= STAGES) mbar_wait(&sm.empty_mbar[s], ((p_idx - STAGES) / STAGES) & 1);
+-                        auto& st = sm.st[s];
+-                        const uint32_t ab = static_cast<uint32_t>(rem) * 2048;
+-                        const uint32_t sab = static_cast<uint32_t>(rem) * 256;
+-                        mbar_arrive_expect_tx(&sm.full_mbar[s], 3 * (ab + sab));
+-                        load_1d(&st.a[0][0][0], a_base + k0 * 2048, ab, &sm.full_mbar[s]);
+-                        load_1d(&st.sa[0][0], sa_base + k0 * 256, sab, &sm.full_mbar[s]);
+-                        load_1d(&st.b[0][0][0], w0_base + k0 * 2048, ab, &sm.full_mbar[s]);
+-                        load_1d(&st.b[1][0][0], w1_base + k0 * 2048, ab, &sm.full_mbar[s]);
+-                        load_1d(&st.sb[0][0][0], ws0_base + k0 * 256, sab, &sm.full_mbar[s]);
+-                        load_1d(&st.sb[1][0][0], ws1_base + k0 * 256, sab, &sm.full_mbar[s]);
+-                        ++p_idx;
+-                    }
++                const uint8_t* a_base = reinterpret_cast<const uint8_t*>(a_tiled) + static_cast<size_t>(it) * KG * 2048;
++                const uint8_t* sa_base = reinterpret_cast<const uint8_t*>(sa_tiled) + static_cast<size_t>(it) * KG * 256;
++                for (int kg = 0; kg < KGRP; ++kg) {
++                    const int s = p_idx % STAGES, k0 = kg * KSUB, rem = min(KSUB, KG - k0);
++                    if (p_idx >= STAGES) mbar_wait(&sm.empty_mbar[s], ((p_idx - STAGES) / STAGES) & 1);
++                    const uint32_t ab = static_cast<uint32_t>(rem) * 2048;
++                    const uint32_t sab = static_cast<uint32_t>(rem) * 256;
++                    mbar_arrive_expect_tx(&sm.full_mbar[s], 3 * (ab + sab));
++                    auto& st = sm.st[s];
++                    load_1d(&st.a[0][0][0], a_base + k0 * 2048, ab, &sm.full_mbar[s]);
++                    load_1d(&st.sa[0][0], sa_base + k0 * 256, sab, &sm.full_mbar[s]);
++                    load_1d(&st.b[0][0][0], w0_base + k0 * 2048, ab, &sm.full_mbar[s]);
++                    load_1d(&st.b[1][0][0], w1_base + k0 * 2048, ab, &sm.full_mbar[s]);
++                    load_1d(&st.sb[0][0][0], ws0_base + k0 * 256, sab, &sm.full_mbar[s]);
++                    load_1d(&st.sb[1][0][0], ws1_base + k0 * 256, sab, &sm.full_mbar[s]);
++                    ++p_idx;
+                 }
+             }
+         }
+@@ -228,84 +223,84 @@ __device__ __forceinline__ void run_swiglu(
+ 
+     const int wm = warp >> 2, wn = warp & 3, g = lane >> 2, t = lane & 3;
+     const int lrow = (lane & 7) + ((lane >> 3) & 1) * 8, lchunk = lane >> 4;
+-    int c_idx = 0;
+-    for (int u = blockIdx.x; u < total_units; u += gridDim.x) {
+-        const int e = u / NT, ct = u - e * NT;
+-        const int n_it = __ldg(exp_nitems + e);
+-        if (n_it == 0) continue;
+-        const int it0 = __ldg(exp_first + e);
++    int c_idx = 0, epi_idx = 0;
++    for (int tile = blockIdx.x; tile < total_tiles; tile += gridDim.x) {
++        const int it = tile / NT, ct = tile - it * NT;
++        const int e = __ldg(items + 3 * it);
++        if (e == skip || e >= E) continue;
++        const int cnt = __ldg(items + 3 * it + 2);
+         const bool cols = ct * BN + wn * 32 < N;
+         const float al0 = __ldg(alpha + 2 * e), al1 = __ldg(alpha + 2 * e + 1), ge = __ldg(g_e + e);
+-        for (int m = 0; m < n_it; ++m) {
+-            const int it = it0 + m;
+-            const int cnt = __ldg(items + 3 * it + 2);
+-            float acc[2][4][4] = {};
+-            for (int kg = 0; kg < KGRP; ++kg) {
+-                const int s = c_idx % STAGES, rem = min(KSUB, KG - kg * KSUB);
+-                mbar_wait(&sm.full_mbar[s], (c_idx / STAGES) & 1);
+-                const auto& st = sm.st[s];
++        float acc[2][4][4] = {};
++        for (int kg = 0; kg < KGRP; ++kg) {
++            const int s = c_idx % STAGES, rem = min(KSUB, KG - kg * KSUB);
++            mbar_wait(&sm.full_mbar[s], (c_idx / STAGES) & 1);
++            const auto& st = sm.st[s];
+ #pragma unroll
+-                for (int ks = 0; ks < KSUB; ++ks) {
+-                    if (ks < rem) {
+-                        uint2 b[4];
+-                        uint32_t sb[4];
++            for (int ks = 0; ks < KSUB; ++ks) {
++                if (ks < rem) {
++                    uint2 b[4];
++                    uint32_t sb[4];
+ #pragma unroll
+-                        for (int j = 0; j < 4; ++j) {
+-                            const int nt = (wn & 1) * 4 + j;
+-                            b[j] = st.b[wn >> 1][ks][nt * 32 + lane];
+-                            sb[j] = st.sb[wn >> 1][ks][nt * 8 + g];
+-                        }
++                    for (int j = 0; j < 4; ++j) {
++                        const int nt = (wn & 1) * 4 + j;
++                        b[j] = st.b[wn >> 1][ks][nt * 32 + lane];
++                        sb[j] = st.sb[wn >> 1][ks][nt * 8 + g];
++                    }
+ #pragma unroll
+-                        for (int i = 0; i < 2; ++i) {
+-                            const int r0 = wm * 32 + i * 16;
+-                            uint32_t a[4];
+-                            const int r = r0 + lrow;
+-                            qmm_frag::ldmatrix4(a, &st.a[ks][r][mma4::chunk<mma4::A4>(r, lchunk)]);
+-                            const uint32_t sa = st.sa[ks][r0 + g + (t & 1) * 8];
++                    for (int i = 0; i < 2; ++i) {
++                        const int r0 = wm * 32 + i * 16;
++                        uint32_t a[4];
++                        const int r = r0 + lrow;
++                        qmm_frag::ldmatrix4(a, &st.a[ks][r][mma4::chunk<mma4::A4>(r, lchunk)]);
++                        const uint32_t sa = st.sa[ks][r0 + g + (t & 1) * 8];
+ #pragma unroll
+-                            for (int j = 0; j < 4; ++j) mma4::mma_fp4(acc[i][j], a, b[j].x, b[j].y, sa, sb[j]);
+-                        }
++                        for (int j = 0; j < 4; ++j) mma4::mma_fp4(acc[i][j], a, b[j].x, b[j].y, sa, sb[j]);
+                     }
+                 }
+-                __syncwarp();
+-                if (lane == 0) mbar_arrive(&sm.empty_mbar[s]);
+-                ++c_idx;
+             }
+-            if (tid == 0) store_wait_read<0>();
++            __syncwarp();
++            if (lane == 0) mbar_arrive(&sm.empty_mbar[s]);
++            ++c_idx;
++        }
++        const int eb = epi_idx & 1;
++        if (epi_idx >= 2) {
++            if (tid == 0) store_wait_read<1>();
+             bar_sync_256();
++        }
+ #pragma unroll
+-            for (int i = 0; i < 2; ++i) {
++        for (int i = 0; i < 2; ++i) {
+ #pragma unroll
+-                for (int h = 0; h < 2; ++h) {
+-                    const int r = wm * 32 + i * 16 + g + h * 8;
+-                    float f[4] = {0.f, 0.f, 0.f, 0.f};
+-                    if (cols && r < cnt) {
++            for (int h = 0; h < 2; ++h) {
++                const int r = wm * 32 + i * 16 + g + h * 8;
++                float f[4] = {0.f, 0.f, 0.f, 0.f};
++                if (cols && r < cnt) {
+ #pragma unroll
+-                        for (int c = 0; c < 4; ++c) {
+-                            const int j = 2 * (c / 2);
+-                            f[c] = bf(swiglu(acc[i][j][2 * h + c % 2] * al0,
+-                                             acc[i][j + 1][2 * h + c % 2] * al1, limit));
+-                        }
+-                    }
+-                    uint32_t sf8 = 0;
+-                    uint2 q = quant_quad(f, ge, t, sf8);
+-                    if (!(cols && r < cnt)) { q = make_uint2(0, 0); sf8 = 0; }
+-                    if (t == 0) {
+-                        const int sw_idx = ((wn >> 1) ^ ((r >> 2) & 1)) * 2 + (wn & 1);
+-                        sm.epi_codes[r][sw_idx] = q;
+-                        sm.epi_scales[r][wn] = static_cast<uint8_t>(sf8);
++                    for (int c = 0; c < 4; ++c) {
++                        const int j = 2 * (c / 2);
++                        f[c] = bf(swiglu(acc[i][j][2 * h + c % 2] * al0,
++                                         acc[i][j + 1][2 * h + c % 2] * al1, limit));
+                     }
+                 }
++                uint32_t sf8 = 0;
++                uint2 q = quant_quad(f, ge, t, sf8);
++                if (!(cols && r < cnt)) { q = make_uint2(0, 0); sf8 = 0; }
++                if (t == 0) {
++                    const int sw_idx = ((wn >> 1) ^ ((r >> 2) & 1)) * 2 + (wn & 1);
++                    sm.epi_codes[eb][r][sw_idx] = q;
++                    sm.epi_scales[eb][r][wn] = static_cast<uint8_t>(sf8);
++                }
+             }
+-            fence_proxy_async();
+-            bar_sync_256();
+-            if (tid == 0) {
+-                const size_t out_idx = static_cast<size_t>(it) * NT + ct;
+-                store_1d(out_codes + out_idx * 128, &sm.epi_codes[0][0], 2048);
+-                store_1d(out_scales + out_idx * 64, &sm.epi_scales[0][0], 256);
+-                store_commit();
+-            }
+         }
++        fence_proxy_async();
++        bar_sync_256();
++        if (tid == 0) {
++            const size_t out_idx = static_cast<size_t>(it) * NT + ct;
++            store_1d(out_codes + out_idx * 128, &sm.epi_codes[eb][0][0], 2048);
++            store_1d(out_scales + out_idx * 64, &sm.epi_scales[eb][0][0], 256);
++            store_commit();
++        }
++        ++epi_idx;
+     }
+     if (tid == 0) store_wait_read<0>();
+ }
+diff --git a/zig/src/core/contract/flashnext_moe_fp4_records.zig b/zig/src/core/contract/flashnext_moe_fp4_records.zig
+index eb60a9fd2..f23b6aa6a 100644
+--- a/zig/src/core/contract/flashnext_moe_fp4_records.zig
++++ b/zig/src/core/contract/flashnext_moe_fp4_records.zig
+@@ -1,24 +1,23 @@
+-//! Flash Next SM120/SM121 TMA warp-specialized FP4xFP4 grouped MoE kernels (flashnext_moe_fp4.cu).
++//! Flash Next SM120/SM121 TMA warp-specialized persistent FP4xFP4 grouped MoE kernels (flashnext_moe_fp4.cu).
+ const std = @import("std");
+ const registry = @import("registry.zig");
+ const limits = @import("limits.zig");
+ 
+-pub const smem_swiglu_128: u32 = 43824;
+-pub const smem_swiglu_256: u32 = 85296;
+-pub const smem_down_wres: u32 = 96304;
+-pub const smem_down_stream: u32 = 43568;
++pub const smem_swiglu_128: u32 = 46128;
++pub const smem_swiglu_256: u32 = 87600;
++pub const smem_down_s5: u32 = 73296;
++pub const smem_down_stream: u32 = 45616;
+ 
+ const none: limits.Usage = .{ .regs = 0, .static = 0, .bound = 0 };
+ 
+ pub const records = [_]registry.CudaRecord{
+-    .{ .launch = .{ .name = "moe_fp4 tf_moe_fp4_spans", .symbol = "tf_moe_fp4_spans", .image = "flashnext_moe_fp4", .threads = 256, .min_sm = 120 }, .usage = .{ none, none, none, .{ .regs = 16, .static = 0, .bound = 256 }, .{ .regs = 16, .static = 0, .bound = 256 } } },
+-    .{ .launch = .{ .name = "moe_fp4 tf_moe_fp4_gather_a", .symbol = "tf_moe_fp4_gather_a", .image = "flashnext_moe_fp4", .threads = 256, .min_sm = 120 }, .usage = .{ none, none, none, .{ .regs = 30, .static = 0, .bound = 256 }, .{ .regs = 30, .static = 0, .bound = 256 } } },
+-    .{ .launch = .{ .name = "moe_fp4 tf_moe_fp4_swiglu_128", .symbol = "tf_moe_fp4_swiglu_128", .image = "flashnext_moe_fp4", .threads = 288, .dynamic = smem_swiglu_128, .min_sm = 120 }, .usage = .{ none, none, none, .{ .regs = 94, .static = 0, .bound = 288 }, .{ .regs = 94, .static = 0, .bound = 288 } } },
+-    .{ .launch = .{ .name = "moe_fp4 tf_moe_fp4_swiglu_256", .symbol = "tf_moe_fp4_swiglu_256", .image = "flashnext_moe_fp4", .threads = 288, .dynamic = smem_swiglu_256, .opt_in = true, .min_sm = 120 }, .usage = .{ none, none, none, .{ .regs = 99, .static = 0, .bound = 288 }, .{ .regs = 99, .static = 0, .bound = 288 } } },
+-    .{ .launch = .{ .name = "moe_fp4 tf_moe_fp4_down_wres_f32", .symbol = "tf_moe_fp4_down_wres_f32", .image = "flashnext_moe_fp4", .threads = 288, .dynamic = smem_down_wres, .opt_in = true, .min_sm = 120 }, .usage = .{ none, none, none, .{ .regs = 155, .static = 0, .bound = 288 }, .{ .regs = 155, .static = 0, .bound = 288 } } },
+-    .{ .launch = .{ .name = "moe_fp4 tf_moe_fp4_down_wres_bf16", .symbol = "tf_moe_fp4_down_wres_bf16", .image = "flashnext_moe_fp4", .threads = 288, .dynamic = smem_down_wres, .opt_in = true, .min_sm = 120 }, .usage = .{ none, none, none, .{ .regs = 155, .static = 0, .bound = 288 }, .{ .regs = 155, .static = 0, .bound = 288 } } },
++    .{ .launch = .{ .name = "moe_fp4 tf_moe_fp4_gather_a", .symbol = "tf_moe_fp4_gather_a", .image = "flashnext_moe_fp4", .threads = 256, .min_sm = 120 }, .usage = .{ none, none, none, .{ .regs = 40, .static = 0, .bound = 256 }, .{ .regs = 40, .static = 0, .bound = 256 } } },
++    .{ .launch = .{ .name = "moe_fp4 tf_moe_fp4_swiglu_128", .symbol = "tf_moe_fp4_swiglu_128", .image = "flashnext_moe_fp4", .threads = 288, .dynamic = smem_swiglu_128, .min_sm = 120 }, .usage = .{ none, none, none, .{ .regs = 95, .static = 0, .bound = 288 }, .{ .regs = 95, .static = 0, .bound = 288 } } },
++    .{ .launch = .{ .name = "moe_fp4 tf_moe_fp4_swiglu_256", .symbol = "tf_moe_fp4_swiglu_256", .image = "flashnext_moe_fp4", .threads = 288, .dynamic = smem_swiglu_256, .opt_in = true, .min_sm = 120 }, .usage = .{ none, none, none, .{ .regs = 96, .static = 0, .bound = 288 }, .{ .regs = 96, .static = 0, .bound = 288 } } },
++    .{ .launch = .{ .name = "moe_fp4 tf_moe_fp4_down_s5_f32", .symbol = "tf_moe_fp4_down_s5_f32", .image = "flashnext_moe_fp4", .threads = 288, .dynamic = smem_down_s5, .opt_in = true, .min_sm = 120 }, .usage = .{ none, none, none, .{ .regs = 99, .static = 0, .bound = 288 }, .{ .regs = 99, .static = 0, .bound = 288 } } },
++    .{ .launch = .{ .name = "moe_fp4 tf_moe_fp4_down_s5_bf16", .symbol = "tf_moe_fp4_down_s5_bf16", .image = "flashnext_moe_fp4", .threads = 288, .dynamic = smem_down_s5, .opt_in = true, .min_sm = 120 }, .usage = .{ none, none, none, .{ .regs = 95, .static = 0, .bound = 288 }, .{ .regs = 95, .static = 0, .bound = 288 } } },
+     .{ .launch = .{ .name = "moe_fp4 tf_moe_fp4_down_stream_f32", .symbol = "tf_moe_fp4_down_stream_f32", .image = "flashnext_moe_fp4", .threads = 288, .dynamic = smem_down_stream, .min_sm = 120 }, .usage = .{ none, none, none, .{ .regs = 96, .static = 0, .bound = 288 }, .{ .regs = 96, .static = 0, .bound = 288 } } },
+-    .{ .launch = .{ .name = "moe_fp4 tf_moe_fp4_down_stream_bf16", .symbol = "tf_moe_fp4_down_stream_bf16", .image = "flashnext_moe_fp4", .threads = 288, .dynamic = smem_down_stream, .min_sm = 120 }, .usage = .{ none, none, none, .{ .regs = 96, .static = 0, .bound = 288 }, .{ .regs = 96, .static = 0, .bound = 288 } } },
++    .{ .launch = .{ .name = "moe_fp4 tf_moe_fp4_down_stream_bf16", .symbol = "tf_moe_fp4_down_stream_bf16", .image = "flashnext_moe_fp4", .threads = 288, .dynamic = smem_down_stream, .min_sm = 120 }, .usage = .{ none, none, none, .{ .regs = 94, .static = 0, .bound = 288 }, .{ .regs = 94, .static = 0, .bound = 288 } } },
+ };
+ 
+ test "Flash Next MoE FP4 TMA kernels fit every served SM within register and shared-memory limits" {
+diff --git a/zig/src/cuda/moe_fp4.zig b/zig/src/cuda/moe_fp4.zig
+index 87ae5c122..c87668bb1 100644
+--- a/zig/src/cuda/moe_fp4.zig
++++ b/zig/src/cuda/moe_fp4.zig
+@@ -1,4 +1,4 @@
+-//! SM120/SM121 TMA warp-specialized and W-resident FP4xFP4 grouped MoE GEMM (flashnext_moe_fp4.cu).
++//! SM120/SM121 TMA warp-specialized persistent FP4xFP4 grouped MoE GEMM (flashnext_moe_fp4.cu).
+ const std = @import("std");
+ const driver = @import("driver.zig");
+ const module = @import("module.zig");
+@@ -17,41 +17,32 @@ const Plan = grouped.Plan;
+ /// Plan item tile height (64 pairs an item, matching CUTLASS SM120 128x64x256).
+ pub const tile_m: usize = 64;
+ 
+-/// Max K (in 64-element blocks) supported by the W-resident down kernel (K <= 640).
+-pub const max_wres_kg: usize = 10;
+-
+ /// Exact shared-memory sizes verified by static_assert in flashnext_moe_fp4.cu.
+-pub const smem_swiglu_128: u32 = 43824;
+-pub const smem_swiglu_256: u32 = 85296;
+-pub const smem_down_wres: u32 = 96304;
+-pub const smem_down_stream: u32 = 43568;
++pub const smem_swiglu_128: u32 = 46128;
++pub const smem_swiglu_256: u32 = 87600;
++pub const smem_down_s5: u32 = 73296;
++pub const smem_down_stream: u32 = 45616;
+ 
+-/// Scratch byte layout inside s.moe_act (activations, quantized input rows, expert spans).
++/// Scratch byte layout inside s.moe_act (tiled intermediate activations + quantized input rows).
+ pub const Scratch = struct {
+     act_codes_off: usize,
+     act_scales_off: usize,
+     x_rows_off: usize,
+-    exp_first_off: usize,
+-    exp_nitems_off: usize,
+     total_bytes: usize,
+ 
+     pub fn layout(items: usize, width: usize, n_rows: usize, dims: usize, experts: usize) Scratch {
++        _ = experts;
+         const kg_dn = (width + 63) / 64;
+         const ac_bytes = items * kg_dn * 2048;
+         const as_off = std.mem.alignForward(usize, ac_bytes, 256);
+         const as_bytes = items * kg_dn * 256;
+         const xr_off = std.mem.alignForward(usize, as_off + as_bytes, 256);
+         const xr_bytes = ck.rowsBytes(n_rows, dims);
+-        const ef_off = std.mem.alignForward(usize, xr_off + xr_bytes, 256);
+-        const ef_bytes = experts * 4;
+-        const en_off = std.mem.alignForward(usize, ef_off + ef_bytes, 256);
+-        const total = std.mem.alignForward(usize, en_off + ef_bytes, 256);
++        const total = std.mem.alignForward(usize, xr_off + xr_bytes, 256);
+         return .{
+             .act_codes_off = 0,
+             .act_scales_off = as_off,
+             .x_rows_off = xr_off,
+-            .exp_first_off = ef_off,
+-            .exp_nitems_off = en_off,
+             .total_bytes = total,
+         };
+     }
+@@ -74,48 +65,45 @@ pub const XScratch = struct {
+ 
+ pub const MoeFp4 = struct {
+     mod: Module,
+-    spans: Function,
+     gather_a: Function,
+     swiglu_128: Function,
+     swiglu_256: Function,
+-    down_wres_f32: Function,
+-    down_wres_bf16: Function,
++    down_s5_f32: Function,
++    down_s5_bf16: Function,
+     down_stream_f32: Function,
+     down_stream_bf16: Function,
+     sms: usize,
+     /// True selects 2-block/SM BK=128 swiglu; false selects 1-block/SM BK=256 swiglu.
+     use_swiglu_128: bool,
+-    /// True selects W-resident down (for K <= 640); false selects 2-block/SM streaming down.
+-    use_down_wres: bool,
++    /// True selects 1-block/SM 5-stage down (matching CUTLASS); false selects 2-block/SM 3-stage down.
++    use_down_s5: bool,
+ 
+     pub fn load(d: *const Driver, sms: usize) !MoeFp4 {
+         if (!kernels.available) return error.BuiltWithoutKernels;
+         var mod = try Module.load(d, kernels.flashnext_moe_fp4);
+         errdefer mod.unload();
+-        const spans = try mod.function("tf_moe_fp4_spans");
+         const gather_a = try mod.function("tf_moe_fp4_gather_a");
+         const sw128 = try mod.function("tf_moe_fp4_swiglu_128");
+         const sw256 = try mod.function("tf_moe_fp4_swiglu_256");
+-        const dw_f32 = try mod.function("tf_moe_fp4_down_wres_f32");
+-        const dw_bf16 = try mod.function("tf_moe_fp4_down_wres_bf16");
++        const d5_f32 = try mod.function("tf_moe_fp4_down_s5_f32");
++        const d5_bf16 = try mod.function("tf_moe_fp4_down_s5_bf16");
+         const ds_f32 = try mod.function("tf_moe_fp4_down_stream_f32");
+         const ds_bf16 = try mod.function("tf_moe_fp4_down_stream_bf16");
+         try sw256.allowDynamicShared(smem_swiglu_256);
+-        try dw_f32.allowDynamicShared(smem_down_wres);
+-        try dw_bf16.allowDynamicShared(smem_down_wres);
++        try d5_f32.allowDynamicShared(smem_down_s5);
++        try d5_bf16.allowDynamicShared(smem_down_s5);
+         return .{
+             .mod = mod,
+-            .spans = spans,
+             .gather_a = gather_a,
+             .swiglu_128 = sw128,
+             .swiglu_256 = sw256,
+-            .down_wres_f32 = dw_f32,
+-            .down_wres_bf16 = dw_bf16,
++            .down_s5_f32 = d5_f32,
++            .down_s5_bf16 = d5_bf16,
+             .down_stream_f32 = ds_f32,
+             .down_stream_bf16 = ds_bf16,
+             .sms = @max(1, sms),
+             .use_swiglu_128 = false,
+-            .use_down_wres = true,
++            .use_down_s5 = true,
+         };
+     }
+ 
+@@ -123,18 +111,6 @@ pub const MoeFp4 = struct {
+         self.mod.unload();
+     }
+ 
+-    /// Build per-expert [first_item, num_items] spans from the routed plan.
+-    pub fn buildSpans(self: *const MoeFp4, s: Stream, p: Plan, experts: usize, skip: i32, exp_first: u64, exp_nitems: u64) !void {
+-        var a: launch_.Args = .{};
+-        a.add(p.items);
+-        a.add(p.counts);
+-        a.add(@as(i32, @intCast(experts)));
+-        a.add(skip);
+-        a.add(exp_first);
+-        a.add(exp_nitems);
+-        try launch_.launch(self.spans, .{ .grid = .{ .x = 1 }, .block = .{ .x = 256 } }, s, &a);
+-    }
+-
+     /// Gather quantized input rows into TMA-ready contiguous swizzled item tiles.
+     pub fn gatherA(
+         self: *const MoeFp4,
+@@ -149,7 +125,7 @@ pub const MoeFp4 = struct {
+         out_scales: u64,
+     ) !void {
+         const xs = x_rows + n_rows * dims / 2;
+-        const grid = self.sms * 8;
++        const grid = self.sms * 4;
+         var a: launch_.Args = .{};
+         a.add(x_rows);
+         a.add(xs);
+@@ -162,7 +138,7 @@ pub const MoeFp4 = struct {
+         try launch_.launch(self.gather_a, .{ .grid = .{ .x = @intCast(grid) }, .block = .{ .x = 256 } }, s, &a);
+     }
+ 
+-    /// Fused gate-up SwiGLU into TMA-ready tiled NVFP4 activations using 1D TMA on gathered A and W.
++    /// Fused gate-up SwiGLU into TMA-ready tiled NVFP4 activations using persistent (it, ct) 1D TMA.
+     pub fn swigluUp(
+         self: *const MoeFp4,
+         s: Stream,
+@@ -170,45 +146,44 @@ pub const MoeFp4 = struct {
+         a_tiled: u64,
+         sa_tiled: u64,
+         p: Plan,
+-        exp_first: u64,
+-        exp_nitems: u64,
+         act_codes: u64,
+         act_scales: u64,
+     ) !void {
+         const nt = ((l.width * 2 / 64) + 1) / 2;
+-        const max_grid = l.experts * nt;
+-        if (max_grid == 0) return;
++        if (l.experts == 0 or nt == 0) return;
+         const f = if (self.use_swiglu_128) self.swiglu_128 else self.swiglu_256;
+         const smem = if (self.use_swiglu_128) smem_swiglu_128 else smem_swiglu_256;
+-        const grid = @min(max_grid, if (self.use_swiglu_128) self.sms * 2 else self.sms);
++        const grid = if (self.use_swiglu_128) self.sms * 2 else self.sms;
+         var a: launch_.Args = .{};
+         for ([_]u64{ a_tiled, sa_tiled, l.up, l.up_s, l.up_alpha }) |v| a.add(v);
+         a.add(@as(i32, @intCast(l.dims)));
+         a.add(@as(i32, @intCast(l.width * 2)));
+         a.add(@as(i32, @intCast(l.experts)));
+-        for ([_]u64{ exp_first, exp_nitems, p.items, act_codes, act_scales, l.down_g }) |v| a.add(v);
++        for ([_]u64{ p.items, p.counts }) |v| a.add(v);
++        a.add(l.skip);
++        for ([_]u64{ act_codes, act_scales, l.down_g }) |v| a.add(v);
+         a.add(l.limit);
+         try launch_.launch(f, .{ .grid = .{ .x = @intCast(grid) }, .block = .{ .x = 288 }, .shared = smem }, s, &a);
+     }
+ 
+-    /// Routed down projection from `swigluUp`'s tiled activations to FP32 (`y_bf16 = false`) or BF16 (`y_bf16 = true`).
+-    pub fn swigluDown(self: *const MoeFp4, s: Stream, l: ck.Swiglu, act_codes: u64, act_scales: u64, p: Plan, exp_first: u64, exp_nitems: u64, out: u64, y_bf16: bool) !void {
++    /// Routed down projection from swigluUp tiled activations to FP32 (`y_bf16 = false`) or BF16 (`y_bf16 = true`).
++    pub fn swigluDown(self: *const MoeFp4, s: Stream, l: ck.Swiglu, act_codes: u64, act_scales: u64, p: Plan, out: u64, y_bf16: bool) !void {
+         const nt = ((l.dims / 64) + 1) / 2;
+-        const max_grid = l.experts * nt;
+-        if (max_grid == 0) return;
+-        const wres = self.use_down_wres and (l.width / 64) <= max_wres_kg;
+-        const grid = @min(max_grid, if (wres) self.sms else self.sms * 2);
+-        const f = if (wres)
+-            (if (y_bf16) self.down_wres_bf16 else self.down_wres_f32)
++        if (l.experts == 0 or nt == 0) return;
++        const grid = if (self.use_down_s5) self.sms else self.sms * 2;
++        const f = if (self.use_down_s5)
++            (if (y_bf16) self.down_s5_bf16 else self.down_s5_f32)
+         else
+             (if (y_bf16) self.down_stream_bf16 else self.down_stream_f32);
+-        const smem = if (wres) smem_down_wres else smem_down_stream;
++        const smem = if (self.use_down_s5) smem_down_s5 else smem_down_stream;
+         var a: launch_.Args = .{};
+         for ([_]u64{ act_codes, act_scales, l.down, l.down_s, l.down_alpha }) |v| a.add(v);
+         a.add(@as(i32, @intCast(l.width)));
+         a.add(@as(i32, @intCast(l.dims)));
+         a.add(@as(i32, @intCast(l.experts)));
+-        for ([_]u64{ exp_first, exp_nitems, p.items, p.members, out }) |v| a.add(v);
++        for ([_]u64{ p.items, p.counts }) |v| a.add(v);
++        a.add(l.skip);
++        for ([_]u64{ p.members, out }) |v| a.add(v);
+         try launch_.launch(f, .{ .grid = .{ .x = @intCast(grid) }, .block = .{ .x = 288 }, .shared = smem }, s, &a);
+     }
+ };
+diff --git a/zig/src/families/flashnext/cuda_ck_experts.zig b/zig/src/families/flashnext/cuda_ck_experts.zig
+index 6d7383faf..05d790317 100644
+--- a/zig/src/families/flashnext/cuda_ck_experts.zig
++++ b/zig/src/families/flashnext/cuda_ck_experts.zig
+@@ -158,15 +158,12 @@ pub fn runOut(self: anytype, owned: *const routed.Owned, f: *const Factors, pick
+             const act_codes = base + scratch.act_codes_off;
+             const act_scales = base + scratch.act_scales_off;
+             const rows = base + scratch.x_rows_off;
+-            const exp_first = base + scratch.exp_first_off;
+-            const exp_nitems = base + scratch.exp_nitems_off;
+             const a_tiled = s.ple_part + xs_lay.codes_off;
+             const sa_tiled = s.ple_part + xs_lay.scales_off;
+-            try fp4.buildSpans(self.stream, plan, owned.count, l.skip, exp_first, exp_nitems);
+             try k.quant4(self.stream, s.mixed, wt.dims, n, wt.dims, l.up_act, rows);
+             try fp4.gatherA(self.stream, rows, n, wt.dims, wt.slots, plan, l.skip, a_tiled, sa_tiled);
+-            try fp4.swigluUp(self.stream, l, a_tiled, sa_tiled, plan, exp_first, exp_nitems, act_codes, act_scales);
+-            try fp4.swigluDown(self.stream, l, act_codes, act_scales, plan, exp_first, exp_nitems, out, y_bf16);
++            try fp4.swigluUp(self.stream, l, a_tiled, sa_tiled, plan, act_codes, act_scales);
++            try fp4.swigluDown(self.stream, l, act_codes, act_scales, plan, out, y_bf16);
+             return;
+         }
+     }
+diff --git a/zig/tests/cuda/contract_moe_fp4.zig b/zig/tests/cuda/contract_moe_fp4.zig
+index 7f3e7a887..07eac54a7 100644
+--- a/zig/tests/cuda/contract_moe_fp4.zig
++++ b/zig/tests/cuda/contract_moe_fp4.zig
+@@ -298,16 +298,13 @@ pub const Fused = struct {
+         const xlay = cuda.moe_fp4.XScratch.layout(items64, l.dims);
+         const ac = self.scratch + lay.act_codes_off;
+         const as = self.scratch + lay.act_scales_off;
+-        const ef = self.scratch + lay.exp_first_off;
+-        const en = self.scratch + lay.exp_nitems_off;
+         const at = self.x_tiled + xlay.codes_off;
+         const sat = self.x_tiled + xlay.scales_off;
+         var runner = self.fp4.*;
+-        if (self.kind == .stream_f32) runner.use_down_wres = false;
+-        try runner.buildSpans(self.rig.s, self.plan64, ids, l.skip, ef, en);
++        if (self.kind == .stream_f32) runner.use_down_s5 = false;
+         try runner.gatherA(self.rig.s, self.xd, self.shape.rows, l.dims, slots, self.plan64, l.skip, at, sat);
+-        try runner.swigluUp(self.rig.s, l, at, sat, self.plan64, ef, en, ac, as);
+-        try runner.swigluDown(self.rig.s, l, ac, as, self.plan64, ef, en, self.out, self.kind == .wres_bf16);
++        try runner.swigluUp(self.rig.s, l, at, sat, self.plan64, ac, as);
++        try runner.swigluDown(self.rig.s, l, ac, as, self.plan64, self.out, self.kind == .wres_bf16);
+         try self.rig.s.synchronize();
+     }
+ 
+-- 
+2.43.0
+
