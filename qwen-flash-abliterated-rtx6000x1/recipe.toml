@@ -17,7 +17,7 @@ port = 8090
 rev = "af19cdc4f6d3d5adb718dd9c53508722a575e597"
 testkit = ">=0.1,<1"
 
-# Upstream main plus nine series, applied in order: patches/loader reads the shipped pack's ModelOpt config
+# Upstream main plus ten series, applied in order: patches/loader reads the shipped pack's ModelOpt config
 # and fused BF16 MTP experts; patches/tp1 (to 0011) the one-GPU lanes, each series switch off by default
 # except TF_FLASHNEXT_KEPT; patches/re-pin reconciles the two series' own re-pin patches, which were each
 # written against its series alone and do not stack: it carries their union, every row the hash of this
@@ -31,11 +31,13 @@ testkit = ">=0.1,<1"
 # expert rows in bf16 for the hyper-connection writeback; other long-prompt tokens, unset nothing changes.
 # patches/gdn-wy adds TF_FLASHNEXT_GDN_WY (the fast profile): a prompt pass's DeltaNet layers as a chunked WY
 # recurrence on bf16 Tensor-Core tiles; other long-prompt tokens, unset nothing loads.
+# patches/moe-fp4 adds TF_FLASHNEXT_MOE_FP4 (the moe-fp4 profile): SM120/SM121 TMA warp-specialized and W-resident
+# FP4xFP4 grouped MoE GEMM under --precision checkpoint, stacking with HC_SLOT16; unset, nothing loads.
 [engine.cuda]
 repo = "https://github.com/ashhart/TensorFold.git"
 rev = "1a3a10d9194c58decd228ce3084f1ccae885a26a"  # upstream main, 2026-11-26
-tree = "71fbfc7afa66edefcfd8e1ccf91f3a0d98477b72"
-series = ["patches/loader", "patches/tp1:0011", "patches/re-pin", "patches/disk", "patches/dynkv", "patches/precision", "patches/moe-rt4", "patches/hc-slot16", "patches/gdn-wy"]
+tree = "71cf25f1f90d50b348560d37c3d965ef0be58477"
+series = ["patches/loader", "patches/tp1:0011", "patches/re-pin", "patches/disk", "patches/dynkv", "patches/precision", "patches/moe-rt4", "patches/hc-slot16", "patches/gdn-wy", "patches/moe-fp4"]
 
 # vars are defaults that the environment overrides (NVCC=... GPU=... recipe prepare).
 # GPU is the -Dgpu target: sm_80, sm_86, sm_89, sm_110, sm_120, sm_121 or spark. CPU is the -Dcpu target: native
@@ -141,6 +143,14 @@ flags = { precision = "checkpoint" }
 inherits = "optimised"
 settings = { TF_FLASHNEXT_HC_SLOT16 = "1", TF_FLASHNEXT_GDN_WY = "1" }
 
+# Opt-in, not shipped: fast plus --precision checkpoint on the SM120/SM121 TMA warp-specialized and W-resident
+# FP4xFP4 routed MoE kernels (patches/moe-fp4). Short prompts keep w4a4's 12 decode hashes; long prompts use
+# HC_SLOT16 bf16 routed slots (README.md#the-moe-fp4-profile).
+[profile.moe-fp4]
+inherits = "fast"
+flags = { precision = "checkpoint" }
+settings = { TF_FLASHNEXT_MOE_FP4 = "1" }
+
 # The one lever outside the ship profile: NVFP4 accepts fewer drafts than FP8, so 12 greedy drafts is
 # measured by its own arm before it joins anything.
 [arm.drafts-greedy]
@@ -220,6 +230,13 @@ name = "TF_FLASHNEXT_GDN_WY"
 kind = "product"
 reason = "a prompt pass's DeltaNet layers as a chunked WY recurrence on bf16 Tensor-Core tiles (patches/gdn-wy, the fast profile): on one GB10 cold 8K +3.3% and 32K +2.5% over fast without it, other long-prompt tokens with MMLU 85.0, HumanEval 82.5 and 0/50 refusals as default; the 12 decode hashes unchanged; not yet measured on a 6000"
 doc = "README.md#the-fast-profile"
+hardware = ["rtx6000x1"]
+
+[[switch]]
+name = "TF_FLASHNEXT_MOE_FP4"
+kind = "product"
+reason = "SM120/SM121 TMA warp-specialized and W-resident FP4xFP4 grouped MoE GEMM under --precision checkpoint (patches/moe-fp4, the moe-fp4 profile): on one GB10 bit-exact with w4a4 in FP32 mode (12/12 decode hashes, cold 8K f95c702eb707), and stacked with fast (HC_SLOT16 + GDN_WY) cold 8K +9.3% (2,734 vs 2,502 tok/s) and 32K +8.5% (2,636 vs 2,429 tok/s) with eval refusal 0/50, over-refusal 0/30, MMLU 84.5%, HumanEval 80.0%; not yet measured on a 6000"
+doc = "README.md#the-moe-fp4-profile"
 hardware = ["rtx6000x1"]
 
 [[switch]]
