@@ -261,6 +261,28 @@ kernels pass unchanged). Eval on the full `moe-fp4` stack against `default`: ref
 MQ matches `w4a4`'s 12/12 decode hashes and M's cold 8K `2005ef346f93`; cold 32K gives one answer, `f509e1834c68`. Eval of MQ against `default`: refusal 0/50,
 over-refusal 0/30, MMLU 84.5%, HumanEval 80.0%, the same as M.
 
+`patches/moe-fp4` 0003 upgrades the kernels bit-for-bit identically: persistent `(it, ct)` tile scheduling across
+both SwiGLU (`BM=64, BN=128, BK=256`, 3 stages, double-buffered TMA epilogue, 96 regs) and 5-stage streaming down
+(`BM=64, BN=128, BK=128`, 5 stages, 16-byte `__stcs` stores, 95/99 regs, matching CUTLASS's SM120 tile and stage
+count), warp-coalesced `__stcs` gather (40 regs), and no `tf_moe_fp4_spans` pass (48 fewer launches per pass, zero
+register spills on `sm_120a` and `sm_121a`, eliminating static `(e, ct)` 188-SM load imbalance from 1.81x to 1.00x on
+Zipfian routing).
+
+Measured on one GB10 (served `--context 65536 --parallel 4`, ABBA, a fresh server a cell, cold prompts, tok/s):
+
+| arm | cold 8K | cold 32K |
+| --- | --- | --- |
+| `fast` (`HC_SLOT16` + `GDN_WY` + `QSA_TC`) | 2,519.2 and 2,520.0 | 2,478.2 and 2,475.1 |
+| `moe-fp4` (with `patches/moe-fp4` 0003) | 2,842.6 and 2,831.1: **+12.6%** | 2,783.5 and 2,767.7: **+12.1%** |
+
+All hashes remain bit-exact with 0001/0002: off-path `default` keeps 12/12 decode hashes and cold 8K `16307318fc93`;
+without `QSA_TC` cold 8K is `2005ef346f93` (2,826.6 tok/s) and cold 32K is `421db922074b` (2,728.5 tok/s); with
+`QSA_TC` (`moe-fp4` as shipped) cold 8K is `2005ef346f93`, cold 32K is `f509e1834c68`, `w4a4` decode hashes match
+12/12, and 16 concurrent copies agree. On `nsys` 8K on one GB10, routed MoE drops from 859.3 ms (`fast`) and 567.2 ms
+(0001/0002) to 482.0 ms (`gather_a` 36.1 + `swiglu_256` 248.1 + `down_s5_bf16` 197.8 ms). The upgraded kernels pass
+the engine's kernel contract on `sm_121` (3/3 pass gates 1 to 4, 4/4 planted controls red, 7/7 live register/smem
+limits exact; all 6 `ck swiglu` kernels pass unchanged). Not yet measured on a 6000.
+
 ## Gates
 
 `gates/hashes.json` holds the shipped pack's token hashes on one 6000 and the cold 8K row the bench's `cold.*`

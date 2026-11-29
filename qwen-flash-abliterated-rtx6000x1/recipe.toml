@@ -31,14 +31,16 @@ testkit = ">=0.1,<1"
 # expert rows in bf16 for the hyper-connection writeback; other long-prompt tokens, unset nothing changes.
 # patches/gdn-wy adds TF_FLASHNEXT_GDN_WY (the fast profile): a prompt pass's DeltaNet layers as a chunked WY
 # recurrence on bf16 Tensor-Core tiles, fused only (a 188-SM 6000 keeps the split chain); unset nothing loads.
-# patches/moe-fp4 adds TF_FLASHNEXT_MOE_FP4 (the moe-fp4 profile): SM120/SM121 TMA warp-specialized and W-resident
-# FP4xFP4 grouped MoE GEMM under --precision checkpoint, stacking with HC_SLOT16; unset, nothing loads.
+# patches/moe-fp4 adds TF_FLASHNEXT_MOE_FP4 (the moe-fp4 profile): SM120/SM121 TMA warp-specialized persistent
+# FP4xFP4 grouped MoE GEMM under --precision checkpoint (0003 upgrades to persistent (it,ct) tile scheduling,
+# 5-stage 64x128x128 down matching CUTLASS, double-buffered SwiGLU epilogue, and streaming coalesced gather),
+# stacking with HC_SLOT16; unset, nothing loads.
 # patches/qsa-tc adds TF_FLASHNEXT_QSA_TC (the fast profile): the prompt QSA block indexer's scores on bf16
 # Tensor-Core MMA tiles, within FP32 bounds of the scalar sums; other long-prompt tokens, unset nothing loads.
 [engine.cuda]
 repo = "https://github.com/ashhart/TensorFold.git"
 rev = "1a3a10d9194c58decd228ce3084f1ccae885a26a"  # upstream main, 2026-11-26
-tree = "90d9f5550f6220ccc0128b0b962f87884ef05103"
+tree = "acab76fb05d92d12b1083fb760c0309b630eb423"
 series = ["patches/loader", "patches/tp1:0011", "patches/re-pin", "patches/disk", "patches/dynkv", "patches/precision", "patches/moe-rt4", "patches/hc-slot16", "patches/gdn-wy", "patches/moe-fp4", "patches/qsa-tc"]
 
 # vars are defaults that the environment overrides (NVCC=... GPU=... recipe prepare).
@@ -145,9 +147,9 @@ flags = { precision = "checkpoint" }
 inherits = "optimised"
 settings = { TF_FLASHNEXT_HC_SLOT16 = "1", TF_FLASHNEXT_GDN_WY = "1", TF_FLASHNEXT_QSA_TC = "1" }
 
-# Opt-in, not shipped: fast plus --precision checkpoint on the SM120/SM121 TMA warp-specialized and W-resident
+# Opt-in, not shipped: fast plus --precision checkpoint on the SM120/SM121 TMA warp-specialized persistent
 # FP4xFP4 routed MoE kernels (patches/moe-fp4). Short prompts keep w4a4's 12 decode hashes; long prompts use
-# HC_SLOT16 bf16 routed slots (README.md#the-moe-fp4-profile). It keeps fast's QSA_TC: +0.8% at 8K, +1.8% at 32K.
+# HC_SLOT16 bf16 routed slots (README.md#the-moe-fp4-profile). It keeps fast's QSA_TC.
 [profile.moe-fp4]
 inherits = "fast"
 flags = { precision = "checkpoint" }
