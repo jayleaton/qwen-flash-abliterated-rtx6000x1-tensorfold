@@ -250,6 +250,29 @@ On GB10 `nsys` (8K cold pass), `tf_dense_tma_256_bf16` (380.1 ms) and `tf_dense_
 `moe-fp4 + DENSE_TMA` stack against `default`: refusal 0/50, over-refusal 0/30, MMLU 84.5% (-0.5), HumanEval 80.0%
 (-2.5). Not yet measured on a 6000.
 
+`TF_FLASHNEXT_ATTN_SPLITKV` (`patches/attn-splitkv`) replaces `fn_attn_fused` (contiguous and paged) with a 4-warp
+split-KV kernel (`fn_attn_splitkv`, `fn_attn_splitkv_paged`, 40 KiB shared memory, 2 CTAs/SM, 0 spills across all five
+served SMs) where each warp streams its own 16-key tiles with zero block syncs inside the KV loop, keeps softmax
+weights `P` directly in `m16n8k16` MMA registers without shared-memory round-trips, uses `ex2.approx.ftz.f32`, and
+merges partial outputs once at the end in fixed warp order. Unset, its image is not loaded and `default` keeps its
+recorded 12/12 decode hashes and cold 8K hash (`16307318fc93`).
+
+Measured on one GB10 (served `--context 65536 --parallel 4`, ABBA, a fresh server a cell, cold prompts, tok/s):
+
+| arm | cold 8K | cold 32K |
+| --- | --- | --- |
+| `moe-fp4` (`ATTN_SPLITKV` off) | 2,752.0 and 2,742.8 | 2,690.1 and 2,683.4 |
+| `moe-fp4` + `ATTN_SPLITKV` | 2,886.4 and 2,884.5: **+5.0%** | 2,846.6 and 2,837.7: **+5.8%** |
+| `fast` + `ATTN_SPLITKV` | 2,623.7 (**+4.1%** vs `fast`) | 2,589.3 (**+4.6%** vs `fast`) |
+
+On GB10 `nsys` (8K cold pass), `fn_attn_splitkv` runs in **230.5 ms/pass** against `fn_attn_fused`'s 374.1 ms/pass
+(**-143.6 ms/pass, -38.4%**). Both contiguous and paged kernels pass the engine's kernel contract (2/2 gates 1 to 4,
+worst 0.000 of the `attention_ref` bound, exact non-finite bytes vs float64, exact FP32 sums at k 2048, live register
+and shared-memory limits exact). All 12 decode hashes match (`*` on `fast`, `w4a4` on `moe-fp4`), 16 concurrent copies
+agree, and cold rows give one answer each (`moe-fp4`: 8K `404f41171d10`, 32K `f3a1557729c2`; `fast`: 8K
+`da812e06023f`, 32K `e04a5c12ac0d`). Eval on `moe-fp4 + ATTN_SPLITKV` against `default`: refusal 0/50, over-refusal
+0/30, MMLU 84.0% (-1.0), HumanEval 80.0% (-2.5). Not yet measured on a 6000.
+
 ## The `moe-fp4` profile
 
 `TF_FLASHNEXT_MOE_FP4` (`patches/moe-fp4`) replaces the `--precision checkpoint` prompt routed experts with SM120/SM121

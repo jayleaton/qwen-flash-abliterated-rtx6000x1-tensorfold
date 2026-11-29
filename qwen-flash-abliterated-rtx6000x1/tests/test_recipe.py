@@ -95,6 +95,7 @@ class Profiles_(unittest.TestCase):
             "TF_FLASHNEXT_GDN_WY": "1",
             "TF_FLASHNEXT_QSA_TC": "1",
             "TF_FLASHNEXT_DENSE_TMA": "1",
+            "TF_FLASHNEXT_ATTN_SPLITKV": "1",
         }
         self.assertEqual(rendered.env, profiles.render(plan(), "optimised", {}).env | levers)
         self.assertNotIn("fast", manifest.load(ROOT).ships)
