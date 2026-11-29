@@ -9,7 +9,7 @@ Every step runs the kit from a checkout of this repository (`bin/recipe ... --ki
 or from a `recipe kit` bundle for clean receipts: the bundle's kit release carries the pinned revision's
 `REVISION` file. `ENGINE` below is a prepared engine directory, `MODEL` a downloaded pack.
 
-The engine is upstream TensorFold main plus nine series, applied in order: the **loader series** (the shipped
+The engine is upstream TensorFold main plus ten series, applied in order: the **loader series** (the shipped
 pack's stated quantization and fused MTP experts do not load without it), the **one-GPU lever series**
 (`patches/tp1`), a **re-pin patch** that reconciles the two series' re-pins of upstream's serving-source
 hashes, the **disk permit** (`patches/disk`), which lets one state as long as the window reach the disk tier, the
@@ -18,8 +18,9 @@ hashes, the **disk permit** (`patches/disk`), which lets one state as long as th
 the opt-in `w4a4` profile, with its own re-pin), and the **routed-down series** (`patches/moe-rt4`:
 `TF_FLASHNEXT_MOE_RT4`, the prompt pass's routed down projection four row tiles a stage, the same bits), and the
 **bf16 slot series** (`patches/hc-slot16`: `TF_FLASHNEXT_HC_SLOT16` for the opt-in `fast` profile, other long-prompt
-tokens with `default`'s eval), and the **WY DeltaNet series** (`patches/gdn-wy`: `TF_FLASHNEXT_GDN_WY`, also in
-`fast`). The **eval harness** in the recipe's `eval/` scores refusals and
+tokens with `default`'s eval), the **WY DeltaNet series** (`patches/gdn-wy`: `TF_FLASHNEXT_GDN_WY`, also in
+`fast`), and the **FP4 TMA MoE series** (`patches/moe-fp4`: `TF_FLASHNEXT_MOE_FP4` for the opt-in `moe-fp4`
+profile). The **eval harness** in the recipe's `eval/` scores refusals and
 quality.
 
 ## 1. A GB10 (DGX Spark)

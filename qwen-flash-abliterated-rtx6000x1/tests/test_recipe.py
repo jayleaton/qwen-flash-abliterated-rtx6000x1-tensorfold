@@ -94,6 +94,12 @@ class Profiles_(unittest.TestCase):
         self.assertEqual(rendered.env, profiles.render(plan(), "optimised", {}).env | levers)
         self.assertNotIn("fast", manifest.load(ROOT).ships)
 
+    def test_the_moe_fp4_profile_is_fast_in_checkpoint_math_with_tma_moe(self):
+        rendered = profiles.render(plan(), "moe-fp4", {})
+        self.assertEqual(rendered.args, ["--context", "16384", "--parallel", "12", "--precision", "checkpoint"])
+        self.assertEqual(rendered.env, profiles.render(plan(), "fast", {}).env | {"TF_FLASHNEXT_MOE_FP4": "1"})
+        self.assertNotIn("moe-fp4", manifest.load(ROOT).ships)
+
     def test_the_one_experiment_is_measured_by_its_own_arm(self):
         rendered = profiles.render(plan(), "drafts-greedy", {})
         self.assertEqual(rendered.experiments, {"TF_FLASHNEXT_DRAFTS_GREEDY": "12"})
