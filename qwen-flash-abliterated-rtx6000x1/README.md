@@ -32,7 +32,7 @@ repository [README](../README.md) and [RUNBOOK](../RUNBOOK.md), and what is stil
 | `default` | one GPU, `--context 16384 --parallel 16`, `KEPT=device` | the shipped profile: every lane off, gated and soaked, and the reproduction reference; `KEPT=device` pins main's memory layout for that check |
 | `optimised` | `--parallel 12`: `GDN_SPLIT`, `CHUNK_SOLO` 8192, `ATTN_LANES`, `ROLL_BATCH`, `ROUTE_FUSED`, `READOUT_DECODE`, `MOE_RT4`, `KEPT=host` | every one-GPU lever: cold 8K +4.6%, x12 +8% code and +12% chat over `default`, one stream flat; not soaked yet |
 | `agent` | `optimised` less `CHUNK_SOLO` at `--context 262144 --parallel 8`, every stream on one shared K/V page pool, prompt cache 32 GiB in host RAM and on disk ([below](#prompt-states-on-nvme)) | the coding-agent window, where agents stop compacting and mis-quoting `edit` text: short chats cost little, one session can grow to 262,144 tokens; gated and soaked on a GB10 and on a 6000 (RUNBOOK G2-G9) |
-| `fast` | `optimised` plus `HC_SLOT16` | opt-in, not shipped: the prefill levers that change long-prompt tokens, each with default's eval; cold 8K +4.6% over `optimised` on a GB10 ([below](#the-fast-profile)) |
+| `fast` | `optimised` plus `HC_SLOT16`, `GDN_WY` | opt-in, not shipped: the prefill levers that change long-prompt tokens, each with default's eval; cold 8K about +7% over `optimised` on a GB10 ([below](#the-fast-profile)) |
 | `w4a4` | `optimised` plus `--precision checkpoint` | opt-in, not shipped: the routed experts in the pack's own NVFP4 x NVFP4 math; other tokens, its own hash rows; measured on a GB10 only ([below](#the-w4a4-profile)) |
 
 ## Levers and switches
@@ -54,6 +54,7 @@ lever alone.
 | `TF_FLASHNEXT_READOUT_DECODE` | `optimised` | small decode gain elsewhere | no |
 | `TF_FLASHNEXT_MOE_RT4` | `optimised` | **measured** on one GB10 (`patches/moe-rt4`): the same tokens, 12 decode hashes and the cold 8K and 32K rows; cold 8K +1.4%, 32K +1.4% between two `optimised` arms within 0.1% | on a GB10; not on a 6000 |
 | `TF_FLASHNEXT_HC_SLOT16` | `fast` | **measured** on one GB10 (`patches/hc-slot16`): cold 8K +4.6%, 32K +4.1% over `optimised`; other long-prompt tokens, default's eval ([below](#the-fast-profile)) | on a GB10; not on a 6000 |
+| `TF_FLASHNEXT_GDN_WY` | `fast` | **measured** on one GB10 (`patches/gdn-wy`): cold 8K +3.3%, 32K +2.5% over `fast` without it; other long-prompt tokens, default's eval ([below](#the-fast-profile)) | on a GB10; not on a 6000 |
 | `TF_FLASHNEXT_KV_PAGES=256`, `_KV_PAGES_ALL=1` | `agent` | **measured** on one GB10: the same tokens as fixed windows, ABBA within 0.3% at the 3% bar, and on one 6000 within 1% ([CAPACITY](docs/CAPACITY.md#one-shared-kv-pool-agent)) | |
 | `TF_FLASHNEXT_KEPT=host` | `optimised`, `agent` | frees VRAM for KV, restores cross PCIe; tokens should not depend on it | no |
 | `TF_FLASHNEXT_KEPT=device` | `default` | main's memory layout, for the reproduction check | n/a (a placement, not a lever) |
@@ -171,6 +172,24 @@ With the switch on, all 12 decode hashes match, 16 copies sent together agree, a
 (8K `c9224ae8522b`, 32K `b3f8e73c2e55`). The writeback kernel passes the engine's kernel contract (7 writeback
 kernels, gates 1 to 4). Quality against `default`, the recipe's [eval](eval/README.md) with the same flags: refusal
 0/50, over-refusal 0/30, MMLU 85.0%, HumanEval 82.5%, all the same as `default`. Not yet measured on a 6000.
+
+`TF_FLASHNEXT_GDN_WY` (`patches/gdn-wy`) runs a prompt pass's 36 DeltaNet layers as a chunked WY recurrence: 64-row
+chunks on bf16 Tensor-Core tiles, with the convolution, gates and gated norm in the same kernel (`fn_gdn_wy`; a
+split-V form on 188-SM parts). It reads the projection row as `fn_gdn_fused` does. Unset, its image is not loaded
+and the served launches are unchanged.
+
+Measured the same way on top of `HC_SLOT16` (the `fast` rows above, then this switch):
+
+| arm | cold 8K | cold 32K |
+| --- | --- | --- |
+| `optimised` + `HC_SLOT16` | 2,393 and 2,451 | 2,339 and 2,384 |
+| `fast` (+ `GDN_WY`) | 2,501 and 2,504: **+3.3%** | 2,425 and 2,415: **+2.5%** |
+
+Its decode hashes and checks are as above, with cold rows 8K `16307318fc93`, 32K `30ae77ca5664`. Unset on the
+same build, `optimised` and `optimised` + `HC_SLOT16` give their own cold rows exactly. The three WY kernels pass
+the kernel contract (gates 1 to 4: within relative L2 0.03 of `fn_gdn_fused`, the split forms bit-equal to the
+full one), and the eval with the `fast` flags is again the same as `default`'s: refusal 0/50, over-refusal 0/30,
+MMLU 85.0%, HumanEval 82.5%.
 
 ## Gates
 
