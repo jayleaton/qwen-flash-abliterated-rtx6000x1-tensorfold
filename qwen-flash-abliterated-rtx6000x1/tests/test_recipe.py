@@ -98,7 +98,6 @@ class Profiles_(unittest.TestCase):
         rendered = profiles.render(plan(), "moe-fp4", {})
         self.assertEqual(rendered.args, ["--context", "16384", "--parallel", "12", "--precision", "checkpoint"])
         fast = profiles.render(plan(), "fast", {}).env
-        del fast["TF_FLASHNEXT_QSA_TC"]
         self.assertEqual(rendered.env, fast | {"TF_FLASHNEXT_MOE_FP4": "1"})
         self.assertNotIn("moe-fp4", manifest.load(ROOT).ships)
 
