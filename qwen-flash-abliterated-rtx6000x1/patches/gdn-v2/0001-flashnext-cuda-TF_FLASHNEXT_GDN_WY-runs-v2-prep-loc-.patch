@@ -1,0 +1,969 @@
+From 725a8d71955946b69846509a52cefbac2e0c2964 Mon Sep 17 00:00:00 2001
+From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 19:17:29 +0700
+Subject: [PATCH 1/2] flashnext cuda: TF_FLASHNEXT_GDN_WY runs v2 (prep, loc,
+ rec2) on wide parts
+
+On parts with an SM for every two value heads, full heads take fn_gdn_front,
+fn_gdn_wy_prep (T, decays, betas a chunk), fn_gdn_wy_loc (every state-free
+tile a chunk, in parallel) and fn_gdn_wy_rec2 (only the state products a
+chunk, the next chunk prefetched), then fn_gdn_norm_bf16. The tiles live in
+the MoE slots, free between the writeback and the experts; without them, or
+with keep hooks, the pass takes the split chain as before. Narrow parts keep
+fused WY. The WY contract adds the v2 case within rel L2 0.03 of fn_gdn_fused.
+---
+ zig/kernels/cuda/flashnext_gdn_wy.cu          |  23 +-
+ zig/kernels/cuda/flashnext_gdn_wy_loc.cuh     | 546 ++++++++++++++++++
+ .../core/contract/flashnext_wy_records.zig    |  24 +
+ zig/src/families/flashnext/cuda_batch.zig     |   2 +-
+ .../families/flashnext/cuda_batch_kernels.zig |  18 +
+ zig/src/families/flashnext/cuda_gdn_fused.zig |  12 +-
+ zig/src/families/flashnext/cuda_gdn_wide.zig  |  85 +++
+ zig/tests/cuda/contract_flashnext_wy.zig      |  44 +-
+ 8 files changed, 745 insertions(+), 9 deletions(-)
+ create mode 100644 zig/kernels/cuda/flashnext_gdn_wy_loc.cuh
+ create mode 100644 zig/src/families/flashnext/cuda_gdn_wide.zig
+
+diff --git a/zig/kernels/cuda/flashnext_gdn_wy.cu b/zig/kernels/cuda/flashnext_gdn_wy.cu
+index 7d8f05360..2db60ac16 100644
+--- a/zig/kernels/cuda/flashnext_gdn_wy.cu
++++ b/zig/kernels/cuda/flashnext_gdn_wy.cu
+@@ -1,4 +1,4 @@
+-// TF_FLASHNEXT_GDN_WY: chunked WY Tensor-Core GDN prompt prefill, fused (a block a value head) and split-V forms.
++// TF_FLASHNEXT_GDN_WY: chunked WY Tensor-Core GDN prompt prefill, fused (a block a value head), split-V and v2 forms.
+ 
+ #include <cuda_bf16.h>
+ #include <math.h>
+@@ -49,6 +49,7 @@ __device__ __forceinline__ void load_win67_cols(
+ 
+ #include "flashnext_gdn_wy_fused.cuh"
+ #include "flashnext_gdn_wy_split.cuh"
++#include "flashnext_gdn_wy_loc.cuh"
+ 
+ // one warp a (row, value head), 256 threads, grid (rows, NV / 8): run_fused's 4-element reduction tree, its bits.
+ template <int NK, int NV>
+@@ -139,3 +140,23 @@ extern "C" __global__ void __launch_bounds__(256) fn_gdn_norm_bf16_h8(
+         const __nv_bfloat16* __restrict__ norm_w, float eps, __nv_bfloat16* __restrict__ out, float* __restrict__ xs) {
+     gdn_wy::run_norm_bf16<8, 24>(ys, P, norm_w, eps, out, xs);
+ }
++
++extern "C" __global__ void __launch_bounds__(256) fn_gdn_wy_prep(
++        const __nv_bfloat16* __restrict__ P, const float* __restrict__ a_log, const float* __restrict__ dt_bias,
++        const float* __restrict__ kn, int rows, int cut0, int cut1, __nv_bfloat16* __restrict__ TG, float* __restrict__ GB) {
++    gdn_wy::run_prep<16, 48, true>(P, a_log, dt_bias, kn, rows, cut0, cut1, TG, GB);
++}
++
++extern "C" __global__ void __launch_bounds__(256) fn_gdn_wy_loc(
++        const float* __restrict__ qn, const float* __restrict__ kn, const float* __restrict__ vn,
++        const __nv_bfloat16* __restrict__ TG, const float* __restrict__ GB, int rows, int cut0, int cut1,
++        __nv_bfloat16* __restrict__ LW) {
++    gdn_wy::run_loc<16, 48, true>(qn, kn, vn, TG, GB, rows, cut0, cut1, LW);
++}
++
++extern "C" __global__ void __launch_bounds__(256) fn_gdn_wy_rec2(
++        const __nv_bfloat16* __restrict__ LW, const float* __restrict__ GB, const float* __restrict__ state_in,
++        float* __restrict__ state_out, int rows, __nv_bfloat16* __restrict__ ys_out,
++        int cut0, float* cut0_state, int cut1, float* cut1_state) {
++    gdn_wy::run_rec2<16, 48, gdn_wy::BV_SPLIT, true>(LW, GB, state_in, state_out, rows, ys_out, cut0, cut0_state, cut1, cut1_state);
++}
+diff --git a/zig/kernels/cuda/flashnext_gdn_wy_loc.cuh b/zig/kernels/cuda/flashnext_gdn_wy_loc.cuh
+new file mode 100644
+index 000000000..95c251f6b
+--- /dev/null
++++ b/zig/kernels/cuda/flashnext_gdn_wy_loc.cuh
+@@ -0,0 +1,546 @@
++// TF_FLASHNEXT_GDN_WY on wide parts: fn_gdn_wy_prep (T, decays, betas), fn_gdn_wy_loc (state-free tiles), rec2.
++
++// The c-th chunk of a pass: 64-row steps, each cut to end at cut0 and cut1 (run_split's chunks); n 0 past the end.
++template <bool CUTS>
++__device__ __forceinline__ int2 chunk_at(int c, int rows, int cut0, int cut1) {
++    int r0 = 0, n = 0;
++    for (int i = 0; i <= c; ++i) {
++        r0 += n;
++        if (r0 >= rows) return make_int2(rows, 0);
++        n = min(BT, rows - r0);
++        if constexpr (CUTS) {
++            if (cut0 > r0 && cut0 < r0 + n) n = cut0 - r0;
++            if (cut1 > r0 && cut1 < r0 + n) n = cut1 - r0;
++        }
++    }
++    return make_int2(r0, n);
++}
++
++// The workspace of chunk c, value head hv: T (64 x 64 bf16) at TG, cumulative decay then beta (2 x 64 fp32) at GB.
++constexpr int PREP_T = BT * BT, PREP_G = 2 * BT;
++
++// fn_gdn_wy_prep's body, grid (chunks, NV), 256 threads: run_split's decays, A and inverse for one chunk.
++template <int NK, int NV, bool CUTS>
++__device__ __forceinline__ void run_prep(
++        const __nv_bfloat16* __restrict__ P,
++        const float* __restrict__ a_log,
++        const float* __restrict__ dt_bias,
++        const float* __restrict__ kn,
++        int rows, int cut0, int cut1,
++        __nv_bfloat16* __restrict__ TG,
++        float* __restrict__ GB) {
++    constexpr int C = 2 * NK * DK + NV * DV;
++    constexpr int PW = C + NV * DV + 2 * NV;
++    const int2 ch = chunk_at<CUTS>(blockIdx.x, rows, cut0, cut1);
++    const int r0 = ch.x, n = ch.y;
++    if (n == 0) return;
++    const int hv = blockIdx.y, hk = hv / (NV / NK);
++    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
++    const int g8 = lane >> 2, t4 = lane & 3;
++    const int wm = warp >> 1, wn = warp & 1;
++
++    extern __shared__ __align__(128) unsigned char raw_smem[];
++    auto* K_s = reinterpret_cast<__nv_bfloat16(*)[DK + 8]>(raw_smem + 0 * MAT128);
++    auto* A_s = reinterpret_cast<float(*)[BT + 4]>(raw_smem + 1 * MAT128);
++    auto* W_s = reinterpret_cast<__nv_bfloat16(*)[DK + 8]>(raw_smem + 2 * MAT128);
++    auto* T_s = reinterpret_cast<__nv_bfloat16(*)[BT + 8]>(raw_smem + 3 * MAT128);
++    float* g_s = reinterpret_cast<float*>(raw_smem + 3 * MAT128 + BT * (BT + 8) * 2);
++    float* b_s = g_s + BT;
++
++    const float alog_v = a_log[hv], dt_v = dt_bias[hv];
++    if (tid < BT) {
++        float gi = 0.0f, bi = 0.0f;
++        if (tid < n) {
++            const float b_in = __bfloat162float(P[static_cast<size_t>(r0 + tid) * PW + C + NV * DV + hv]);
++            const float a_in = __bfloat162float(P[static_cast<size_t>(r0 + tid) * PW + C + NV * DV + NV + hv]);
++            gi = -expf(alog_v) * softplusf_(a_in + dt_v);
++            bi = bf(sigmoidf_(b_in));
++        }
++        g_s[tid] = gi; b_s[tid] = bi;
++    }
++    for (int idx = tid; idx < BT * (DK / 4); idx += 256) {
++        const int r = idx / (DK / 4), c4 = (idx % (DK / 4)) * 4;
++        float4 k = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
++        if (r < n) k = *reinterpret_cast<const float4*>(kn + (static_cast<size_t>(r0 + r) * NK + hk) * DK + c4);
++        K_s[r][c4 + 0] = f2bf(k.x); K_s[r][c4 + 1] = f2bf(k.y); K_s[r][c4 + 2] = f2bf(k.z); K_s[r][c4 + 3] = f2bf(k.w);
++    }
++    __syncthreads();
++    if (tid == 0) {
++        float acc = 0.0f;
++        for (int i = 0; i < BT; ++i) { acc += g_s[i]; g_s[i] = acc; }
++    }
++    __syncthreads();
++
++        {
++            const int m0 = wm * 16, n0 = wn * 32;
++            float acc[4][4] = {};
++            const int ra = m0 + (lane & 7) + ((lane >> 3) & 1) * 8;
++            const int ka_off = (lane >> 4) * 8;
++            const int nb_off = (lane >> 4) * 8 + (lane & 7);
++            const int kb_off = ((lane >> 3) & 1) * 8;
++            for (int k0 = 0; k0 < DK; k0 += 16) {
++                uint32_t a[4], b0[4], b1[4];
++                ldmatrix4(a, &K_s[ra][k0 + ka_off]);
++                ldmatrix4(b0, &K_s[n0 + nb_off][k0 + kb_off]);
++                ldmatrix4(b1, &K_s[n0 + 16 + nb_off][k0 + kb_off]);
++                mma(acc[0], a, b0[0], b0[1]); mma(acc[1], a, b0[2], b0[3]);
++                mma(acc[2], a, b1[0], b1[1]); mma(acc[3], a, b1[2], b1[3]);
++            }
++#pragma unroll
++            for (int j = 0; j < 4; ++j) {
++                const int c0 = n0 + j * 8 + 2 * t4;
++                const int r_lo = m0 + g8, r_hi = r_lo + 8;
++                const float g_lo = g_s[r_lo], bl = b_s[r_lo];
++                const float g_hi = g_s[r_hi], bh = b_s[r_hi];
++                A_s[r_lo][c0 + 0] = (r_lo > c0 + 0) ? (bl * expf(g_lo - g_s[c0 + 0]) * acc[j][0]) : 0.0f;
++                A_s[r_lo][c0 + 1] = (r_lo > c0 + 1) ? (bl * expf(g_lo - g_s[c0 + 1]) * acc[j][1]) : 0.0f;
++                A_s[r_hi][c0 + 0] = (r_hi > c0 + 0) ? (bh * expf(g_hi - g_s[c0 + 0]) * acc[j][2]) : 0.0f;
++                A_s[r_hi][c0 + 1] = (r_hi > c0 + 1) ? (bh * expf(g_hi - g_s[c0 + 1]) * acc[j][3]) : 0.0f;
++            }
++        }
++        __syncthreads();
++
++        if (warp < 4 && lane < 16) {
++            const int b0 = warp * 16, j = lane;
++            float col_t[16];
++#pragma unroll
++            for (int i = 0; i < 16; ++i) col_t[i] = (i == j) ? 1.0f : 0.0f;
++            for (int i = j + 1; i < 16; ++i) {
++                float s = -A_s[b0 + i][b0 + j];
++                for (int m = j + 1; m < i; ++m) s -= A_s[b0 + i][b0 + m] * col_t[m];
++                col_t[i] = s;
++            }
++#pragma unroll
++            for (int i = 0; i < 16; ++i) A_s[b0 + i][b0 + j] = col_t[i];
++        }
++        __syncthreads();
++
++        for (int idx = tid; idx < BT * BT; idx += 256) {
++            const int r = idx >> 6, c = idx & 63;
++            T_s[r][c] = (r >= c) ? f2bf(A_s[r][c]) : f2bf(0.0f);
++        }
++        __syncthreads();
++
++        if (warp < 2) {
++            const int rb = (warp * 2 + 1) * 16, cb = (warp * 2) * 16;
++            const int ka_off = (lane >> 4) * 8;
++            uint32_t a10[4], t00[4], t11[4];
++            ldmatrix4(a10, &T_s[rb + (lane & 7) + ((lane >> 3) & 1) * 8][cb + ka_off]);
++            ldmatrix4t(t00, &T_s[cb + (lane & 15)][cb + (lane >> 4) * 8]);
++            float m1[2][4] = {};
++            mma(m1[0], a10, t00[0], t00[1]); mma(m1[1], a10, t00[2], t00[3]);
++            *reinterpret_cast<__nv_bfloat162*>(&T_s[rb + g8][cb + 2 * t4]) = __floats2bfloat162_rn(m1[0][0], m1[0][1]);
++            *reinterpret_cast<__nv_bfloat162*>(&T_s[rb + g8 + 8][cb + 2 * t4]) = __floats2bfloat162_rn(m1[0][2], m1[0][3]);
++            *reinterpret_cast<__nv_bfloat162*>(&T_s[rb + g8][cb + 8 + 2 * t4]) = __floats2bfloat162_rn(m1[1][0], m1[1][1]);
++            *reinterpret_cast<__nv_bfloat162*>(&T_s[rb + g8 + 8][cb + 8 + 2 * t4]) = __floats2bfloat162_rn(m1[1][2], m1[1][3]);
++            __syncwarp();
++            ldmatrix4(t11, &T_s[rb + (lane & 7) + ((lane >> 3) & 1) * 8][rb + ka_off]);
++            ldmatrix4t(t00, &T_s[rb + (lane & 15)][cb + (lane >> 4) * 8]);
++            float m2[2][4] = {};
++            mma(m2[0], t11, t00[0], t00[1]); mma(m2[1], t11, t00[2], t00[3]);
++            *reinterpret_cast<__nv_bfloat162*>(&T_s[rb + g8][cb + 2 * t4]) = __floats2bfloat162_rn(-m2[0][0], -m2[0][1]);
++            *reinterpret_cast<__nv_bfloat162*>(&T_s[rb + g8 + 8][cb + 2 * t4]) = __floats2bfloat162_rn(-m2[0][2], -m2[0][3]);
++            *reinterpret_cast<__nv_bfloat162*>(&T_s[rb + g8][cb + 8 + 2 * t4]) = __floats2bfloat162_rn(-m2[1][0], -m2[1][1]);
++            *reinterpret_cast<__nv_bfloat162*>(&T_s[rb + g8 + 8][cb + 8 + 2 * t4]) = __floats2bfloat162_rn(-m2[1][2], -m2[1][3]);
++        }
++        __syncthreads();
++
++        if (warp < 4) {
++            const int m0 = (warp >> 1) * 16, n0 = (warp & 1) * 16;
++            const int ka_off = (lane >> 4) * 8;
++            float m1[2][4] = {};
++            for (int k0 = 0; k0 < 32; k0 += 16) {
++                uint32_t a[4], b[4];
++                ldmatrix4(a, &T_s[32 + m0 + (lane & 7) + ((lane >> 3) & 1) * 8][k0 + ka_off]);
++                ldmatrix4t(b, &T_s[k0 + (lane & 15)][n0 + (lane >> 4) * 8]);
++                mma(m1[0], a, b[0], b[1]); mma(m1[1], a, b[2], b[3]);
++            }
++            *reinterpret_cast<__nv_bfloat162*>(&W_s[m0 + g8][n0 + 2 * t4]) = __floats2bfloat162_rn(m1[0][0], m1[0][1]);
++            *reinterpret_cast<__nv_bfloat162*>(&W_s[m0 + g8 + 8][n0 + 2 * t4]) = __floats2bfloat162_rn(m1[0][2], m1[0][3]);
++            *reinterpret_cast<__nv_bfloat162*>(&W_s[m0 + g8][n0 + 8 + 2 * t4]) = __floats2bfloat162_rn(m1[1][0], m1[1][1]);
++            *reinterpret_cast<__nv_bfloat162*>(&W_s[m0 + g8 + 8][n0 + 8 + 2 * t4]) = __floats2bfloat162_rn(m1[1][2], m1[1][3]);
++        }
++        __syncthreads();
++        if (warp < 4) {
++            const int m0 = (warp >> 1) * 16, n0 = (warp & 1) * 16;
++            const int ka_off = (lane >> 4) * 8;
++            float m2[2][4] = {};
++            for (int k0 = 0; k0 < 32; k0 += 16) {
++                uint32_t a[4], b[4];
++                ldmatrix4(a, &T_s[32 + m0 + (lane & 7) + ((lane >> 3) & 1) * 8][32 + k0 + ka_off]);
++                ldmatrix4t(b, &W_s[k0 + (lane & 15)][n0 + (lane >> 4) * 8]);
++                mma(m2[0], a, b[0], b[1]); mma(m2[1], a, b[2], b[3]);
++            }
++            *reinterpret_cast<__nv_bfloat162*>(&T_s[32 + m0 + g8][n0 + 2 * t4]) = __floats2bfloat162_rn(-m2[0][0], -m2[0][1]);
++            *reinterpret_cast<__nv_bfloat162*>(&T_s[32 + m0 + g8 + 8][n0 + 2 * t4]) = __floats2bfloat162_rn(-m2[0][2], -m2[0][3]);
++            *reinterpret_cast<__nv_bfloat162*>(&T_s[32 + m0 + g8][n0 + 8 + 2 * t4]) = __floats2bfloat162_rn(-m2[1][0], -m2[1][1]);
++            *reinterpret_cast<__nv_bfloat162*>(&T_s[32 + m0 + g8 + 8][n0 + 8 + 2 * t4]) = __floats2bfloat162_rn(-m2[1][2], -m2[1][3]);
++        }
++        __syncthreads();
++
++    const size_t at = static_cast<size_t>(blockIdx.x) * NV + hv;
++    __nv_bfloat16* tg = TG + at * PREP_T;
++    for (int idx = tid; idx < BT * (BT / 8); idx += 256) {
++        const int r = idx / (BT / 8), c8 = (idx % (BT / 8)) * 8;
++        *reinterpret_cast<uint4*>(tg + r * BT + c8) = *reinterpret_cast<const uint4*>(&T_s[r][c8]);
++    }
++    if (tid < BT) {
++        GB[at * PREP_G + tid] = g_s[tid];
++        GB[at * PREP_G + BT + tid] = b_s[tid];
++    }
++}
++
++// Chunk c, value head hv, bf16 tiles: W = T (beta e^g k), q e^g, k e^(g_last - g), U = T (beta v), then P.
++constexpr int LOC_M = BT * DK, LOC_P = BT * BT, LOC = 4 * LOC_M + LOC_P;
++
++__device__ __forceinline__ void r2_cp16(void* s, const void* g) {
++    const unsigned a = static_cast<unsigned>(__cvta_generic_to_shared(s));
++    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" ::"r"(a), "l"(g));
++}
++__device__ __forceinline__ void r2_commit() { asm volatile("cp.async.commit_group;\n" ::); }
++__device__ __forceinline__ void r2_wait_all() { asm volatile("cp.async.wait_group 0;\n" ::); }
++
++// fn_gdn_wy_loc's body, grid (chunks, NV), 256 threads: run_rec's state-free steps for all DV columns, written out.
++template <int NK, int NV, bool CUTS>
++__device__ __forceinline__ void run_loc(
++        const float* __restrict__ qn,
++        const float* __restrict__ kn,
++        const float* __restrict__ vn,
++        const __nv_bfloat16* __restrict__ TG,
++        const float* __restrict__ GB,
++        int rows, int cut0, int cut1,
++        __nv_bfloat16* __restrict__ LW) {
++    const int2 ch = chunk_at<CUTS>(blockIdx.x, rows, cut0, cut1);
++    const int r0 = ch.x, n = ch.y;
++    if (n == 0) return;
++    const int hv = blockIdx.y, hk = hv / (NV / NK);
++    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
++    const int g8 = lane >> 2, t4 = lane & 3;
++    const int wm = warp >> 1, wn = warp & 1;
++
++    extern __shared__ __align__(128) unsigned char raw_smem[];
++    auto* K_s = reinterpret_cast<__nv_bfloat16(*)[DK + 8]>(raw_smem + 0 * MAT128);
++    auto* Q_s = reinterpret_cast<__nv_bfloat16(*)[DK + 8]>(raw_smem + 1 * MAT128);
++    auto* W_s = reinterpret_cast<__nv_bfloat16(*)[DK + 8]>(raw_smem + 2 * MAT128);
++    auto* H_s = reinterpret_cast<__nv_bfloat16(*)[DK + 8]>(raw_smem + 3 * MAT128);
++    auto* V_s = reinterpret_cast<__nv_bfloat16(*)[DV + 8]>(raw_smem + 4 * MAT128);
++    auto* T_s = reinterpret_cast<__nv_bfloat16(*)[BT + 8]>(raw_smem + 5 * MAT128);
++    float* g_s = reinterpret_cast<float*>(raw_smem + 5 * MAT128 + BT * (BT + 8) * 2);
++    float* b_s = g_s + BT;
++
++    const size_t at = static_cast<size_t>(blockIdx.x) * NV + hv;
++    if (tid < BT) {
++        g_s[tid] = GB[at * PREP_G + tid];
++        b_s[tid] = GB[at * PREP_G + BT + tid];
++    }
++    for (int idx = tid; idx < BT * (BT / 8); idx += 256) {
++        const int r = idx / (BT / 8), c8 = (idx % (BT / 8)) * 8;
++        *reinterpret_cast<uint4*>(&T_s[r][c8]) = *reinterpret_cast<const uint4*>(TG + at * PREP_T + r * BT + c8);
++    }
++    for (int idx = tid; idx < BT * (DK / 4); idx += 256) {
++        const int r = idx / (DK / 4), c4 = (idx % (DK / 4)) * 4;
++        float4 k = make_float4(0.0f, 0.0f, 0.0f, 0.0f), q = k;
++        if (r < n) {
++            k = *reinterpret_cast<const float4*>(kn + (static_cast<size_t>(r0 + r) * NK + hk) * DK + c4);
++            q = *reinterpret_cast<const float4*>(qn + (static_cast<size_t>(r0 + r) * NK + hk) * DK + c4);
++        }
++        K_s[r][c4 + 0] = f2bf(k.x); K_s[r][c4 + 1] = f2bf(k.y); K_s[r][c4 + 2] = f2bf(k.z); K_s[r][c4 + 3] = f2bf(k.w);
++        Q_s[r][c4 + 0] = f2bf(q.x); Q_s[r][c4 + 1] = f2bf(q.y); Q_s[r][c4 + 2] = f2bf(q.z); Q_s[r][c4 + 3] = f2bf(q.w);
++    }
++    __syncthreads();
++    for (int idx = tid; idx < BT * (DK / 4); idx += 256) {
++        const int r = idx / (DK / 4), c4 = (idx % (DK / 4)) * 4;
++        const float sc = (r < n) ? (b_s[r] * expf(g_s[r])) : 0.0f;
++#pragma unroll
++        for (int i = 0; i < 4; ++i) H_s[r][c4 + i] = f2bf(__bfloat162float(K_s[r][c4 + i]) * sc);
++    }
++    for (int idx = tid; idx < BT * DV; idx += 256) {
++        const int r = idx / DV, cc = idx % DV;
++        V_s[r][cc] = (r < n) ? f2bf(vn[static_cast<size_t>(r0 + r) * NV * DV + hv * DV + cc] * b_s[r]) : f2bf(0.0f);
++    }
++    __syncthreads();
++
++    float au[DV / 16][4] = {};
++    {
++        const int m0 = wm * 16, n_base = wn * 64;
++        const int ra = m0 + (lane & 7) + ((lane >> 3) & 1) * 8;
++        const int ka_off = (lane >> 4) * 8;
++        for (int nt = 0; nt < 2; ++nt) {
++            const int n0 = n_base + nt * 32;
++            float aw[4][4] = {};
++            for (int k0 = 0; k0 < BT; k0 += 16) {
++                uint32_t a[4], b0[4], b1[4];
++                ldmatrix4(a, &T_s[ra][k0 + ka_off]);
++                ldmatrix4t(b0, &H_s[k0 + (lane & 15)][n0 + (lane >> 4) * 8]);
++                ldmatrix4t(b1, &H_s[k0 + (lane & 15)][n0 + 16 + (lane >> 4) * 8]);
++                mma(aw[0], a, b0[0], b0[1]); mma(aw[1], a, b0[2], b0[3]);
++                mma(aw[2], a, b1[0], b1[1]); mma(aw[3], a, b1[2], b1[3]);
++            }
++#pragma unroll
++            for (int j = 0; j < 4; ++j) {
++                const int col = n0 + j * 8 + 2 * t4;
++                *reinterpret_cast<__nv_bfloat162*>(&W_s[m0 + g8][col]) = __floats2bfloat162_rn(aw[j][0], aw[j][1]);
++                *reinterpret_cast<__nv_bfloat162*>(&W_s[m0 + g8 + 8][col]) = __floats2bfloat162_rn(aw[j][2], aw[j][3]);
++            }
++        }
++        const int vn0 = wn * (DV / 2);
++        for (int k0 = 0; k0 < BT; k0 += 16) {
++            uint32_t a[4];
++            ldmatrix4(a, &T_s[ra][k0 + ka_off]);
++#pragma unroll
++            for (int j = 0; j < DV / 16; j += 2) {
++                uint32_t b[4];
++                ldmatrix4t(b, &V_s[k0 + (lane & 15)][vn0 + j * 8 + (lane >> 4) * 8]);
++                mma(au[j + 0], a, b[0], b[1]);
++                mma(au[j + 1], a, b[2], b[3]);
++            }
++        }
++    }
++    __syncthreads();
++    {
++        const int m0 = wm * 16, vn0 = wn * (DV / 2);
++#pragma unroll
++        for (int j = 0; j < DV / 16; ++j) {
++            const int col = vn0 + j * 8 + 2 * t4;
++            *reinterpret_cast<__nv_bfloat162*>(&V_s[m0 + g8][col]) = __floats2bfloat162_rn(au[j][0], au[j][1]);
++            *reinterpret_cast<__nv_bfloat162*>(&V_s[m0 + g8 + 8][col]) = __floats2bfloat162_rn(au[j][2], au[j][3]);
++        }
++    }
++    {
++        const int m0 = wm * 16, n0 = wn * 32;
++        const int ra = m0 + (lane & 7) + ((lane >> 3) & 1) * 8;
++        const int ka_off = (lane >> 4) * 8;
++        const int nb_off = (lane >> 4) * 8 + (lane & 7);
++        const int kb_off = ((lane >> 3) & 1) * 8;
++        float acc[4][4] = {};
++        for (int k0 = 0; k0 < DK; k0 += 16) {
++            uint32_t a[4], b0[4], b1[4];
++            ldmatrix4(a, &Q_s[ra][k0 + ka_off]);
++            ldmatrix4(b0, &K_s[n0 + nb_off][k0 + kb_off]);
++            ldmatrix4(b1, &K_s[n0 + 16 + nb_off][k0 + kb_off]);
++            mma(acc[0], a, b0[0], b0[1]); mma(acc[1], a, b0[2], b0[3]);
++            mma(acc[2], a, b1[0], b1[1]); mma(acc[3], a, b1[2], b1[3]);
++        }
++        __syncthreads();
++#pragma unroll
++        for (int j = 0; j < 4; ++j) {
++            const int c0 = n0 + j * 8 + 2 * t4;
++            const int r_lo = m0 + g8, r_hi = r_lo + 8;
++            const float g_lo = g_s[r_lo], g_hi = g_s[r_hi];
++            T_s[r_lo][c0 + 0] = (r_lo >= c0 + 0) ? f2bf(expf(g_lo - g_s[c0 + 0]) * acc[j][0]) : f2bf(0.0f);
++            T_s[r_lo][c0 + 1] = (r_lo >= c0 + 1) ? f2bf(expf(g_lo - g_s[c0 + 1]) * acc[j][1]) : f2bf(0.0f);
++            T_s[r_hi][c0 + 0] = (r_hi >= c0 + 0) ? f2bf(expf(g_hi - g_s[c0 + 0]) * acc[j][2]) : f2bf(0.0f);
++            T_s[r_hi][c0 + 1] = (r_hi >= c0 + 1) ? f2bf(expf(g_hi - g_s[c0 + 1]) * acc[j][3]) : f2bf(0.0f);
++        }
++    }
++    __syncthreads();
++    const float g_last = g_s[n - 1];
++    for (int idx = tid; idx < BT * (DK / 4); idx += 256) {
++        const int r = idx / (DK / 4), c4 = (idx % (DK / 4)) * 4;
++        const float kd = (r < n) ? expf(g_last - g_s[r]) : 0.0f;
++        const float qe = (r < n) ? expf(g_s[r]) : 0.0f;
++#pragma unroll
++        for (int i = 0; i < 4; ++i) {
++            K_s[r][c4 + i] = f2bf(__bfloat162float(K_s[r][c4 + i]) * kd);
++            Q_s[r][c4 + i] = f2bf(__bfloat162float(Q_s[r][c4 + i]) * qe);
++        }
++    }
++    __syncthreads();
++    __nv_bfloat16* lw = LW + at * LOC;
++    for (int idx = tid; idx < BT * (DK / 8); idx += 256) {
++        const int r = idx / (DK / 8), c8 = (idx % (DK / 8)) * 8;
++        *reinterpret_cast<uint4*>(lw + 0 * LOC_M + r * DK + c8) = *reinterpret_cast<const uint4*>(&W_s[r][c8]);
++        *reinterpret_cast<uint4*>(lw + 1 * LOC_M + r * DK + c8) = *reinterpret_cast<const uint4*>(&Q_s[r][c8]);
++        *reinterpret_cast<uint4*>(lw + 2 * LOC_M + r * DK + c8) = *reinterpret_cast<const uint4*>(&K_s[r][c8]);
++        *reinterpret_cast<uint4*>(lw + 3 * LOC_M + r * DV + c8) = *reinterpret_cast<const uint4*>(&V_s[r][c8]);
++    }
++    for (int idx = tid; idx < BT * (BT / 8); idx += 256) {
++        const int r = idx / (BT / 8), c8 = (idx % (BT / 8)) * 8;
++        *reinterpret_cast<uint4*>(lw + 4 * LOC_M + r * BT + c8) = *reinterpret_cast<const uint4*>(&T_s[r][c8]);
++    }
++}
++
++// fn_gdn_wy_rec2's body, grid (NV, DV / BV), 256 threads: per chunk W S, q S, P (U - W S) and the state update.
++template <int NK, int NV, int BV, bool CUTS>
++__device__ __forceinline__ void run_rec2(
++        const __nv_bfloat16* __restrict__ LW,
++        const float* __restrict__ GB,
++        const float* __restrict__ state_in,
++        float* __restrict__ state_out,
++        int rows,
++        __nv_bfloat16* __restrict__ YS_out,
++        int cut0, float* cut0_state,
++        int cut1, float* cut1_state) {
++    const int hv = blockIdx.x, vb = blockIdx.y, v0 = vb * BV;
++    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
++    const int g8 = lane >> 2, t4 = lane & 3;
++    const int wm = warp >> 1, wn = warp & 1;
++
++    extern __shared__ __align__(128) unsigned char raw_smem[];
++    auto* W_s = reinterpret_cast<__nv_bfloat16(*)[DK + 8]>(raw_smem + 0 * MAT128);
++    auto* Q_s = reinterpret_cast<__nv_bfloat16(*)[DK + 8]>(raw_smem + 1 * MAT128);
++    auto* K_s = reinterpret_cast<__nv_bfloat16(*)[DK + 8]>(raw_smem + 2 * MAT128);
++    auto* P_s = reinterpret_cast<__nv_bfloat16(*)[BT + 8]>(raw_smem + 3 * MAT128);
++    auto* U_s = reinterpret_cast<__nv_bfloat16(*)[BV + 8]>(raw_smem + 3 * MAT128 + BT * (BT + 8) * 2);
++    auto* H_s = reinterpret_cast<__nv_bfloat16(*)[DK + 8]>(raw_smem + 3 * MAT128 + BT * (BT + 8) * 2 + BT * (BV + 8) * 2);
++
++    constexpr int W_M = (BV == 64) ? 4 : 2;
++    constexpr int W_N = 8 / W_M;
++    constexpr int NJ = 16 / W_N;
++    const int h_wm = warp / W_N, h_wn = warp % W_N;
++    float H[NJ][4];
++    const float* si = state_in + static_cast<size_t>(hv) * DV * DK;
++    const int h_r0 = v0 + h_wm * 16;
++#pragma unroll
++    for (int j = 0; j < NJ; ++j) {
++        const int col = h_wn * (NJ * 8) + j * 8 + 2 * t4;
++        const float2 lo = *reinterpret_cast<const float2*>(si + static_cast<size_t>(h_r0 + g8) * DK + col);
++        const float2 hi = *reinterpret_cast<const float2*>(si + static_cast<size_t>(h_r0 + g8 + 8) * DK + col);
++        H[j][0] = lo.x; H[j][1] = lo.y; H[j][2] = hi.x; H[j][3] = hi.y;
++    }
++
++    auto load_wq = [&](int c) {
++        const __nv_bfloat16* lw = LW + (static_cast<size_t>(c) * NV + hv) * LOC;
++        for (int idx = tid; idx < BT * (DK / 8); idx += 256) {
++            const int r = idx / (DK / 8), c8 = (idx % (DK / 8)) * 8;
++            r2_cp16(&W_s[r][c8], lw + 0 * LOC_M + r * DK + c8);
++            r2_cp16(&Q_s[r][c8], lw + 1 * LOC_M + r * DK + c8);
++        }
++    };
++    auto load_kpu = [&](int c) {
++        const __nv_bfloat16* lw = LW + (static_cast<size_t>(c) * NV + hv) * LOC;
++        for (int idx = tid; idx < BT * (DK / 8); idx += 256) {
++            const int r = idx / (DK / 8), c8 = (idx % (DK / 8)) * 8;
++            r2_cp16(&K_s[r][c8], lw + 2 * LOC_M + r * DK + c8);
++        }
++        for (int idx = tid; idx < BT * (BT / 8); idx += 256) {
++            const int r = idx / (BT / 8), c8 = (idx % (BT / 8)) * 8;
++            r2_cp16(&P_s[r][c8], lw + 4 * LOC_M + r * BT + c8);
++        }
++        for (int idx = tid; idx < BT * (BV / 8); idx += 256) {
++            const int r = idx / (BV / 8), c8 = (idx % (BV / 8)) * 8;
++            r2_cp16(&U_s[r][c8], lw + 3 * LOC_M + r * DV + v0 + c8);
++        }
++    };
++    load_wq(0);
++    load_kpu(0);
++    r2_commit();
++
++    int c = 0;
++    for (int r0 = 0; r0 < rows; ++c) {
++        int n = min(BT, rows - r0);
++        if constexpr (CUTS) {
++            if (cut0 > r0 && cut0 < r0 + n) n = cut0 - r0;
++            if (cut1 > r0 && cut1 < r0 + n) n = cut1 - r0;
++        }
++        const bool more = r0 + n < rows;
++        const float g_last = GB[(static_cast<size_t>(c) * NV + hv) * PREP_G + n - 1];
++#pragma unroll
++        for (int j = 0; j < NJ; ++j) {
++            const int col = h_wn * (NJ * 8) + j * 8 + 2 * t4;
++            *reinterpret_cast<__nv_bfloat162*>(&H_s[h_wm * 16 + g8][col]) = __floats2bfloat162_rn(H[j][0], H[j][1]);
++            *reinterpret_cast<__nv_bfloat162*>(&H_s[h_wm * 16 + g8 + 8][col]) = __floats2bfloat162_rn(H[j][2], H[j][3]);
++        }
++        r2_wait_all();
++        __syncthreads();
++
++        float oo[BV / 16][4] = {};
++        {
++            const int m0 = wm * 16, vn0 = wn * (BV / 2);
++            const int ra = m0 + (lane & 7) + ((lane >> 3) & 1) * 8;
++            const int ka_off = (lane >> 4) * 8;
++            const int nb_off = (lane >> 4) * 8 + (lane & 7);
++            const int kb_off = ((lane >> 3) & 1) * 8;
++            float aw[BV / 16][4] = {};
++            for (int k0 = 0; k0 < DK; k0 += 16) {
++                uint32_t a_w[4], a_q[4];
++                ldmatrix4(a_w, &W_s[ra][k0 + ka_off]);
++                ldmatrix4(a_q, &Q_s[ra][k0 + ka_off]);
++#pragma unroll
++                for (int j = 0; j < BV / 16; j += 2) {
++                    uint32_t b[4];
++                    ldmatrix4(b, &H_s[vn0 + j * 8 + nb_off][k0 + kb_off]);
++                    mma(aw[j + 0], a_w, b[0], b[1]); mma(aw[j + 1], a_w, b[2], b[3]);
++                    mma(oo[j + 0], a_q, b[0], b[1]); mma(oo[j + 1], a_q, b[2], b[3]);
++                }
++            }
++            const int r_lo = m0 + g8, r_hi = r_lo + 8;
++#pragma unroll
++            for (int j = 0; j < BV / 16; ++j) {
++                const int cc = vn0 + j * 8 + 2 * t4;
++                const __nv_bfloat162 ulo = *reinterpret_cast<const __nv_bfloat162*>(&U_s[r_lo][cc]);
++                const __nv_bfloat162 uhi = *reinterpret_cast<const __nv_bfloat162*>(&U_s[r_hi][cc]);
++                *reinterpret_cast<__nv_bfloat162*>(&U_s[r_lo][cc]) = (r_lo < n) ? __floats2bfloat162_rn(__low2float(ulo) - aw[j][0], __high2float(ulo) - aw[j][1]) : __floats2bfloat162_rn(0.0f, 0.0f);
++                *reinterpret_cast<__nv_bfloat162*>(&U_s[r_hi][cc]) = (r_hi < n) ? __floats2bfloat162_rn(__low2float(uhi) - aw[j][2], __high2float(uhi) - aw[j][3]) : __floats2bfloat162_rn(0.0f, 0.0f);
++            }
++        }
++        __syncthreads();
++        if (more) load_wq(c + 1);
++        r2_commit();
++
++        {
++            const int m0 = wm * 16, vn0 = wn * (BV / 2);
++            const int ra = m0 + (lane & 7) + ((lane >> 3) & 1) * 8;
++            const int ka_off = (lane >> 4) * 8;
++            for (int k0 = 0; k0 < BT; k0 += 16) {
++                uint32_t a[4];
++                ldmatrix4(a, &P_s[ra][k0 + ka_off]);
++#pragma unroll
++                for (int j = 0; j < BV / 16; j += 2) {
++                    uint32_t b[4];
++                    ldmatrix4t(b, &U_s[k0 + (lane & 15)][vn0 + j * 8 + (lane >> 4) * 8]);
++                    mma(oo[j + 0], a, b[0], b[1]); mma(oo[j + 1], a, b[2], b[3]);
++                }
++            }
++            const int r_lo = m0 + g8, r_hi = r_lo + 8;
++#pragma unroll
++            for (int j = 0; j < BV / 16; ++j) {
++                const int col = v0 + vn0 + j * 8 + 2 * t4;
++                if (r_lo < n) *reinterpret_cast<__nv_bfloat162*>(YS_out + (static_cast<size_t>(r0 + r_lo) * NV + hv) * DV + col) = __floats2bfloat162_rn(oo[j][0], oo[j][1]);
++                if (r_hi < n) *reinterpret_cast<__nv_bfloat162*>(YS_out + (static_cast<size_t>(r0 + r_hi) * NV + hv) * DV + col) = __floats2bfloat162_rn(oo[j][2], oo[j][3]);
++            }
++        }
++        const float decay = expf(g_last);
++#pragma unroll
++        for (int j = 0; j < NJ; ++j)
++#pragma unroll
++            for (int e = 0; e < 4; ++e) H[j][e] *= decay;
++        const int v_m0 = h_wm * 16, k_n0 = h_wn * (NJ * 8);
++        for (int t0 = 0; t0 < BT; t0 += 16) {
++            uint32_t a[4];
++            ldmatrix4t(a, &U_s[t0 + (lane & 7) + ((lane >> 4) & 1) * 8][v_m0 + ((lane >> 3) & 1) * 8]);
++#pragma unroll
++            for (int j = 0; j < NJ; j += 2) {
++                uint32_t b[4];
++                ldmatrix4t(b, &K_s[t0 + (lane & 15)][k_n0 + j * 8 + (lane >> 4) * 8]);
++                mma(H[j + 0], a, b[0], b[1]); mma(H[j + 1], a, b[2], b[3]);
++            }
++        }
++        if constexpr (CUTS) {
++            const int done = r0 + n;
++            float* cs = (done == cut0) ? cut0_state : (done == cut1) ? cut1_state : nullptr;
++            if (cs != nullptr) {
++                float* cs_out = cs + static_cast<size_t>(hv) * DV * DK;
++#pragma unroll
++                for (int j = 0; j < NJ; ++j) {
++                    const int col = h_wn * (NJ * 8) + j * 8 + 2 * t4;
++                    *reinterpret_cast<float2*>(cs_out + static_cast<size_t>(h_r0 + g8) * DK + col) = make_float2(H[j][0], H[j][1]);
++                    *reinterpret_cast<float2*>(cs_out + static_cast<size_t>(h_r0 + g8 + 8) * DK + col) = make_float2(H[j][2], H[j][3]);
++                }
++            }
++        }
++        __syncthreads();
++        if (more) load_kpu(c + 1);
++        r2_commit();
++        r0 += n;
++    }
++    r2_wait_all();
++
++    float* so = state_out + static_cast<size_t>(hv) * DV * DK;
++#pragma unroll
++    for (int j = 0; j < NJ; ++j) {
++        const int col = h_wn * (NJ * 8) + j * 8 + 2 * t4;
++        *reinterpret_cast<float2*>(so + static_cast<size_t>(h_r0 + g8) * DK + col) = make_float2(H[j][0], H[j][1]);
++        *reinterpret_cast<float2*>(so + static_cast<size_t>(h_r0 + g8 + 8) * DK + col) = make_float2(H[j][2], H[j][3]);
++    }
++}
+diff --git a/zig/src/core/contract/flashnext_wy_records.zig b/zig/src/core/contract/flashnext_wy_records.zig
+index cfc183116..fc4dd0537 100644
+--- a/zig/src/core/contract/flashnext_wy_records.zig
++++ b/zig/src/core/contract/flashnext_wy_records.zig
+@@ -4,6 +4,9 @@ const registry = @import("registry.zig");
+ 
+ pub const smem_fused: u32 = 4 * (64 * (128 + 8) * 2) + 64 * (64 + 8) * 2 + 64 * 128 * 2 + 4096;
+ pub const smem_split: u32 = 4 * (64 * (128 + 8) * 2) + 64 * (64 + 8) * 2 + 64 * (32 + 8) * 2 + 3072;
++pub const smem_prep: u32 = 3 * (64 * (128 + 8) * 2) + 64 * (64 + 8) * 2 + 512;
++pub const smem_loc: u32 = 5 * (64 * (128 + 8) * 2) + 64 * (64 + 8) * 2 + 512;
++pub const smem_rec2: u32 = 3 * (64 * (128 + 8) * 2) + 64 * (64 + 8) * 2 + 64 * (32 + 8) * 2 + 32 * (128 + 8) * 2;
+ 
+ pub const records = [_]registry.CudaRecord{
+     .{ .launch = .{ .name = "flashnext_gdn_wy fn_gdn_wy", .symbol = "fn_gdn_wy", .image = "flashnext_gdn_wy", .threads = 256, .dynamic = smem_fused, .opt_in = true }, .usage = .{
+@@ -48,6 +51,27 @@ pub const records = [_]registry.CudaRecord{
+         .{ .regs = 33, .static = 0, .bound = 256 },
+         .{ .regs = 33, .static = 0, .bound = 256 },
+     }, .later_pending = true },
++    .{ .launch = .{ .name = "flashnext_gdn_wy fn_gdn_wy_prep", .symbol = "fn_gdn_wy_prep", .image = "flashnext_gdn_wy", .threads = 256, .dynamic = smem_prep, .opt_in = true }, .usage = .{
++        .{ .regs = 40, .static = 0, .bound = 256 },
++        .{ .regs = 40, .static = 0, .bound = 256 },
++        .{ .regs = 40, .static = 0, .bound = 256 },
++        .{ .regs = 44, .static = 0, .bound = 256 },
++        .{ .regs = 44, .static = 0, .bound = 256 },
++    }, .later_pending = true },
++    .{ .launch = .{ .name = "flashnext_gdn_wy fn_gdn_wy_loc", .symbol = "fn_gdn_wy_loc", .image = "flashnext_gdn_wy", .threads = 256, .dynamic = smem_loc, .opt_in = true }, .usage = .{
++        .{ .regs = 62, .static = 0, .bound = 256 },
++        .{ .regs = 60, .static = 0, .bound = 256 },
++        .{ .regs = 60, .static = 0, .bound = 256 },
++        .{ .regs = 58, .static = 0, .bound = 256 },
++        .{ .regs = 58, .static = 0, .bound = 256 },
++    }, .later_pending = true },
++    .{ .launch = .{ .name = "flashnext_gdn_wy fn_gdn_wy_rec2", .symbol = "fn_gdn_wy_rec2", .image = "flashnext_gdn_wy", .threads = 256, .dynamic = smem_rec2, .opt_in = true }, .usage = .{
++        .{ .regs = 121, .static = 0, .bound = 256 },
++        .{ .regs = 121, .static = 0, .bound = 256 },
++        .{ .regs = 121, .static = 0, .bound = 256 },
++        .{ .regs = 73, .static = 0, .bound = 256 },
++        .{ .regs = 73, .static = 0, .bound = 256 },
++    }, .later_pending = true },
+ };
+ 
+ test "Flash Next WY GDN kernels fit every served SM within its register and shared-memory limits" {
+diff --git a/zig/src/families/flashnext/cuda_batch.zig b/zig/src/families/flashnext/cuda_batch.zig
+index 84ee25a41..bb3d9c950 100644
+--- a/zig/src/families/flashnext/cuda_batch.zig
++++ b/zig/src/families/flashnext/cuda_batch.zig
+@@ -262,7 +262,7 @@ pub fn Pass(comptime Tri: type) type {
+                 // the three in one kernel a value head: the same per-row op sequences, no fp32 rows through memory
+                 const st = self.seq.state[li].ptr;
+                 const in: gdn_fused.In = .{ .proj = s.proj, .conv = self.seq.conv[li].ptr, .cw = lw.cw.ptr, .a_log = lw.a_log.ptr, .dt = lw.dt.ptr, .state = st, .state_out = if (keep.state_out != 0) keep.state_out else st, .norm = lw.norm.ptr, .heads = h, .cuts = cuts };
+-                try gdn_fused.launchPick(g, self.k, self.stream, in, n, .{ .q = s.gq, .k = s.gk, .v = s.gv, .gb = s.ggb, .ys = s.ys }, s.gout, s.gxs);
++                try gdn_fused.launchPick(g, self.k, self.stream, in, n, .{ .q = s.gq, .k = s.gk, .v = s.gv, .gb = s.ggb, .ys = s.ys, .work = s.y, .work_bytes = if (self.hooks.keep == null) s.cap * s.slots * dims * 4 else 0 }, s.gout, s.gxs);
+             } else if (self.lanes.len == 0 and keep.log != 0) {
+                 // pending rows (one GPU, whole heads: --tp refuses them): the window goes into the log after them
+                 try late.front(self.k, self.stream, lw, s.proj, self.seq.conv[li].ptr, n, s.gq, keep);
+diff --git a/zig/src/families/flashnext/cuda_batch_kernels.zig b/zig/src/families/flashnext/cuda_batch_kernels.zig
+index b116166fe..9da453506 100644
+--- a/zig/src/families/flashnext/cuda_batch_kernels.zig
++++ b/zig/src/families/flashnext/cuda_batch_kernels.zig
+@@ -59,12 +59,14 @@ pub const WyGdn = struct {
+     fused: cuda.Function,
+     split: cuda.Function,
+     norm_bf16: cuda.Function,
++    wide: ?WyWide = null,
+ 
+     pub fn load(m: cuda.Module, comptime suffix: [:0]const u8) !WyGdn {
+         const w: WyGdn = .{
+             .fused = try m.function("fn_gdn_wy" ++ suffix),
+             .split = try m.function("fn_gdn_wy_split" ++ suffix),
+             .norm_bf16 = try m.function("fn_gdn_norm_bf16" ++ suffix),
++            .wide = if (suffix.len == 0) try WyWide.load(m) else null,
+         };
+         try w.fused.allowDynamicShared(gdn_fused.wy_smem);
+         try w.split.allowDynamicShared(gdn_fused.wy_split_smem);
+@@ -72,6 +74,22 @@ pub const WyGdn = struct {
+     }
+ };
+ 
++/// Wide parts' WY DeltaNet on full heads: prep (T, decays, betas), loc (state-free tiles), rec2 (the state products).
++pub const WyWide = struct {
++    prep: cuda.Function,
++    loc: cuda.Function,
++    rec2: cuda.Function,
++
++    pub fn load(m: cuda.Module) !WyWide {
++        const w: WyWide = .{ .prep = try m.function("fn_gdn_wy_prep"), .loc = try m.function("fn_gdn_wy_loc"), .rec2 = try m.function("fn_gdn_wy_rec2") };
++        const z = @import("cuda_gdn_wide.zig");
++        try w.prep.allowDynamicShared(z.prep_smem);
++        try w.loc.allowDynamicShared(z.loc_smem);
++        try w.rec2.allowDynamicShared(z.rec2_smem);
++        return w;
++    }
++};
++
+ /// The prompt pass's kernel forms, each switch read once at load: the pass and the disk key read these.
+ pub const Forms = struct {
+     gdn_fused: bool = true, // TF_FLASHNEXT_GDN_FUSED
+diff --git a/zig/src/families/flashnext/cuda_gdn_fused.zig b/zig/src/families/flashnext/cuda_gdn_fused.zig
+index 8958942b2..8a176cfb4 100644
+--- a/zig/src/families/flashnext/cuda_gdn_fused.zig
++++ b/zig/src/families/flashnext/cuda_gdn_fused.zig
+@@ -7,6 +7,7 @@ const parts = @import("cuda_batch_state.zig");
+ const eps = @import("cuda_prompt_wt.zig").eps;
+ const Gdn = @import("cuda_batch_kernels.zig").Gdn;
+ pub const WyGdn = @import("cuda_batch_kernels.zig").WyGdn;
++pub const wide = @import("cuda_gdn_wide.zig");
+ 
+ /// One kernel a value head for a lone stream's pass, unless TF_FLASHNEXT_GDN_FUSED=0 (three launches, the same bits).
+ pub fn on() bool {
+@@ -64,7 +65,7 @@ pub fn splitOn(sms: u32, h: Heads) bool {
+ }
+ 
+ /// The unfused rows the split form passes through memory: fn_gdn_front's outputs and the chain's readouts.
+-pub const Rows = struct { q: u64, k: u64, v: u64, gb: u64, ys: u64 };
++pub const Rows = struct { q: u64, k: u64, v: u64, gb: u64, ys: u64, work: u64 = 0, work_bytes: usize = 0 };
+ 
+ /// Chunked WY Tensor-Core GDN shared-memory sizes and launch parameters (flashnext_gdn_wy.cu).
+ pub const wy_threads: u32 = 256;
+@@ -114,10 +115,13 @@ pub fn launchWy(w: *const WyGdn, forms: anytype, stream: cuda.Stream, in: In, ro
+     return cuda.launch.launch(w.fused, .{ .grid = .{ .x = in.heads.nv }, .block = .{ .x = wy_threads }, .shared = wy_smem }, stream, &a);
+ }
+ 
+-/// The prompt GDN block: fused WY with TF_FLASHNEXT_GDN_WY where its split form is not needed, else `launchForm`.
++/// The prompt GDN block: with TF_FLASHNEXT_GDN_WY fused WY on narrow parts, v2 on wide ones, else `launchForm`.
+ pub fn launchPick(g: *const Gdn, k: anytype, stream: cuda.Stream, in: In, rows: usize, r: Rows, out: u64, xs: u64) !void {
+-    const wide = wySplitOn(k.forms.sms, in.heads);
+-    if (k.forms.gdn_wy and !wide) if (k.wySet(in.heads)) |wy| return launchWy(wy, k.forms, stream, in, rows, r.ys, out, xs);
++    const on_wide = wySplitOn(k.forms.sms, in.heads);
++    if (k.forms.gdn_wy) if (k.wySet(in.heads)) |wy| {
++        if (!on_wide) return launchWy(wy, k.forms, stream, in, rows, r.ys, out, xs);
++        if (wy.wide) |w| if (wide.fits(rows, r.work_bytes)) return wide.launch(g, w, wy.norm_bf16, stream, in, rows, r, out, xs);
++    };
+     return launchForm(g, k.forms, stream, in, rows, r, out, xs);
+ }
+ 
+diff --git a/zig/src/families/flashnext/cuda_gdn_wide.zig b/zig/src/families/flashnext/cuda_gdn_wide.zig
+new file mode 100644
+index 000000000..f4430b5ca
+--- /dev/null
++++ b/zig/src/families/flashnext/cuda_gdn_wide.zig
+@@ -0,0 +1,85 @@
++//! TF_FLASHNEXT_GDN_WY v2 on wide parts: front, prep, loc, rec2 and the bf16 norm, tiles in the free MoE slots.
++const std = @import("std");
++const cuda = @import("cuda");
++const gdn = @import("cuda_gdn.zig");
++const eps = @import("cuda_prompt_wt.zig").eps;
++
++const threads: u32 = 256;
++const bv: u32 = 32;
++pub const prep_smem: u32 = 3 * (64 * (128 + 8) * 2) + 64 * (64 + 8) * 2 + 512;
++pub const loc_smem: u32 = 5 * (64 * (128 + 8) * 2) + 64 * (64 + 8) * 2 + 512;
++pub const rec2_smem: u32 = 3 * (64 * (128 + 8) * 2) + 64 * (64 + 8) * 2 + 64 * (bv + 8) * 2 + bv * (128 + 8) * 2;
++
++const bt: usize = 64;
++const dk: usize = 128;
++/// fn_gdn_wy_prep's T (64 x 64 bf16) and decays then betas (2 x 64 fp32), a chunk and value head.
++const prep_bytes: usize = bt * bt * 2 + 2 * bt * 4;
++/// fn_gdn_wy_loc's W, q, k, U (64 x 128 bf16 each) and P (64 x 64 bf16), a chunk and value head.
++const loc_bytes: usize = (4 * bt * dk + bt * bt) * 2;
++
++/// A pass's chunks: 64-row steps, plus one for each cache mark that may cut a step short.
++pub fn chunks(rows: usize) usize {
++    return (rows + bt - 1) / bt + 2;
++}
++
++/// The workspace bytes a pass of `rows` rows takes: T and gates, then the loc tiles.
++pub fn bytes(rows: usize) usize {
++    return chunks(rows) * gdn.nv * (prep_bytes + loc_bytes);
++}
++
++/// Whether a pass of `rows` rows fits a workspace of `have` bytes (0: none given, the other forms run).
++pub fn fits(rows: usize, have: usize) bool {
++    return have != 0 and bytes(rows) <= have;
++}
++
++/// One pass: g carries fn_gdn_front, w the three v2 kernels; in and r as cuda_gdn_fused's In and Rows.
++pub fn launch(g: anytype, w: anytype, norm_bf16: cuda.Function, stream: cuda.Stream, in: anytype, rows: usize, r: anytype, out: u64, xs: u64) !void {
++    const h = in.heads;
++    std.debug.assert(h.nv == gdn.nv);
++    const nch = chunks(rows);
++    const tg = r.work;
++    const gb = tg + nch * h.nv * bt * bt * 2;
++    const lw = gb + nch * h.nv * 2 * bt * 4;
++    const cut = [2]c_int{ @intCast(in.cuts[0].row), @intCast(in.cuts[1].row) };
++    var fr: cuda.Args = .{};
++    for ([_]u64{ in.proj, in.conv, in.cw, in.a_log, in.dt, r.q, r.k, r.v, r.gb }) |v| fr.add(v);
++    try cuda.launch.launch(g.front, .{ .grid = .{ .x = @intCast(rows), .y = h.nk + h.nv }, .block = .{ .x = 256 } }, stream, &fr);
++    var p: cuda.Args = .{};
++    for ([_]u64{ in.proj, in.a_log, in.dt, r.k }) |v| p.add(v);
++    p.add(@as(c_int, @intCast(rows)));
++    p.add(cut[0]);
++    p.add(cut[1]);
++    p.add(tg);
++    p.add(gb);
++    const grid_c: cuda.launch.Dim3 = .{ .x = @intCast(nch), .y = h.nv };
++    try cuda.launch.launch(w.prep, .{ .grid = grid_c, .block = .{ .x = threads }, .shared = prep_smem }, stream, &p);
++    var l: cuda.Args = .{};
++    for ([_]u64{ r.q, r.k, r.v, tg, gb }) |v| l.add(v);
++    l.add(@as(c_int, @intCast(rows)));
++    l.add(cut[0]);
++    l.add(cut[1]);
++    l.add(lw);
++    try cuda.launch.launch(w.loc, .{ .grid = grid_c, .block = .{ .x = threads }, .shared = loc_smem }, stream, &l);
++    var a: cuda.Args = .{};
++    for ([_]u64{ lw, gb, in.state, in.state_out }) |v| a.add(v);
++    a.add(@as(c_int, @intCast(rows)));
++    a.add(r.ys);
++    for (in.cuts) |c| {
++        a.add(@as(c_int, @intCast(c.row)));
++        a.add(c.state);
++    }
++    const grid_r: cuda.launch.Dim3 = .{ .x = h.nv, .y = @as(u32, @intCast(gdn.dv)) / bv };
++    try cuda.launch.launch(w.rec2, .{ .grid = grid_r, .block = .{ .x = threads }, .shared = rec2_smem }, stream, &a);
++    var b: cuda.Args = .{};
++    for ([_]u64{ r.ys, in.proj, in.norm }) |v| b.add(v);
++    b.add(eps);
++    for ([_]u64{ out, xs }) |v| b.add(v);
++    try cuda.launch.launch(norm_bf16, .{ .grid = .{ .x = @intCast(rows), .y = h.nv / 8 }, .block = .{ .x = threads } }, stream, &b);
++}
++
++test "the wide WY workspace fits in the MoE slots a pass leaves free, and none given means the other forms" {
++    const slots_bytes = 8192 * 11 * 2560 * 4;
++    try std.testing.expect(fits(8192, slots_bytes));
++    try std.testing.expect(fits(64, slots_bytes) and !fits(8192, 1 << 20));
++    try std.testing.expect(!fits(8192, 0));
++}
+diff --git a/zig/tests/cuda/contract_flashnext_wy.zig b/zig/tests/cuda/contract_flashnext_wy.zig
+index f7de396ae..7454cd8c8 100644
+--- a/zig/tests/cuda/contract_flashnext_wy.zig
++++ b/zig/tests/cuda/contract_flashnext_wy.zig
+@@ -1,4 +1,4 @@
+-//! WY DeltaNet (flashnext_gdn_wy.cu): fn_gdn_wy against fn_gdn_fused within rel L2 0.03; split forms bit-equal to it.
++//! WY DeltaNet (flashnext_gdn_wy.cu): fn_gdn_wy and v2 within rel L2 0.03 of fn_gdn_fused; split forms bit-equal.
+ const std = @import("std");
+ const cuda = @import("cuda");
+ const core = @import("core");
+@@ -20,6 +20,7 @@ pub const Kind = enum {
+     full,
+     split,
+     split_h8,
++    v2,
+ 
+     fn heads(k: Kind) Heads {
+         return if (k == .split_h8) .half else .full;
+@@ -74,11 +75,22 @@ pub fn spec(kind: Kind) c.Spec {
+             .in_place = true,
+             .served = &half_served,
+         },
++        .v2 => .{
++            .name = "cuda flashnext WY DeltaNet v2 fn_gdn_wy_prep + loc + rec2 + fn_gdn_norm_bf16 (wide parts)",
++            .accum = .none,
++            .depth = noSums,
++            .out = .raw,
++            .nan = .{ .stated = "finite fills match fn_gdn_fused within BF16 WY relative L2 <= 0.03 on out, state and marks; deterministic on all fills" },
++            .tiles = .{ .{ .size = 64 }, .{}, .{} },
++            .in_place = true,
++            .served = &full_served,
++        },
+     };
+ }
+ 
+ pub const Fns = struct {
+     fused_ref: cuda.Function,
++    front: cuda.Function,
+     wy: wy_mod.WyGdn,
+     wy_h8: wy_mod.WyGdn,
+ };
+@@ -88,6 +100,7 @@ pub fn load(batch: cuda.Module, wy_m: cuda.Module) !Fns {
+     try ref.allowDynamicShared(parts.gdn_fused_smem);
+     return .{
+         .fused_ref = ref,
++        .front = try batch.function("fn_gdn_front"),
+         .wy = try wy_mod.WyGdn.load(wy_m, ""),
+         .wy_h8 = try wy_mod.WyGdn.load(wy_m, "_h8"),
+     };
+@@ -104,6 +117,7 @@ pub const Wy = struct {
+     lens: [5]usize = @splat(0),
+     nout: usize = 0,
+     ys_bf16: u64 = 0,
++    rows_v2: [5]u64 = @splat(0),
+     base: u64 = 0,
+     state: u64 = 0,
+     fresh: ?[]u8 = null,
+@@ -195,6 +209,10 @@ pub const Wy = struct {
+             self.nout = 3;
+         }
+         self.ys_bf16 = try self.rig.scratch(m * h.nv * dv * 2);
++        if (self.kind == .v2) {
++            const lens = [5]usize{ m * h.nk * dk * 4, m * h.nk * dk * 4, m * h.nv * dv * 4, m * h.nv * 8, wy_mod.wide.bytes(m) };
++            for (&self.rows_v2, lens) |*p, l| p.* = try self.rig.scratch(l);
++        }
+         var total: usize = 0;
+         for (self.lens[0..self.nout]) |l| total += l;
+         self.base = try self.rig.scratch(total);
+@@ -252,6 +270,25 @@ pub const Wy = struct {
+         try wy_mod.launchWy(w, .{ .sms = @as(u32, 256) }, self.rig.s, in, self.rows, self.ys_bf16, o[0], o[1]);
+     }
+ 
++    fn runV2(self: *Wy, o: []const u64) !void {
++        const in: wy_mod.In = .{
++            .proj = self.ins[0],
++            .conv = self.ins[1],
++            .cw = self.ins[2],
++            .a_log = self.ins[3],
++            .dt = self.ins[4],
++            .state = o[2],
++            .state_out = o[2],
++            .norm = self.ins[5],
++            .heads = .full,
++            .cuts = self.cuts(o),
++        };
++        const v = self.rows_v2;
++        const r: wy_mod.Rows = .{ .q = v[0], .k = v[1], .v = v[2], .gb = v[3], .ys = self.ys_bf16, .work = v[4], .work_bytes = wy_mod.wide.bytes(self.rows) };
++        const g_: struct { front: cuda.Function } = .{ .front = self.f.front };
++        try wy_mod.wide.launch(&g_, self.f.wy.wide.?, self.f.wy.norm_bf16, self.rig.s, in, self.rows, r, o[0], o[1]);
++    }
++
+     fn runRefFused(self: *Wy, o: []const u64) !void {
+         const in: wy_mod.In = .{
+             .proj = self.ins[0],
+@@ -273,6 +310,7 @@ pub const Wy = struct {
+         switch (self.kind) {
+             .full => try self.runFusedWy(self.outs[0..self.nout]),
+             .split, .split_h8 => try self.runSplitWy(self.outs[0..self.nout]),
++            .v2 => try self.runV2(self.outs[0..self.nout]),
+         }
+         try self.rig.s.synchronize();
+     }
+@@ -293,7 +331,7 @@ pub const Wy = struct {
+         try b.upload(0, ff);
+         try self.restore(o[2]);
+         switch (self.kind) {
+-            .full => try self.runRefFused(o[0..self.nout]),
++            .full, .v2 => try self.runRefFused(o[0..self.nout]),
+             .split, .split_h8 => try self.runFusedWy(o[0..self.nout]),
+         }
+         try self.rig.s.synchronize();
+@@ -309,7 +347,7 @@ pub const Wy = struct {
+         self.seen.clearRetainingCapacity();
+         try self.seen.appendSlice(self.rig.gpu.gpa, try self.rig.outputBytes());
+         const want = try self.baseline();
+-        if (self.kind != .full) {
++        if (self.kind == .split or self.kind == .split_h8) {
+             if (std.mem.eql(u8, self.seen.items, want)) return null;
+             return try std.fmt.bufPrint(&self.msg, "split WY bytes differ from fused WY from byte {d}", .{std.mem.indexOfDiff(u8, self.seen.items, want).?});
+         }
+-- 
+2.43.0
+

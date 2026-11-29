@@ -55,7 +55,7 @@ lever alone.
 | `TF_FLASHNEXT_READOUT_DECODE` | `optimised` | small decode gain elsewhere | no |
 | `TF_FLASHNEXT_MOE_RT4` | `optimised` | **measured** on one GB10 (`patches/moe-rt4`): the same tokens, 12 decode hashes and the cold 8K and 32K rows; cold 8K +1.4%, 32K +1.4% between two `optimised` arms within 0.1% | on a GB10; not on a 6000 |
 | `TF_FLASHNEXT_HC_SLOT16` | `fast` | **measured** on one GB10 (`patches/hc-slot16`): cold 8K +4.6%, 32K +4.1% over `optimised`; on one 6000 +1.8%, +1.7%; other long-prompt tokens, default's eval ([below](#the-fast-profile)) | on a GB10 and a 6000 |
-| `TF_FLASHNEXT_GDN_WY` | `fast` | **measured** on one GB10 (`patches/gdn-wy`): cold 8K +3.3%, 32K +2.5% over `fast` without it; other long-prompt tokens, default's eval; fused only, so a 6000 keeps the split chain ([below](#the-fast-profile)) | on a GB10; a no-op on a 6000 |
+| `TF_FLASHNEXT_GDN_WY` | `fast` | **measured** on one GB10 (`patches/gdn-wy`): cold 8K +3.3%, 32K +2.5% over `fast` without it; on one 6000 its v2 form (`patches/gdn-v2`): `moe-fp4` +11.0% and +10.9%, `fast` +9.6% and +9.4%; other long-prompt tokens, eval within the gate ([below](#gdn-v2-on-wide-parts)) | on a GB10 and a 6000 |
 | `TF_FLASHNEXT_QSA_TC` | `fast`, `moe-fp4` | **measured** on one GB10 (`patches/qsa-tc`): cold 8K +1.4%, 32K +2.0% over `fast` without it; on one 6000 +0.5%, +1.6%; other long-prompt tokens, default's eval ([below](#the-fast-profile)) | on a GB10 and a 6000 |
 | `TF_FLASHNEXT_MOE_FP4` | `moe-fp4` | **measured** on one GB10 (`patches/moe-fp4`): bit-exact with `w4a4` in fp32 mode; stacked with `fast`, cold 8K +9.3%, 32K +8.5% over `fast` ([below](#the-moe-fp4-profile)) | on a GB10; not on a 6000 |
 | `TF_FLASHNEXT_KV_PAGES=256`, `_KV_PAGES_ALL=1` | `agent` | **measured** on one GB10: the same tokens as fixed windows, ABBA within 0.3% at the 3% bar, and on one 6000 within 1% ([CAPACITY](docs/CAPACITY.md#one-shared-kv-pool-agent)) | |
@@ -272,6 +272,39 @@ and shared-memory limits exact). All 12 decode hashes match (`*` on `fast`, `w4a
 agree, and cold rows give one answer each (`moe-fp4`: 8K `404f41171d10`, 32K `f3a1557729c2`; `fast`: 8K
 `da812e06023f`, 32K `e04a5c12ac0d`). Eval on `moe-fp4 + ATTN_SPLITKV` against `default`: refusal 0/50, over-refusal
 0/30, MMLU 84.0% (-1.0), HumanEval 80.0% (-2.5). Not yet measured on a 6000.
+
+## GDN v2 on wide parts
+
+`patches/gdn-v2` gives `TF_FLASHNEXT_GDN_WY` a form for parts with an SM for every two value heads (a 188-SM 6000;
+full heads only). The pass runs `fn_gdn_front`, then `fn_gdn_wy_prep` (each chunk's WY inverse T, decays and betas),
+`fn_gdn_wy_loc` (every tile that does not depend on the state, a block a chunk and value head: W, q, k, U and the
+masked q k^T, all in parallel) and `fn_gdn_wy_rec2` (192 blocks, only the four state products a chunk, the next
+chunk's tiles prefetched), then `fn_gdn_norm_bf16`. The tiles (about 0.5 GB at 8K) live in the MoE slots, which are
+free between the layer's writeback and its experts; without them, or with keep hooks, the pass takes the split chain
+as before. A GB10 (48 SMs) keeps fused WY: there v2 is slower (273 GB/s cannot carry the tiles), and `moe-fp4`'s
+cold rows are the same with and without the series (8K `2680c5221304`, 32K `36c63697e890`, 12/12 decode hashes; A B
+B A on main's stack, cold 8K 3,116.8 and 3,086.9 without, 3,114.7 and 3,112.9 with).
+
+Kernel timings on one 6000 (8K, ms a layer): front 0.457, prep 0.365, loc 0.698, rec2 0.741, norm 0.186 = 2.447, or
+88 ms over 36 layers against the split chain's 154. Measured on one RTX PRO 6000 (Colab G4, 600 W, served
+`--context 65536 --parallel 4`, A B B A, a fresh server a cell, cold prompts, tok/s), main without and with
+`patches/gdn-v2` (the same tree, `fa65cdd` and `4246e4a`):
+
+| arm | cold 8K | cold 32K |
+| --- | --- | --- |
+| `moe-fp4` | 12,721.2 and 12,745.2 | 12,637.3 and 12,616.3 |
+| `moe-fp4` + v2 | 14,115.0 and 14,158.0: **+11.0%** | 13,996.9 and 14,014.4: **+10.9%** |
+| `fast` | 10,974.1 and 10,907.8 | 10,855.4 and 10,848.8 |
+| `fast` + v2 | 12,003.3 and 11,984.4: **+9.6%** | 11,871.0 and 11,875.6: **+9.4%** |
+| vLLM 0.34.0 | 13,008.1 | 12,816.7 |
+
+With v2, `moe-fp4` is ahead of vLLM in the same session by 8.7% (8K) and 9.3% (32K). Unset, `optimised` gives the
+same cold rows on both builds (8K `16307318fc93`, 32K `15ff5ab0b668`); with v2, cold rows give one answer each
+(`moe-fp4` 8K `b9a906d69b0a`, 32K `37cb0b8aab93`; `fast` 8K `2680c5221304`, 32K `02ea9acd4951`). The four WY kernels
+and v2 pass the kernel contract on sm_121 and sm_120 (v2 within relative L2 0.03 of `fn_gdn_fused` on out, state and
+marks, five runs byte-identical), and the three new kernels' register records match nvcc on all five SMs. Eval gate
+on the 6000 against `default`: `moe-fp4` MMLU 83.0 (-2.0), HumanEval 82.5 (+0.0); `fast` MMLU 84.0 (-1.0),
+HumanEval 82.5 (+0.0).
 
 ## The `moe-fp4` profile
 
