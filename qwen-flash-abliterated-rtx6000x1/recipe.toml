@@ -239,7 +239,7 @@ hardware = ["rtx6000x1"]
 [[switch]]
 name = "TF_FLASHNEXT_GDN_WY"
 kind = "product"
-reason = "a prompt pass's DeltaNet layers as a chunked WY recurrence on bf16 Tensor-Core tiles (patches/gdn-wy, the fast profile): on one GB10 cold 8K +3.3% and 32K +2.5% over fast without it, other long-prompt tokens with MMLU 85.0, HumanEval 82.5 and 0/50 refusals as default; the 12 decode hashes unchanged. On a 188-SM 6000 (patches/gdn-v2) it runs the v2 form: the combined profile +9.6% at cold 8K and +9.5% at 32K over the same profile without it, MMLU 83.0 and HumanEval 85.0 against default's 85.0 and 82.5"
+reason = "a prompt pass's DeltaNet layers as a chunked WY recurrence on bf16 Tensor-Core tiles (patches/gdn-wy, the fast profile): on one GB10 cold 8K +3.3% and 32K +2.5% over fast without it, other long-prompt tokens with MMLU 85.0, HumanEval 82.5 and 0/50 refusals as default; the 12 decode hashes unchanged. On a 188-SM 6000 (patches/gdn-v2) it runs the v2 form: moe-fp4 +11.0% at cold 8K and +10.9% at 32K over the same build without it (fast +9.6% and +9.4%), ahead of vLLM 0.34 by 8.7% and 9.3%; MMLU 83.0 and HumanEval 82.5 against default's 85.0 and 82.5"
 doc = "README.md#the-fast-profile"
 hardware = ["rtx6000x1"]
 
