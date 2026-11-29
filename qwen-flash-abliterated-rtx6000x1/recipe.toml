@@ -17,7 +17,7 @@ port = 8090
 rev = "af19cdc4f6d3d5adb718dd9c53508722a575e597"
 testkit = ">=0.1,<1"
 
-# Upstream main plus twelve series, applied in order: patches/loader reads the shipped pack's ModelOpt config
+# Upstream main plus thirteen series, applied in order: patches/loader reads the shipped pack's ModelOpt config
 # and fused BF16 MTP experts; patches/tp1 (to 0011) the one-GPU lanes, each series switch off by default
 # except TF_FLASHNEXT_KEPT; patches/re-pin reconciles the two series' own re-pin patches, which were each
 # written against its series alone and do not stack: it carries their union, every row the hash of this
@@ -39,11 +39,13 @@ testkit = ">=0.1,<1"
 # Tensor-Core MMA tiles, within FP32 bounds of the scalar sums; other long-prompt tokens, unset nothing loads.
 # patches/dense-tma adds TF_FLASHNEXT_DENSE_TMA (the fast profile): SM120/SM121 warp-specialized 2D-TMA (X) +
 # 1D-TMA (W) BF16 dense GEMM directly on qmmf K64 packed weights; other long-prompt tokens, unset nothing loads.
+# patches/attn-splitkv adds TF_FLASHNEXT_ATTN_SPLITKV (the fast profile): split-KV per-warp prompt attention
+# (contiguous and paged, zero block sync in KV loop, P in MMA registers, 128B swizzle); unset, nothing loads.
 [engine.cuda]
 repo = "https://github.com/ashhart/TensorFold.git"
 rev = "1a3a10d9194c58decd228ce3084f1ccae885a26a"  # upstream main, 2026-11-26
-tree = "fc83dd1259c12d2943aecb68fad8d049f4985f89"
-series = ["patches/loader", "patches/tp1:0011", "patches/re-pin", "patches/disk", "patches/dynkv", "patches/precision", "patches/moe-rt4", "patches/hc-slot16", "patches/gdn-wy", "patches/moe-fp4", "patches/qsa-tc", "patches/dense-tma"]
+tree = "fa65cddac9606b3f306cce3ff09cd701027e1b22"
+series = ["patches/loader", "patches/tp1:0011", "patches/re-pin", "patches/disk", "patches/dynkv", "patches/precision", "patches/moe-rt4", "patches/hc-slot16", "patches/gdn-wy", "patches/moe-fp4", "patches/qsa-tc", "patches/dense-tma", "patches/attn-splitkv"]
 
 # vars are defaults that the environment overrides (NVCC=... GPU=... recipe prepare).
 # GPU is the -Dgpu target: sm_80, sm_86, sm_89, sm_110, sm_120, sm_121 or spark. CPU is the -Dcpu target: native
@@ -147,7 +149,7 @@ flags = { precision = "checkpoint" }
 # default as good as default's own (README.md#the-fast-profile). Short prompts keep their decode hashes.
 [profile.fast]
 inherits = "optimised"
-settings = { TF_FLASHNEXT_HC_SLOT16 = "1", TF_FLASHNEXT_GDN_WY = "1", TF_FLASHNEXT_QSA_TC = "1", TF_FLASHNEXT_DENSE_TMA = "1" }
+settings = { TF_FLASHNEXT_HC_SLOT16 = "1", TF_FLASHNEXT_GDN_WY = "1", TF_FLASHNEXT_QSA_TC = "1", TF_FLASHNEXT_DENSE_TMA = "1", TF_FLASHNEXT_ATTN_SPLITKV = "1" }
 
 # Opt-in, not shipped: fast plus --precision checkpoint on the SM120/SM121 TMA warp-specialized persistent
 # FP4xFP4 routed MoE kernels (patches/moe-fp4). Short prompts keep w4a4's 12 decode hashes; long prompts use
@@ -256,6 +258,13 @@ hardware = ["rtx6000x1"]
 name = "TF_FLASHNEXT_DENSE_TMA"
 kind = "product"
 reason = "SM120/SM121 warp-specialized 2D-TMA (X) + 1D-TMA (W) BF16 dense GEMM directly on qmmf K64 packed layout (patches/dense-tma, the fast profile and inherited by moe-fp4): on one GB10 ABBA over moe-fp4 cold 8K +4.0% (2,858.9 vs 2,750.0 tok/s) and 32K +2.5% (2,760.8 vs 2,692.5 tok/s, peak 2,799.3), and on fast cold 8K 2,606.5 (+3.4%) and 32K 2,557.2 (+3.3%), cutting dense BF16 GEMMs by 108.9 ms/pass on nsys; eval refusal 0/50, over-refusal 0/30, MMLU 84.5%, HumanEval 80.0%; all 12 decode hashes unchanged; not yet measured on a 6000"
+doc = "README.md#the-fast-profile"
+hardware = ["rtx6000x1"]
+
+[[switch]]
+name = "TF_FLASHNEXT_ATTN_SPLITKV"
+kind = "product"
+reason = "split-KV per-warp prompt attention (patches/attn-splitkv, the fast profile and inherited by moe-fp4; contiguous and paged, zero block sync in KV loop, P in MMA registers, 128B swizzle): on one GB10 ABBA over moe-fp4 cold 8K +5.0% (2,885.5 vs 2,747.4 tok/s) and 32K +5.8% (2,842.2 vs 2,686.8 tok/s), and on fast cold 8K 2,623.7 (+4.1%) and 32K 2,589.3 (+4.6%), cutting prompt attention from 374.1 to 230.5 ms/pass (-38.4%); eval refusal 0/50, over-refusal 0/30, MMLU 84.0%, HumanEval 80.0%; all 12 decode hashes unchanged; not yet measured on a 6000"
 doc = "README.md#the-fast-profile"
 hardware = ["rtx6000x1"]
 
