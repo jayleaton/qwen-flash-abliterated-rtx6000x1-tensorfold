@@ -1,0 +1,35 @@
+From 3772b397a16157e2a3c4cb5596f9e9c0d7c61ed0 Mon Sep 17 00:00:00 2001
+From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 12:49:43 +0700
+Subject: [PATCH 3/3] tests: re-pin the serving sources the qsa-tc series
+ changed
+
+---
+ zig/tests/fixtures/gradient-serving.tsv | 4 ++--
+ 1 file changed, 2 insertions(+), 2 deletions(-)
+
+diff --git a/zig/tests/fixtures/gradient-serving.tsv b/zig/tests/fixtures/gradient-serving.tsv
+index ff1180c98..4dc89bb23 100644
+--- a/zig/tests/fixtures/gradient-serving.tsv
++++ b/zig/tests/fixtures/gradient-serving.tsv
+@@ -95,7 +95,7 @@ zig/src/cuda/experts.zig	53d05dc33e2c793ef5e867e4e699d74595005c7aca6f1c441aececb
+ zig/src/cuda/fp8.zig	a9caf312cb451dc95572b493e69ae211dd1e8b5be5b2c48cae3febd5d9327143	raw	series patches 65-pr-1024.patch; HELD: must be re-qualified by the LW device gates on the 1.1.1 candidate
+ zig/src/cuda/graph.zig	17639aaef0298c934b3f5ad3511925169c096ae57ede8ebee655faa838844f7b	raw
+ zig/src/cuda/grouped.zig	5fa1f39394b701eab59383bc7ed214ea3e17652a1229236df49f5281e6e764b5	raw	commits e1be0806d; HELD: must be re-qualified by the LW device gates on the 1.1.1 candidate
+-zig/src/cuda/kernels.zig	675149e6747668e36b96b317f5a7d331deaff59902126d47b3a2a63378e26b5e	raw	main 42735f94f0 (#2335: the mla image registered), f35900e60c (#2709: the dots_mocr image registered), #1630 (the experts_bf16 image registered), #2914 (covers: the release SM check), #1631 (the nemo_audio image registered), #1767 (the idol image registered), (Hy4-flash images registered); #1295: the six Muse Spark images registered; #3413 (the flashnext_hcn image registered); #4125: the inkling2_attn and inkling2_pattn images registered; the hy4_engram image registered (#4004); #4126: the inkling2_ops and inkling2_rows images registered; #4127: the inkling2_experts and inkling2_vision images registered; Mini ModelOpt and loop-math images registered; #1858: the idol_decoder image registered; #2302: the ricursive and ricursive_prep images registered; #3615: the four zonos3 images registered; #1508: the lfm3 image registered; #5100: the hy4_hc and hy4_ihc_fused images registered; #5042: the experts_mxfp4 image registered; opt-in TF_FLASHNEXT_MOE_RT4 (default off, unchanged); gdn-wy series; moe-fp4
++zig/src/cuda/kernels.zig	4466493e77bc3554d2cb331736dc11a93ca66626e8a5929c8de6b58729716c5e	raw	main 42735f94f0 (#2335: the mla image registered), f35900e60c (#2709: the dots_mocr image registered), #1630 (the experts_bf16 image registered), #2914 (covers: the release SM check), #1631 (the nemo_audio image registered), #1767 (the idol image registered), (Hy4-flash images registered); #1295: the six Muse Spark images registered; #3413 (the flashnext_hcn image registered); #4125: the inkling2_attn and inkling2_pattn images registered; the hy4_engram image registered (#4004); #4126: the inkling2_ops and inkling2_rows images registered; #4127: the inkling2_experts and inkling2_vision images registered; Mini ModelOpt and loop-math images registered; #1858: the idol_decoder image registered; #2302: the ricursive and ricursive_prep images registered; #3615: the four zonos3 images registered; #1508: the lfm3 image registered; #5100: the hy4_hc and hy4_ihc_fused images registered; #5042: the experts_mxfp4 image registered; opt-in TF_FLASHNEXT_MOE_RT4 (default off, unchanged); gdn-wy series; moe-fp4; qsa-tc series
+ zig/src/cuda/launch.zig	9ec64848834d82ddcea85a6123e975c95a5ae2bf85c2a71772244794b0bcd705	raw	series patches 14-runtime-foundation.patch; HELD: must be re-qualified by the LW device gates on the 1.1.1 candidate
+ zig/src/cuda/memory.zig	c140f1700e0f257a3ac09b1bfaa4a0d704d1922ccbffc3d453d75be0fef4b617	raw	commits 5dcf77d7c, f630f1a90, e9bf05ffd, 881cccaa4, a34cb6ded; series patches 14-runtime-foundation.patch; HELD: must be re-qualified by the LW device gates on the 1.1.1 candidate, this change (DeviceBuffer.allocVia allocates through a given hook; alloc is allocVia with the installed one, unchanged)
+ zig/src/cuda/modelopt.zig	648c9ba58197af0ce905f8792383502fc44a52c45d1413fe9e21d28d04c22253	raw
+@@ -126,7 +126,7 @@ zig/src/families/flashnext/cuda_draft_affine.zig	2ec22bec1a38a6d2cc7e16a65d41dee
+ zig/src/families/flashnext/cuda_embed.zig	f52cee06a9bf820554b5443e9278be7bedf3381ff6d2529902b40c6699de4518	raw
+ zig/src/families/flashnext/cuda_embed_main.zig	2b596788cccd420368fe803676e8ad45a4f0bf7a115a6cd8cbde9151cbf1e597	raw
+ zig/src/families/flashnext/cuda_gdn.zig	017bf5d52085a7a2cfcb899fc26d08fe92ed21ba1673f9e1a1476a1e2e2dc45a	raw
+-zig/src/families/flashnext/cuda_glue.zig	613799e01f55a8c2e324ee2fc836897ebbb5dc46f833ef3b73ec5602082b66d7	raw	#3368 (topkMany takes the slot count; default-shape replies unchanged); hc-slot16 series; hc-slot16 series
++zig/src/families/flashnext/cuda_glue.zig	19e0cccb15f98bfb5f271f8ea64695c369a39d2e0aca2d9dc1a37ce5577d8b05	raw	#3368 (topkMany takes the slot count; default-shape replies unchanged); hc-slot16 series; hc-slot16 series; qsa-tc series
+ zig/src/families/flashnext/cuda_hc.zig	01f897ac65d6edd2cd6ac76d97cb4d96619c25ffa85bd619d6d76f4f465cda9a	raw
+ zig/src/families/flashnext/cuda_head.zig	734cc1ccea8e99ce9a061273a2dd3042f32e4848b622b5de616aa4b6f546bdd4	raw	#3749: TF_FLASHNEXT_SHARD_HEAD read through platform/environment.zig, blank as unset
+ zig/src/families/flashnext/cuda_images.zig	4696ef29dc81f30882f964d69a71c5378b247bfb772b51b354569639bf5a8812	raw	#3164 (a resumed prompt sends only the images past its kept state); #3164 (a resumed prompt sends only the images past its kept state); #3456: a checkpoint's vision tower loads only with --vision, images without it are refused by the shared gate; text replies are unchanged
+-- 
+2.43.0
+

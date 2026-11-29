@@ -1,0 +1,291 @@
+From fa7219aa9d48c3445a2fe4c99f6fc81dd461c001 Mon Sep 17 00:00:00 2001
+From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
+Date: Sat, 28 Nov 2026 17:20:23 +0700
+Subject: [PATCH 1/3] flashnext cuda: TF_FLASHNEXT_QSA_TC runs Tensor-Core BF16
+ MMA QSA block indexer
+
+Adds standalone flashnext_qsa_tc.cu (compiled -O3) with fn_qsa_scores_tc and
+fn_qsa_scores_tc_paged (BQ=32 x BB=64 Tensor-Core BF16 MMA, 48 KB smem = 2
+blocks/SM, 80-82 regs, 0 spills across all 5 SMs). Opt-in behind
+TF_FLASHNEXT_QSA_TC (default 0); unset path is unchanged and does not load
+the module.
+---
+ zig/build/cuda_kernels.zig                    |   1 +
+ zig/kernels/cuda/flashnext_qsa_tc.cu          | 112 ++++++++++++++++++
+ .../contract/flashnext_qsa_tc_records.zig     |  24 ++++
+ zig/src/core/contract/registry_joins.zig      |   2 +
+ zig/src/cuda/kernels.zig                      |   1 +
+ zig/src/families/flashnext/cuda_glue.zig      |  16 +++
+ zig/src/platform/environment.zig              |   1 +
+ zig/tests/cuda/contract_limits.zig            |   1 +
+ 8 files changed, 158 insertions(+)
+ create mode 100644 zig/kernels/cuda/flashnext_qsa_tc.cu
+ create mode 100644 zig/src/core/contract/flashnext_qsa_tc_records.zig
+
+diff --git a/zig/build/cuda_kernels.zig b/zig/build/cuda_kernels.zig
+index d0fc15da8..1a95a5551 100644
+--- a/zig/build/cuda_kernels.zig
++++ b/zig/build/cuda_kernels.zig
+@@ -68,6 +68,7 @@ pub const kernels = [_]Kernel{
+     .{ .name = "flashnext_moe_rt4", .flags = &.{"-O3"} }, // ours: Flash Next's bit-exact RT=4 coalesced NVFP4 MoE down
+     .{ .name = "flashnext_gdn_wy", .flags = &.{"-O3"} }, // ours: Flash Next's chunked WY Tensor-Core GDN prompt prefill
+     .{ .name = "flashnext_moe_fp4", .flags = &.{"-O3"}, .arch_specific = true }, // ours: Flash Next's SM120/SM121 TMA warp-specialized FP4xFP4 MoE
++    .{ .name = "flashnext_qsa_tc", .flags = &.{"-O3"} }, // ours: Flash Next's Tensor-Core BF16 MMA QSA block indexer
+     .{ .name = "flashnext_mtp", .flags = &.{"-O3"} }, // ours: Flash Next's MTP drafts, a row's best score and log-sum-exp
+     .{ .name = "qmm", .flags = &.{"-O3"} }, // cuda/kernels/qmm.py lane matmul, groups of 32
+     .{ .name = "experts_rows", .flags = &.{"-O3"} }, // experts.cu's decode sums over a window or prompt chunk's rows
+diff --git a/zig/kernels/cuda/flashnext_qsa_tc.cu b/zig/kernels/cuda/flashnext_qsa_tc.cu
+new file mode 100644
+index 000000000..69a2a3b5b
+--- /dev/null
++++ b/zig/kernels/cuda/flashnext_qsa_tc.cu
+@@ -0,0 +1,112 @@
++// TF_FLASHNEXT_QSA_TC: the QSA block indexer scores on BF16 mma tiles, 32 rows by 64 blocks a CTA, contiguous or paged.
++#include <cuda_bf16.h>
++#include <math.h>
++#include <stdint.h>
++
++#include "common/qmm_frag.cuh"
++#include "flashnext_pages.cuh"
++
++namespace qsa_tc {
++using qmm_frag::commit;
++using qmm_frag::cp16z;
++using qmm_frag::ldmatrix4;
++using qmm_frag::mma;
++using qmm_frag::swz;
++using qmm_frag::wait;
++
++template <bool PAGED>
++__device__ __forceinline__ void scores_tc_body(
++        const __nv_bfloat16* __restrict__ IQ,
++        const __nv_bfloat16* __restrict__ POOLED,
++        const int* __restrict__ POS0,
++        float* __restrict__ SC,
++        int NB, int RATIO, int TOP, int rows, Pg pg) {
++    constexpr int BQ = 32, BB = 64, HI = 4, DI = 128;
++    const int r0 = blockIdx.x * BQ, b0 = blockIdx.y * BB;
++    const int pos0 = POS0[0];
++    const int last = min(r0 + BQ, rows) - 1;
++    const int cmax = (pos0 + last + 1) / RATIO;
++    if (cmax <= TOP || b0 >= cmax) return;
++
++    __shared__ __align__(128) __nv_bfloat16 IQ_s[HI][BQ][DI];
++    __shared__ __align__(128) __nv_bfloat16 K_s[BB][DI];
++    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
++    const int g8 = lane >> 2, t4 = lane & 3;
++    const int wm = warp >> 2, h = warp & 3;
++
++    for (int c = tid; c < BQ * HI * 16; c += 256) {
++        const int r = c / (HI * 16), rem = c % (HI * 16), hh = rem >> 4, ch = rem & 15;
++        const int row = r0 + r;
++        cp16z(&IQ_s[hh][r][swz<8>(r, ch & 7) * 8 + (ch & 8) * 8],
++              IQ + (static_cast<long long>(min(row, rows - 1)) * HI + hh) * DI + ch * 8,
++              row < rows);
++    }
++    for (int c = tid; c < BB * 16; c += 256) {
++        const int b = c >> 4, ch = c & 15, blk = b0 + b;
++        const bool ok = blk < cmax;
++        const __nv_bfloat16* src = ok ? (POOLED + (PAGED ? page_row(pg, blk, pg.ptok / RATIO, DI) : static_cast<long long>(blk) * DI) + ch * 8) : POOLED;
++        cp16z(&K_s[b][swz<8>(b, ch & 7) * 8 + (ch & 8) * 8], src, ok);
++    }
++    commit();
++    wait<0>();
++    __syncthreads();
++
++    float acc[8][4] = {};
++    const int ra = wm * 16 + (lane & 7) + ((lane >> 3) & 1) * 8;
++    const int nb_off = (lane >> 4) * 8 + (lane & 7);
++    const int ka_ch = lane >> 4;
++    const int kb_ch = (lane >> 3) & 1;
++
++    for (int k0 = 0; k0 < DI; k0 += 16) {
++        const int k_hi = k0 & 64;
++        const int k_lo_ch = (k0 & 63) >> 3;
++        uint32_t a[4];
++        ldmatrix4(a, &IQ_s[h][ra][k_hi + swz<8>(ra, k_lo_ch + ka_ch) * 8]);
++#pragma unroll
++        for (int j = 0; j < 8; j += 2) {
++            uint32_t b[4];
++            const int br = j * 8 + nb_off;
++            ldmatrix4(b, &K_s[br][k_hi + swz<8>(br, k_lo_ch + kb_ch) * 8]);
++            mma(acc[j + 0], a, b[0], b[1]);
++            mma(acc[j + 1], a, b[2], b[3]);
++        }
++    }
++    __syncthreads();
++    float (*red)[HI][16][BB] = reinterpret_cast<float (*)[HI][16][BB]>(IQ_s);
++#pragma unroll
++    for (int j = 0; j < 8; ++j) {
++        const int col = j * 8 + 2 * t4;
++        red[wm][h][g8][col + 0]     = fmaxf(acc[j][0], 0.0f);
++        red[wm][h][g8][col + 1]     = fmaxf(acc[j][1], 0.0f);
++        red[wm][h][g8 + 8][col + 0] = fmaxf(acc[j][2], 0.0f);
++        red[wm][h][g8 + 8][col + 1] = fmaxf(acc[j][3], 0.0f);
++    }
++    __syncthreads();
++
++    const float inv_scale = 1.0f / __fsqrt_rn(static_cast<float>(DI));
++    for (int idx = tid; idx < BQ * BB; idx += 256) {
++        const int ri = idx >> 6, bi = idx & 63;
++        const int r = r0 + ri, b = b0 + bi;
++        if (r >= rows) continue;
++        const int complete = (pos0 + r + 1) / RATIO;
++        if (complete <= TOP || b >= complete) continue;
++        const int wmi = ri >> 4, rloc = ri & 15;
++        float total = __fadd_rn(__fadd_rn(red[wmi][0][rloc][bi], red[wmi][1][rloc][bi]),
++                                __fadd_rn(red[wmi][2][rloc][bi], red[wmi][3][rloc][bi]));
++        SC[static_cast<long long>(r) * NB + b] = __fmul_rn(total, inv_scale);
++    }
++}
++
++}  // namespace qsa_tc
++
++extern "C" __global__ void __launch_bounds__(256) fn_qsa_scores_tc(
++        const __nv_bfloat16* __restrict__ IQ, const __nv_bfloat16* __restrict__ POOLED,
++        const int* __restrict__ POS0, float* __restrict__ SC, int NB, int RATIO, int TOP, int rows) {
++    qsa_tc::scores_tc_body<false>(IQ, POOLED, POS0, SC, NB, RATIO, TOP, rows, Pg{});
++}
++
++extern "C" __global__ void __launch_bounds__(256) fn_qsa_scores_tc_paged(
++        const __nv_bfloat16* __restrict__ IQ, const __nv_bfloat16* __restrict__ POOLED,
++        const int* __restrict__ POS0, float* __restrict__ SC, int NB, int RATIO, int TOP, int rows, Pg pg) {
++    qsa_tc::scores_tc_body<true>(IQ, POOLED, POS0, SC, NB, RATIO, TOP, rows, pg);
++}
+diff --git a/zig/src/core/contract/flashnext_qsa_tc_records.zig b/zig/src/core/contract/flashnext_qsa_tc_records.zig
+new file mode 100644
+index 000000000..507038393
+--- /dev/null
++++ b/zig/src/core/contract/flashnext_qsa_tc_records.zig
+@@ -0,0 +1,24 @@
++//! Flash Next's Tensor-Core QSA indexer score kernels (flashnext_qsa_tc.cu): nvcc 13.0 usage across five SMs.
++const std = @import("std");
++const registry = @import("registry.zig");
++
++pub const records = [_]registry.CudaRecord{
++    .{ .launch = .{ .name = "flashnext_qsa_tc fn_qsa_scores_tc", .symbol = "fn_qsa_scores_tc", .image = "flashnext_qsa_tc", .threads = 256 }, .usage = .{
++        .{ .regs = 79, .static = 49152, .bound = 256 },
++        .{ .regs = 86, .static = 49152, .bound = 256 },
++        .{ .regs = 86, .static = 49152, .bound = 256 },
++        .{ .regs = 80, .static = 49152, .bound = 256 },
++        .{ .regs = 82, .static = 49152, .bound = 256 },
++    }, .later_pending = true },
++    .{ .launch = .{ .name = "flashnext_qsa_tc fn_qsa_scores_tc_paged", .symbol = "fn_qsa_scores_tc_paged", .image = "flashnext_qsa_tc", .threads = 256 }, .usage = .{
++        .{ .regs = 79, .static = 49152, .bound = 256 },
++        .{ .regs = 86, .static = 49152, .bound = 256 },
++        .{ .regs = 86, .static = 49152, .bound = 256 },
++        .{ .regs = 80, .static = 49152, .bound = 256 },
++        .{ .regs = 82, .static = 49152, .bound = 256 },
++    }, .later_pending = true },
++};
++
++test "Flash Next QSA TC indexer kernels fit every served SM within its register and shared-memory limits" {
++    try std.testing.expectEqual(@as(usize, 0), try registry.checkCuda(std.testing.allocator, &records, false));
++}
+diff --git a/zig/src/core/contract/registry_joins.zig b/zig/src/core/contract/registry_joins.zig
+index 21017a00a..191b70640 100644
+--- a/zig/src/core/contract/registry_joins.zig
++++ b/zig/src/core/contract/registry_joins.zig
+@@ -157,6 +157,7 @@ pub const all_cuda = @import("qmmf_prompt_records.zig").records ++
+     @import("flashnext_moe_rt4_records.zig").records ++
+     @import("flashnext_wy_records.zig").records ++
+     @import("flashnext_moe_fp4_records.zig").records ++
++    @import("flashnext_qsa_tc_records.zig").records ++
+     landed_cuda ++
+     dsv41_pending ++
+     @import("inc4_pending.zig").trees ++
+@@ -174,6 +175,7 @@ test {
+     _ = @import("flashnext_moe_rt4_records.zig");
+     _ = @import("flashnext_wy_records.zig");
+     _ = @import("flashnext_moe_fp4_records.zig");
++    _ = @import("flashnext_qsa_tc_records.zig");
+     _ = @import("inkling2_cuda_records.zig");
+     _ = @import("inkling2_attention_metal_records.zig");
+     _ = @import("inkling2_glue_metal_records.zig");
+diff --git a/zig/src/cuda/kernels.zig b/zig/src/cuda/kernels.zig
+index 697408d17..3c48405de 100644
+--- a/zig/src/cuda/kernels.zig
++++ b/zig/src/cuda/kernels.zig
+@@ -42,6 +42,7 @@ pub const flashnext_batch: []const u8 = if (available) &Blob("fatbin_flashnext_b
+ pub const flashnext_moe_rt4: []const u8 = if (available) &Blob("fatbin_flashnext_moe_rt4").bytes else &.{};
+ pub const flashnext_gdn_wy: []const u8 = if (available) &Blob("fatbin_flashnext_gdn_wy").bytes else &.{};
+ pub const flashnext_moe_fp4: []const u8 = if (available) &Blob("fatbin_flashnext_moe_fp4").bytes else &.{};
++pub const flashnext_qsa_tc: []const u8 = if (available) &Blob("fatbin_flashnext_qsa_tc").bytes else &.{};
+ pub const flashnext_mtp: []const u8 = if (available) &Blob("fatbin_flashnext_mtp").bytes else &.{};
+ pub const probe: []const u8 = if (available) &Blob("fatbin_probe").bytes else &.{};
+ pub const qmm_group: []const u8 = if (available) &Blob("fatbin_qmm_group").bytes else &.{};
+diff --git a/zig/src/families/flashnext/cuda_glue.zig b/zig/src/families/flashnext/cuda_glue.zig
+index a456da760..245fcfcae 100644
+--- a/zig/src/families/flashnext/cuda_glue.zig
++++ b/zig/src/families/flashnext/cuda_glue.zig
+@@ -111,6 +111,9 @@ pub const Glue = struct {
+     mixed: u32 = 0,
+     hc: cuda.Module,
+     attn: cuda.Module,
++    qsa_tc_mod: ?cuda.Module = null,
++    scores_tc: ?cuda.Function = null,
++    scores_tc_paged: ?cuda.Function = null,
+     emb: cuda.embed_rows.EmbedRows,
+     norms: cuda.norms.Norms,
+     route: cuda.route_rows.RouteRows,
+@@ -124,6 +127,15 @@ pub const Glue = struct {
+         errdefer g.hc.unload();
+         g.attn = try cuda.Module.load(d, cuda.kernels.flashnext_attn);
+         errdefer g.attn.unload();
++        g.qsa_tc_mod = null;
++        g.scores_tc = null;
++        g.scores_tc_paged = null;
++        if (@import("sys").environment.read(bool, "TF_FLASHNEXT_QSA_TC", false) catch false) {
++            g.qsa_tc_mod = try cuda.Module.load(d, cuda.kernels.flashnext_qsa_tc);
++            errdefer if (g.qsa_tc_mod) |*m| m.unload();
++            g.scores_tc = try g.qsa_tc_mod.?.function("fn_qsa_scores_tc");
++            g.scores_tc_paged = try g.qsa_tc_mod.?.function("fn_qsa_scores_tc_paged");
++        }
+         g.emb = try cuda.embed_rows.EmbedRows.load(d);
+         errdefer g.emb.unload();
+         g.norms = try cuda.norms.Norms.load(d);
+@@ -195,6 +207,7 @@ pub const Glue = struct {
+         g.route.unload();
+         g.norms.unload();
+         g.emb.unload();
++        if (g.qsa_tc_mod) |*m| m.unload();
+         g.attn.unload();
+         g.hc.unload();
+     }
+@@ -311,6 +324,9 @@ pub const Glue = struct {
+             // 8 rows and 256 blocks a CTA, every head, fn_qsa_scores' sums in its order (its bits)
+             ints(&a, &.{ nb, wt.index_ratio, wt.index_top, rows });
+             if (pg.pt != 0) a.add(pg);
++            if (if (pg.pt != 0) g.scores_tc_paged else g.scores_tc) |ftc| {
++                return go(ftc, s, .{ cdiv(rows, 32), cdiv(blocks, 64), 1 }, 256, 0, &a);
++            }
+             const f = if (pg.pt != 0) g.f.scores_paged else g.f.scores_tile;
+             return go(f, s, .{ cdiv(rows, 8), cdiv(blocks, 256), 1 }, 256, 0, &a);
+         }
+diff --git a/zig/src/platform/environment.zig b/zig/src/platform/environment.zig
+index 331b85edc..adac4f8cf 100644
+--- a/zig/src/platform/environment.zig
++++ b/zig/src/platform/environment.zig
+@@ -312,6 +312,7 @@ const stock_rules = [_]Rule{
+     .{ .name = "TF_FLASHNEXT_MOE_FP4", .scope = .flashnext, .kind = .flag, .forms = "0 or 1 (default 0; 1: SM120/SM121 TMA warp-specialized FP4xFP4 routed MoE)" },
+     .{ .name = "TF_FLASHNEXT_HC_SLOT16", .scope = .flashnext, .kind = .flag, .forms = "0 or 1 (default 0; 1 with TF_FLASHNEXT_MOE_RT4: prompt passes keep routed expert rows in bf16)" },
+     .{ .name = "TF_FLASHNEXT_GDN_WY", .scope = .flashnext, .kind = .flag, .forms = "0 or 1 (default 0; 1: chunked WY Tensor-Core GDN prompt prefill)" },
++    .{ .name = "TF_FLASHNEXT_QSA_TC", .scope = .flashnext, .kind = .flag, .forms = "0 or 1 (default 0; 1: Tensor-Core BF16 MMA QSA block indexer)" },
+     .{ .name = "TF_FLASHNEXT_GDN_CHAIN_TPR", .scope = .flashnext, .kind = .flag, .forms = "0 or 1 (default 0)" },
+     .{ .name = "TF_FLASHNEXT_ROUTE_FUSED", .scope = .flashnext, .kind = .flag, .forms = "0 or 1 (default 0)" },
+     .{ .name = "TF_FLASHNEXT_GDN_LANES", .scope = .flashnext, .kind = .flag, .forms = "0 or 1 (default 1)" },
+diff --git a/zig/tests/cuda/contract_limits.zig b/zig/tests/cuda/contract_limits.zig
+index c10b65d3c..04ee1cc75 100644
+--- a/zig/tests/cuda/contract_limits.zig
++++ b/zig/tests/cuda/contract_limits.zig
+@@ -40,6 +40,7 @@ pub fn image(name: []const u8) error{UnknownContractImage}![]const u8 {
+     if (std.mem.eql(u8, name, "flashnext_moe_rt4")) return kk.flashnext_moe_rt4;
+     if (std.mem.eql(u8, name, "flashnext_gdn_wy")) return kk.flashnext_gdn_wy;
+     if (std.mem.eql(u8, name, "flashnext_moe_fp4")) return kk.flashnext_moe_fp4;
++    if (std.mem.eql(u8, name, "flashnext_qsa_tc")) return kk.flashnext_qsa_tc;
+     if (std.mem.eql(u8, name, "h3_image_decoder")) return &h3_image_decoder.bytes;
+     if (std.mem.eql(u8, name, "h3_image_prompt")) return &h3_image_prompt.bytes;
+     inline for (.{ "qwen4_projection", "qwen4_hc", "qwen4_gdn", "qwen4_ple", "gemma4_ple" }) |n|
+-- 
+2.43.0
+

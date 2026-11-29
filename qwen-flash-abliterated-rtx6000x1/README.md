@@ -32,8 +32,8 @@ repository [README](../README.md) and [RUNBOOK](../RUNBOOK.md), and what is stil
 | `default` | one GPU, `--context 16384 --parallel 16`, `KEPT=device` | the shipped profile: every lane off, gated and soaked, and the reproduction reference; `KEPT=device` pins main's memory layout for that check |
 | `optimised` | `--parallel 12`: `GDN_SPLIT`, `CHUNK_SOLO` 8192, `ATTN_LANES`, `ROLL_BATCH`, `ROUTE_FUSED`, `READOUT_DECODE`, `MOE_RT4`, `KEPT=host` | every one-GPU lever: cold 8K +4.6%, x12 +8% code and +12% chat over `default`, one stream flat; not soaked yet |
 | `agent` | `optimised` less `CHUNK_SOLO` at `--context 262144 --parallel 8`, every stream on one shared K/V page pool, prompt cache 32 GiB in host RAM and on disk ([below](#prompt-states-on-nvme)) | the coding-agent window, where agents stop compacting and mis-quoting `edit` text: short chats cost little, one session can grow to 262,144 tokens; gated and soaked on a GB10 and on a 6000 (RUNBOOK G2-G9) |
-| `fast` | `optimised` plus `HC_SLOT16`, `GDN_WY` | opt-in, not shipped: the prefill levers that change long-prompt tokens, each with default's eval; cold 8K about +7% over `optimised` on a GB10, +1.8% on a 6000 ([below](#the-fast-profile)) |
-| `moe-fp4` | `fast` plus `--precision checkpoint`, `MOE_FP4` | opt-in, not shipped: SM120/SM121 TMA warp-specialized and W-resident FP4xFP4 routed MoE stacked with `fast`; cold 8K +9.3% over `fast` on a GB10 ([below](#the-moe-fp4-profile)) |
+| `fast` | `optimised` plus `HC_SLOT16`, `GDN_WY`, `QSA_TC` | opt-in, not shipped: the prefill levers that change long-prompt tokens, each with default's eval; cold 8K about +7% over `optimised` on a GB10, +2.3% on a 6000 ([below](#the-fast-profile)) |
+| `moe-fp4` | `fast` less `QSA_TC`, plus `--precision checkpoint`, `MOE_FP4` | opt-in, not shipped: SM120/SM121 TMA warp-specialized and W-resident FP4xFP4 routed MoE stacked with `fast`; cold 8K +9.3% over `fast` on a GB10 ([below](#the-moe-fp4-profile)) |
 | `w4a4` | `optimised` plus `--precision checkpoint` | opt-in, not shipped: the routed experts in the pack's own NVFP4 x NVFP4 math; other tokens, its own hash rows; measured on a GB10 only ([below](#the-w4a4-profile)) |
 
 ## Levers and switches
@@ -56,6 +56,7 @@ lever alone.
 | `TF_FLASHNEXT_MOE_RT4` | `optimised` | **measured** on one GB10 (`patches/moe-rt4`): the same tokens, 12 decode hashes and the cold 8K and 32K rows; cold 8K +1.4%, 32K +1.4% between two `optimised` arms within 0.1% | on a GB10; not on a 6000 |
 | `TF_FLASHNEXT_HC_SLOT16` | `fast` | **measured** on one GB10 (`patches/hc-slot16`): cold 8K +4.6%, 32K +4.1% over `optimised`; on one 6000 +1.8%, +1.7%; other long-prompt tokens, default's eval ([below](#the-fast-profile)) | on a GB10 and a 6000 |
 | `TF_FLASHNEXT_GDN_WY` | `fast` | **measured** on one GB10 (`patches/gdn-wy`): cold 8K +3.3%, 32K +2.5% over `fast` without it; other long-prompt tokens, default's eval; fused only, so a 6000 keeps the split chain ([below](#the-fast-profile)) | on a GB10; a no-op on a 6000 |
+| `TF_FLASHNEXT_QSA_TC` | `fast` | **measured** on one GB10 (`patches/qsa-tc`): cold 8K +1.4%, 32K +2.0% over `fast` without it; on one 6000 +0.5%, +1.6%; other long-prompt tokens, default's eval ([below](#the-fast-profile)) | on a GB10 and a 6000 |
 | `TF_FLASHNEXT_MOE_FP4` | `moe-fp4` | **measured** on one GB10 (`patches/moe-fp4`): bit-exact with `w4a4` in fp32 mode; stacked with `fast`, cold 8K +9.3%, 32K +8.5% over `fast` ([below](#the-moe-fp4-profile)) | on a GB10; not on a 6000 |
 | `TF_FLASHNEXT_KV_PAGES=256`, `_KV_PAGES_ALL=1` | `agent` | **measured** on one GB10: the same tokens as fixed windows, ABBA within 0.3% at the 3% bar, and on one 6000 within 1% ([CAPACITY](docs/CAPACITY.md#one-shared-kv-pool-agent)) | |
 | `TF_FLASHNEXT_KEPT=host` | `optimised`, `agent` | frees VRAM for KV, restores cross PCIe; tokens should not depend on it | no |
@@ -159,8 +160,8 @@ an eval against `default` as good as `default`'s own, gated before any timing ru
 decode hashes. It is opt-in and not in `ships`.
 
 `TF_FLASHNEXT_HC_SLOT16` (`patches/hc-slot16`) needs `TF_FLASHNEXT_MOE_RT4`. A prompt pass's routed expert rows go to
-the hyper-connection writeback rounded once to bf16, with the shared expert's rows kept in fp32, instead of nine fp32
-slots a row. That halves the bytes the pass writes and reads back there. Decode passes and every path that adds to or
+the hyper-connection writeback rounded once to bf16, with the shared expert's rows kept in fp32, instead of eleven fp32
+slots a row (top-10 routing plus the shared expert). That halves the bytes the pass writes and reads back there. Decode passes and every path that adds to or
 keeps the MoE output keep the fp32 slots. Unset, the existing kernels' SASS is unchanged on all five served SMs.
 
 Measured on one GB10 (served `--context 65536 --parallel 4`, ABBA, a fresh server a cell, cold prompts, tok/s):
@@ -207,6 +208,26 @@ the QSA-TC series, unset; before moe-fp4):
 On the 6000 `fast` is `HC_SLOT16` alone, and its cold rows are `HC_SLOT16`'s from the GB10 (8K `c9224ae8522b`, 32K
 `b3f8e73c2e55`). The two series' 10 contract kernels (3 WY, 7 writeback) pass on sm_120, and MMLU 85.0, HumanEval
 82.5 with the `fast` flags match `default`. vLLM 0.34.0 in the same session: 12,996 and 12,768.
+
+`TF_FLASHNEXT_QSA_TC` (`patches/qsa-tc`) scores the prompt pass's QSA block indexer on bf16 Tensor-Core MMA tiles
+(`fn_qsa_scores_tc`, and a paged form) in place of the scalar `fn_qsa_scores`. Its scores stay within FP32 bounds of
+an FP64 sum of the relu'd head dots, and masked blocks are left unwritten, as before. Unset, its image is not loaded.
+
+Measured on top of the rest of `fast` (A B B A, cold prompts, tok/s):
+
+| machine | arm | cold 8K | cold 32K |
+| --- | --- | --- | --- |
+| GB10 | `optimised` + `HC_SLOT16` + `GDN_WY` | 2,483 and 2,486 | 2,399 and 2,412 |
+| GB10 | `fast` (+ `QSA_TC`) | 2,510 and 2,528: **+1.4%** | 2,432 and 2,480: **+2.0%** |
+| 6000 | `optimised` + `HC_SLOT16` + `GDN_WY` | 10,065 and 10,057 | 9,847 and 9,838 |
+| 6000 | `fast` (+ `QSA_TC`) | 10,107 and 10,123: **+0.5%** | 10,006 and 9,999: **+1.6%** |
+
+All 12 decode hashes match with the switch off and on, and the cold rows give one answer each (GB10 8K
+`04e454307ef7`, 32K `031b6c4ee24c`; 6000 8K `16307318fc93`, 32K `b3f8e73c2e55`). Both QSA TC kernels pass the
+kernel contract on sm_121 and sm_120 (gates 1 to 4, including exact FP32 sums at k 128 where fp16 sums would miss by
+about 7,000x). Eval with the `fast` flags against `default`: refusal 0/50, over-refusal 0/30, MMLU 85.0%, HumanEval
+82.5% on the GB10; MMLU 85.0, HumanEval 82.5 on the 6000. `moe-fp4` leaves it off: that profile was measured
+without it.
 
 ## The `moe-fp4` profile
 
