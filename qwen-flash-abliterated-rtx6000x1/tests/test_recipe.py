@@ -90,7 +90,12 @@ class Profiles_(unittest.TestCase):
 
     def test_the_fast_profile_is_optimised_plus_its_token_changing_prefill_levers(self):
         rendered = profiles.render(plan(), "fast", {})
-        levers = {"TF_FLASHNEXT_HC_SLOT16": "1", "TF_FLASHNEXT_GDN_WY": "1", "TF_FLASHNEXT_QSA_TC": "1"}
+        levers = {
+            "TF_FLASHNEXT_HC_SLOT16": "1",
+            "TF_FLASHNEXT_GDN_WY": "1",
+            "TF_FLASHNEXT_QSA_TC": "1",
+            "TF_FLASHNEXT_DENSE_TMA": "1",
+        }
         self.assertEqual(rendered.env, profiles.render(plan(), "optimised", {}).env | levers)
         self.assertNotIn("fast", manifest.load(ROOT).ships)
 

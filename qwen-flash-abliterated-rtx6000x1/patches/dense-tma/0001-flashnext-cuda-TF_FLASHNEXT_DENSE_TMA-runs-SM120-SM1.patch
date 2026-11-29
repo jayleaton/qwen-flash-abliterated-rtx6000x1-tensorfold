@@ -1,0 +1,851 @@
+From 5255228091f151e3738cd94932bc7b2774e4a81d Mon Sep 17 00:00:00 2001
+From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 21:18:20 +0700
+Subject: [PATCH 1/2] flashnext cuda: TF_FLASHNEXT_DENSE_TMA runs SM120/SM121
+ TMA warp-specialized BF16 dense GEMM
+
+---
+ zig/build/cuda_kernels.zig                    |   1 +
+ zig/kernels/cuda/flashnext_dense_tma.cu       | 220 ++++++++++++++++++
+ .../contract/flashnext_dense_tma_records.zig  |  18 ++
+ zig/src/core/contract/registry_joins.zig      |   2 +
+ zig/src/cuda/abi.zig                          |  19 ++
+ zig/src/cuda/dense_tma.zig                    | 116 +++++++++
+ zig/src/cuda/driver.zig                       |   3 +-
+ zig/src/cuda/kernels.zig                      |   1 +
+ zig/src/cuda/launch.zig                       |   2 +-
+ zig/src/cuda/root.zig                         |   1 +
+ .../families/flashnext/cuda_batch_kernels.zig |   7 +
+ .../families/flashnext/cuda_batch_side.zig    |   8 +-
+ zig/src/families/flashnext/cuda_disk.zig      |   1 +
+ zig/src/platform/environment.zig              |   1 +
+ .../platform/environment_flashnext_test.zig   |   4 +-
+ zig/tests/cuda/contract_dense_tma.zig         | 175 ++++++++++++++
+ zig/tests/cuda/contract_limits.zig            |   1 +
+ zig/tests/cuda/contract_tests.zig             |   2 +
+ 18 files changed, 577 insertions(+), 5 deletions(-)
+ create mode 100644 zig/kernels/cuda/flashnext_dense_tma.cu
+ create mode 100644 zig/src/core/contract/flashnext_dense_tma_records.zig
+ create mode 100644 zig/src/cuda/dense_tma.zig
+ create mode 100644 zig/tests/cuda/contract_dense_tma.zig
+
+diff --git a/zig/build/cuda_kernels.zig b/zig/build/cuda_kernels.zig
+index 1a95a5551..a6510bc7b 100644
+--- a/zig/build/cuda_kernels.zig
++++ b/zig/build/cuda_kernels.zig
+@@ -69,6 +69,7 @@ pub const kernels = [_]Kernel{
+     .{ .name = "flashnext_gdn_wy", .flags = &.{"-O3"} }, // ours: Flash Next's chunked WY Tensor-Core GDN prompt prefill
+     .{ .name = "flashnext_moe_fp4", .flags = &.{"-O3"}, .arch_specific = true }, // ours: Flash Next's SM120/SM121 TMA warp-specialized FP4xFP4 MoE
+     .{ .name = "flashnext_qsa_tc", .flags = &.{"-O3"} }, // ours: Flash Next's Tensor-Core BF16 MMA QSA block indexer
++    .{ .name = "flashnext_dense_tma", .flags = &.{"-O3"}, .arch_specific = true }, // ours: Flash Next's SM120/SM121 TMA BF16 dense GEMM
+     .{ .name = "flashnext_mtp", .flags = &.{"-O3"} }, // ours: Flash Next's MTP drafts, a row's best score and log-sum-exp
+     .{ .name = "qmm", .flags = &.{"-O3"} }, // cuda/kernels/qmm.py lane matmul, groups of 32
+     .{ .name = "experts_rows", .flags = &.{"-O3"} }, // experts.cu's decode sums over a window or prompt chunk's rows
+diff --git a/zig/kernels/cuda/flashnext_dense_tma.cu b/zig/kernels/cuda/flashnext_dense_tma.cu
+new file mode 100644
+index 000000000..14e33baa9
+--- /dev/null
++++ b/zig/kernels/cuda/flashnext_dense_tma.cu
+@@ -0,0 +1,220 @@
++// SM120/SM121 warp-specialized 2D-TMA (X) + 1D-TMA (W) BF16 GEMM directly on qmmf K64 packed layout.
++#include <cuda.h>
++#include <cuda_bf16.h>
++#include <stdint.h>
++
++namespace tf_dense_tma {
++
++#if defined(__CUDA_ARCH_FEAT_SM120_ALL) || defined(__CUDA_ARCH_FEAT_SM121_ALL)
++
++__device__ __forceinline__ uint32_t smem_u32(const void* p) {
++    return static_cast<uint32_t>(__cvta_generic_to_shared(p));
++}
++__device__ __forceinline__ void mbar_init(uint64_t* m, uint32_t cnt) {
++    asm volatile("mbarrier.init.shared::cta.b64 [%0], %1;\n" :: "r"(smem_u32(m)), "r"(cnt) : "memory");
++}
++__device__ __forceinline__ void mbar_arrive(uint64_t* m) {
++    asm volatile("mbarrier.arrive.shared::cta.b64 _, [%0];\n" :: "r"(smem_u32(m)) : "memory");
++}
++__device__ __forceinline__ void mbar_expect_tx(uint64_t* m, uint32_t tx) {
++    asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;\n"
++                 :: "r"(smem_u32(m)), "r"(tx) : "memory");
++}
++__device__ __forceinline__ void mbar_wait(uint64_t* m, uint32_t phase) {
++    const uint32_t a = smem_u32(m), ticks = 0x989680u;
++    asm volatile(
++        "{\n.reg .pred P1;\nLAB_W:\n"
++        "mbarrier.try_wait.parity.shared::cta.b64 P1, [%0], %1, %2;\n"
++        "@!P1 bra LAB_W;\n}\n" :: "r"(a), "r"(phase), "r"(ticks) : "memory");
++}
++__device__ __forceinline__ void tma_bulk_1d(void* dst, const void* src, uint32_t bytes, uint64_t* m) {
++    asm volatile(
++        "cp.async.bulk.shared::cluster.global.mbarrier::complete_tx::bytes [%0], [%1], %2, [%3];\n"
++        :: "r"(smem_u32(dst)), "l"(src), "r"(bytes), "r"(smem_u32(m)) : "memory");
++}
++__device__ __forceinline__ void tma_2d(void* dst, const CUtensorMap* tm, int c0, int c1, uint64_t* m) {
++    asm volatile(
++        "cp.async.bulk.tensor.2d.shared::cluster.global.mbarrier::complete_tx::bytes [%0], [%1, {%2, %3}], [%4];\n"
++        :: "r"(smem_u32(dst)), "l"(tm), "r"(c0), "r"(c1), "r"(smem_u32(m)) : "memory");
++}
++__device__ __forceinline__ void ldmatrix4(uint32_t a[4], const void* p) {
++    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
++                 : "=r"(a[0]), "=r"(a[1]), "=r"(a[2]), "=r"(a[3]) : "r"(smem_u32(p)));
++}
++__device__ __forceinline__ void mma_bf16(float d[4], const uint32_t a[4], uint32_t b0, uint32_t b1) {
++    asm volatile(
++        "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
++        "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
++        : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
++        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
++}
++__device__ __forceinline__ int2 tile_of(int bid, int M, int N, int BM, int BN, int G) {
++    const int tm = (M + BM - 1) / BM, tn = (N + BN - 1) / BN;
++    const int gr = tm * G, g = bid / gr, gi = bid % gr;
++    const int gw = min(G, tn - g * G);
++    return { (gi / gw) * BM, (g * G + gi % gw) * BN };
++}
++
++template <int BN, int STAGES>
++struct Smem {
++    static constexpr int BM = 128, BK = 64, W_TILES = BN / 64, TILE_BYTES = 8192;
++    static constexpr int X_BYTES = BM * BK * 2, W_BYTES = W_TILES * TILE_BYTES;
++    static constexpr int STAGE_BYTES = X_BYTES + W_BYTES;
++    static constexpr int TOTAL = STAGES * STAGE_BYTES + 128;
++};
++
++static_assert(Smem<256, 2>::TOTAL == 98432, "256x2 smem");
++static_assert(Smem<128, 3>::TOTAL == 98432, "128x3 smem");
++
++template <int BN, int STAGES, bool F32>
++__device__ __forceinline__ void run_dense_tma(
++        const CUtensorMap& x_map, const unsigned char* __restrict__ w, float scale,
++        void* __restrict__ out, int M, int N, int K, int npad, int group, int ldy) {
++    constexpr int BM = 128, BK = 64, WM = 2, WN = 4;
++    constexpr int MT = BM / WM / 16, NT = BN / WN / 8;
++    constexpr int W_TILES = BN / 64, TILE_BYTES = 8192, X_BYTES = BM * BK * 2;
++    constexpr int STAGE_BYTES = Smem<BN, STAGES>::STAGE_BYTES;
++
++    extern __shared__ __align__(128) unsigned char smem[];
++    uint64_t* full_mbar = reinterpret_cast<uint64_t*>(smem + STAGES * STAGE_BYTES);
++    uint64_t* empty_mbar = full_mbar + STAGES;
++
++    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
++    const int2 at = tile_of(blockIdx.x, M, N, BM, BN, group);
++    const int m0 = at.x, n0 = at.y;
++    const int KG = K / 64;
++    const int valid_w_tiles = min(W_TILES, npad / 64 - n0 / 64);
++
++    if (tid == 0) {
++#pragma unroll
++        for (int s = 0; s < STAGES; ++s) {
++            mbar_init(&full_mbar[s], 1);
++            mbar_init(&empty_mbar[s], 8);
++        }
++        asm volatile("fence.mbarrier_init.release.cluster;\n" ::: "memory");
++    }
++    __syncthreads();
++
++    if (warp == 8) {
++        if (lane == 0) {
++            uint32_t e_phase = 0;
++            for (int g = 0; g < KG; ++g) {
++                const int s = g % STAGES;
++                if (g >= STAGES) {
++                    mbar_wait(&empty_mbar[s], e_phase);
++                    if (s == STAGES - 1) e_phase ^= 1;
++                }
++                unsigned char* sp = smem + s * STAGE_BYTES;
++                mbar_expect_tx(&full_mbar[s], X_BYTES + valid_w_tiles * TILE_BYTES);
++                tma_2d(sp, &x_map, g * BK, m0, &full_mbar[s]);
++                unsigned char* pw = sp + X_BYTES;
++#pragma unroll
++                for (int t = 0; t < W_TILES; ++t) {
++                    if (t < valid_w_tiles) {
++                        const void* src = w + (static_cast<size_t>(n0 / 64 + t) * KG + g) * TILE_BYTES;
++                        tma_bulk_1d(pw + t * TILE_BYTES, src, TILE_BYTES, &full_mbar[s]);
++                    }
++                }
++            }
++        }
++        return;
++    }
++
++    const int wm = warp / WN, wn = warp % WN;
++    float acc[MT][NT][4];
++#pragma unroll
++    for (int i = 0; i < MT; ++i)
++#pragma unroll
++        for (int j = 0; j < NT; ++j)
++#pragma unroll
++            for (int e = 0; e < 4; ++e) acc[i][j][e] = 0.0f;
++
++    uint32_t f_phase = 0;
++    for (int g = 0; g < KG; ++g) {
++        const int s = g % STAGES;
++        mbar_wait(&full_mbar[s], f_phase);
++        if (s == STAGES - 1) f_phase ^= 1;
++
++        const unsigned char* px = smem + s * STAGE_BYTES;
++        const uint2* pw2 = reinterpret_cast<const uint2*>(px + X_BYTES);
++
++#pragma unroll
++        for (int kt = 0; kt < 4; ++kt) {
++            uint32_t a[MT][4];
++#pragma unroll
++            for (int i = 0; i < MT; ++i) {
++                const int r = wm * 64 + i * 16 + (lane & 7) + ((lane >> 3) & 1) * 8;
++                const int ch = kt * 2 + (lane >> 4);
++                ldmatrix4(a[i], px + r * 128 + (ch ^ (r & 7)) * 16);
++            }
++#pragma unroll
++            for (int j = 0; j < NT; ++j) {
++                const uint2 v = pw2[((wn * NT + j) * 4 + kt) * 32 + lane];
++#pragma unroll
++                for (int i = 0; i < MT; ++i) mma_bf16(acc[i][j], a[i], v.x, v.y);
++            }
++        }
++        __syncwarp();
++        if (lane == 0) mbar_arrive(&empty_mbar[s]);
++    }
++
++#pragma unroll
++    for (int i = 0; i < MT; ++i) {
++#pragma unroll
++        for (int j = 0; j < NT; ++j) {
++            const int col = n0 + wn * (BN / WN) + j * 8 + (lane & 3) * 2;
++            if (col >= N) continue;
++            const bool pair_ok = (col + 1) < N;
++#pragma unroll
++            for (int h = 0; h < 2; ++h) {
++                const int row = m0 + wm * 64 + i * 16 + (lane >> 2) + h * 8;
++                if (row >= M) continue;
++                const float v0 = acc[i][j][h * 2] * scale;
++                const float v1 = acc[i][j][h * 2 + 1] * scale;
++                const size_t off = static_cast<size_t>(row) * ldy + col;
++                const bool aligned_pair = pair_ok && ((off & 1) == 0);
++                if constexpr (F32) {
++                    if (aligned_pair) {
++                        *reinterpret_cast<float2*>(static_cast<float*>(out) + off) = make_float2(v0, v1);
++                    } else {
++                        static_cast<float*>(out)[off] = v0;
++                        if (pair_ok) static_cast<float*>(out)[off + 1] = v1;
++                    }
++                } else {
++                    if (aligned_pair) {
++                        *reinterpret_cast<__nv_bfloat162*>(static_cast<__nv_bfloat16*>(out) + off) =
++                            __floats2bfloat162_rn(v0, v1);
++                    } else {
++                        static_cast<__nv_bfloat16*>(out)[off] = __float2bfloat16_rn(v0);
++                        if (pair_ok) static_cast<__nv_bfloat16*>(out)[off + 1] = __float2bfloat16_rn(v1);
++                    }
++                }
++            }
++        }
++    }
++}
++
++#endif
++
++}  // namespace tf_dense_tma
++
++#if defined(__CUDA_ARCH_FEAT_SM120_ALL) || defined(__CUDA_ARCH_FEAT_SM121_ALL)
++#define IF_SM120(...) __VA_ARGS__
++#else
++#define IF_SM120(...) __trap();
++#endif
++
++#define TF_DENSE_TMA_ENTRY(NAME, BN, STAGES, F32) \
++extern "C" __global__ void __launch_bounds__(288, 1) NAME( \
++        const __grid_constant__ CUtensorMap x_map, const unsigned char* __restrict__ w, float scale, \
++        void* __restrict__ out, int M, int N, int K, int npad, int group, int ldy) { \
++    (void)x_map; (void)w; (void)scale; (void)out; (void)M; (void)N; (void)K; (void)npad; (void)group; (void)ldy; \
++    IF_SM120(tf_dense_tma::run_dense_tma<BN, STAGES, F32>(x_map, w, scale, out, M, N, K, npad, group, ldy);) \
++}
++
++TF_DENSE_TMA_ENTRY(tf_dense_tma_256_bf16, 256, 2, false)
++TF_DENSE_TMA_ENTRY(tf_dense_tma_256_f32, 256, 2, true)
++TF_DENSE_TMA_ENTRY(tf_dense_tma_128_bf16, 128, 3, false)
++TF_DENSE_TMA_ENTRY(tf_dense_tma_128_f32, 128, 3, true)
++#undef IF_SM120
++#undef TF_DENSE_TMA_ENTRY
+diff --git a/zig/src/core/contract/flashnext_dense_tma_records.zig b/zig/src/core/contract/flashnext_dense_tma_records.zig
+new file mode 100644
+index 000000000..091889541
+--- /dev/null
++++ b/zig/src/core/contract/flashnext_dense_tma_records.zig
+@@ -0,0 +1,18 @@
++//! Flash Next SM120/SM121 TMA warp-specialized BF16 dense GEMM kernels (flashnext_dense_tma.cu).
++const std = @import("std");
++const registry = @import("registry.zig");
++const limits = @import("limits.zig");
++
++pub const smem_bytes: u32 = 98432;
++const none: limits.Usage = .{ .regs = 0, .static = 0, .bound = 0 };
++
++pub const records = [_]registry.CudaRecord{
++    .{ .launch = .{ .name = "dense_tma tf_dense_tma_256_bf16", .symbol = "tf_dense_tma_256_bf16", .image = "flashnext_dense_tma", .threads = 288, .dynamic = smem_bytes, .opt_in = true, .min_sm = 120 }, .usage = .{ none, none, none, .{ .regs = 168, .static = 0, .bound = 288 }, .{ .regs = 168, .static = 0, .bound = 288 } } },
++    .{ .launch = .{ .name = "dense_tma tf_dense_tma_256_f32", .symbol = "tf_dense_tma_256_f32", .image = "flashnext_dense_tma", .threads = 288, .dynamic = smem_bytes, .opt_in = true, .min_sm = 120 }, .usage = .{ none, none, none, .{ .regs = 168, .static = 0, .bound = 288 }, .{ .regs = 168, .static = 0, .bound = 288 } } },
++    .{ .launch = .{ .name = "dense_tma tf_dense_tma_128_bf16", .symbol = "tf_dense_tma_128_bf16", .image = "flashnext_dense_tma", .threads = 288, .dynamic = smem_bytes, .opt_in = true, .min_sm = 120 }, .usage = .{ none, none, none, .{ .regs = 134, .static = 0, .bound = 288 }, .{ .regs = 134, .static = 0, .bound = 288 } } },
++    .{ .launch = .{ .name = "dense_tma tf_dense_tma_128_f32", .symbol = "tf_dense_tma_128_f32", .image = "flashnext_dense_tma", .threads = 288, .dynamic = smem_bytes, .opt_in = true, .min_sm = 120 }, .usage = .{ none, none, none, .{ .regs = 134, .static = 0, .bound = 288 }, .{ .regs = 134, .static = 0, .bound = 288 } } },
++};
++
++test "Flash Next dense TMA kernels fit every served SM within register and shared-memory limits" {
++    try std.testing.expectEqual(@as(usize, 0), try registry.checkCuda(std.testing.allocator, &records, false));
++}
+diff --git a/zig/src/core/contract/registry_joins.zig b/zig/src/core/contract/registry_joins.zig
+index 191b70640..90fcdb57a 100644
+--- a/zig/src/core/contract/registry_joins.zig
++++ b/zig/src/core/contract/registry_joins.zig
+@@ -158,6 +158,7 @@ pub const all_cuda = @import("qmmf_prompt_records.zig").records ++
+     @import("flashnext_wy_records.zig").records ++
+     @import("flashnext_moe_fp4_records.zig").records ++
+     @import("flashnext_qsa_tc_records.zig").records ++
++    @import("flashnext_dense_tma_records.zig").records ++
+     landed_cuda ++
+     dsv41_pending ++
+     @import("inc4_pending.zig").trees ++
+@@ -176,6 +177,7 @@ test {
+     _ = @import("flashnext_wy_records.zig");
+     _ = @import("flashnext_moe_fp4_records.zig");
+     _ = @import("flashnext_qsa_tc_records.zig");
++    _ = @import("flashnext_dense_tma_records.zig");
+     _ = @import("inkling2_cuda_records.zig");
+     _ = @import("inkling2_attention_metal_records.zig");
+     _ = @import("inkling2_glue_metal_records.zig");
+diff --git a/zig/src/cuda/abi.zig b/zig/src/cuda/abi.zig
+index 7c7d98a38..1ccba6f8f 100644
+--- a/zig/src/cuda/abi.zig
++++ b/zig/src/cuda/abi.zig
+@@ -66,6 +66,25 @@ pub const LaunchAttributeId = enum(c_uint) {
+ };
+ 
+ pub const cluster_scheduling_spread: c_int = 1;
++pub const tensor_map_dtype_bf16: c_int = 9;
++pub const tensor_map_interleave_none: c_int = 0;
++pub const tensor_map_swizzle_128b: c_int = 3;
++pub const tensor_map_l2_128b: c_int = 2;
++pub const tensor_map_oob_none: c_int = 0;
++pub const TensorMapEncodeTiled = *const fn (
++    *anyopaque,
++    c_int,
++    u32,
++    ?*anyopaque,
++    [*]const u64,
++    [*]const u64,
++    [*]const u32,
++    [*]const u32,
++    c_int,
++    c_int,
++    c_int,
++    c_int,
++) callconv(.c) Result;
+ 
+ pub const Dim3 = extern struct { x: c_uint = 1, y: c_uint = 1, z: c_uint = 1 };
+ 
+diff --git a/zig/src/cuda/dense_tma.zig b/zig/src/cuda/dense_tma.zig
+new file mode 100644
+index 000000000..57cd9befa
+--- /dev/null
++++ b/zig/src/cuda/dense_tma.zig
+@@ -0,0 +1,116 @@
++//! SM120/SM121 warp-specialized 2D-TMA (X) + 1D-TMA (W) BF16 GEMM on qmmf K64 packed layout (flashnext_dense_tma.cu).
++const std = @import("std");
++const abi = @import("abi.zig");
++const driver = @import("driver.zig");
++const module = @import("module.zig");
++const launch_ = @import("launch.zig");
++const stream_ = @import("stream.zig");
++const kernels = @import("kernels.zig");
++const qmmf = @import("qmmf.zig");
++
++const Driver = driver.Driver;
++const Module = module.Module;
++const Function = module.Function;
++const Stream = stream_.Stream;
++
++pub const smem_bytes: u32 = 98432;
++pub const prompt_rows: usize = qmmf.prompt_rows;
++pub const wide_n_min: usize = 4096;
++
++/// 128-byte CUDA TMA tensor map descriptor passed by value via __grid_constant__.
++pub const TensorMap = extern struct {
++    words: [16]u64 align(64),
++};
++
++comptime {
++    std.debug.assert(@sizeOf(TensorMap) == 128 and @alignOf(TensorMap) == 64);
++}
++
++pub const DenseTma = struct {
++    mod: Module,
++    f256_bf16: Function,
++    f256_f32: Function,
++    f128_bf16: Function,
++    f128_f32: Function,
++    sms: usize,
++
++    pub fn load(d: *const Driver, sms: usize) !DenseTma {
++        if (!kernels.available) return error.BuiltWithoutKernels;
++        if (d.tensor_map_encode_tiled == null) return error.MissingSymbol;
++        var mod = try Module.load(d, kernels.flashnext_dense_tma);
++        errdefer mod.unload();
++        const f256_bf16 = try mod.function("tf_dense_tma_256_bf16");
++        const f256_f32 = try mod.function("tf_dense_tma_256_f32");
++        const f128_bf16 = try mod.function("tf_dense_tma_128_bf16");
++        const f128_f32 = try mod.function("tf_dense_tma_128_f32");
++        for ([_]Function{ f256_bf16, f256_f32, f128_bf16, f128_f32 }) |f| try f.allowDynamicShared(smem_bytes);
++        return .{
++            .mod = mod,
++            .f256_bf16 = f256_bf16,
++            .f256_f32 = f256_f32,
++            .f128_bf16 = f128_bf16,
++            .f128_f32 = f128_f32,
++            .sms = @max(1, sms),
++        };
++    }
++
++    pub fn unload(self: *DenseTma) void {
++        self.mod.unload();
++    }
++
++    pub fn eligible(self: *const DenseTma, m: usize, w: qmmf.Weight, x: u64, ldx: usize, ldy: usize) bool {
++        if (m < prompt_rows or w.mode != .bf16 or w.n < 128 or w.k == 0 or w.k % 64 != 0) return false;
++        if (w.npad < w.n or w.npad % 128 != 0) return false;
++        if ((x & 15) != 0 or ldx < w.k or (ldx % 8) != 0 or ldy < w.n) return false;
++        const bn: usize = if (w.n >= wide_n_min) 256 else 128;
++        const blocks = ((m + 127) / 128) * ((w.n + bn - 1) / bn);
++        return 2 * blocks > self.sms;
++    }
++
++    pub fn matmulStrided(
++        self: *const DenseTma,
++        s: Stream,
++        x: u64,
++        ldx: usize,
++        m: usize,
++        w: qmmf.Weight,
++        y: u64,
++        out: qmmf.Out,
++        ldy: usize,
++    ) !void {
++        const encode = s.d.tensor_map_encode_tiled orelse return error.MissingSymbol;
++        var tm: TensorMap = undefined;
++        const gdim = [2]u64{ @intCast(w.k), @intCast(m) };
++        const gstr = [1]u64{@intCast(ldx * 2)};
++        const bdim = [2]u32{ 64, 128 };
++        const estr = [2]u32{ 1, 1 };
++        try s.d.check(encode(
++            &tm,
++            abi.tensor_map_dtype_bf16,
++            2,
++            @ptrFromInt(x),
++            &gdim,
++            &gstr,
++            &bdim,
++            &estr,
++            abi.tensor_map_interleave_none,
++            abi.tensor_map_swizzle_128b,
++            abi.tensor_map_l2_128b,
++            abi.tensor_map_oob_none,
++        ), "cuTensorMapEncodeTiled");
++        const wide = w.n >= wide_n_min;
++        const bn: usize = if (wide) 256 else 128;
++        const f = if (wide)
++            (if (out == .f32) self.f256_f32 else self.f256_bf16)
++        else
++            (if (out == .f32) self.f128_f32 else self.f128_bf16);
++        const grid = ((m + 127) / 128) * ((w.n + bn - 1) / bn);
++        var a: launch_.Args = .{};
++        a.add(tm);
++        a.add(w.codes);
++        a.add(w.scale);
++        a.add(y);
++        for ([_]usize{ m, w.n, w.k, w.npad, 8, ldy }) |v| a.add(@as(i32, @intCast(v)));
++        try launch_.launch(f, .{ .grid = .{ .x = @intCast(grid) }, .block = .{ .x = 288 }, .shared = smem_bytes }, s, &a);
++    }
++};
+diff --git a/zig/src/cuda/driver.zig b/zig/src/cuda/driver.zig
+index 2ee2d530d..d9b7d7e12 100644
+--- a/zig/src/cuda/driver.zig
++++ b/zig/src/cuda/driver.zig
+@@ -16,6 +16,7 @@ pub const Driver = struct {
+     api: abi.Api,
+     /// cuFuncGetName (CUDA 12.3+; optional: an older driver opens without it): a failed launch names its kernel
+     func_name: ?FuncGetName = null,
++    tensor_map_encode_tiled: ?abi.TensorMapEncodeTiled = null,
+ 
+     pub const FuncGetName = *const fn (*?[*:0]const u8, abi.Function) callconv(.c) abi.Result;
+ 
+@@ -35,7 +36,7 @@ pub const Driver = struct {
+                 return error.MissingSymbol;
+             };
+         }
+-        const d: Driver = .{ .lib = lib, .api = api, .func_name = lib.lookup(FuncGetName, "cuFuncGetName") };
++        const d: Driver = .{ .lib = lib, .api = api, .func_name = lib.lookup(FuncGetName, "cuFuncGetName"), .tensor_map_encode_tiled = lib.lookup(abi.TensorMapEncodeTiled, "cuTensorMapEncodeTiled") };
+         try d.check(api.cuInit(0), "cuInit");
+         var buf: [256]u8 = undefined;
+         if (d.tooOld(&buf)) |why| {
+diff --git a/zig/src/cuda/kernels.zig b/zig/src/cuda/kernels.zig
+index 3c48405de..b6314e6ba 100644
+--- a/zig/src/cuda/kernels.zig
++++ b/zig/src/cuda/kernels.zig
+@@ -43,6 +43,7 @@ pub const flashnext_moe_rt4: []const u8 = if (available) &Blob("fatbin_flashnext
+ pub const flashnext_gdn_wy: []const u8 = if (available) &Blob("fatbin_flashnext_gdn_wy").bytes else &.{};
+ pub const flashnext_moe_fp4: []const u8 = if (available) &Blob("fatbin_flashnext_moe_fp4").bytes else &.{};
+ pub const flashnext_qsa_tc: []const u8 = if (available) &Blob("fatbin_flashnext_qsa_tc").bytes else &.{};
++pub const flashnext_dense_tma: []const u8 = if (available) &Blob("fatbin_flashnext_dense_tma").bytes else &.{};
+ pub const flashnext_mtp: []const u8 = if (available) &Blob("fatbin_flashnext_mtp").bytes else &.{};
+ pub const probe: []const u8 = if (available) &Blob("fatbin_probe").bytes else &.{};
+ pub const qmm_group: []const u8 = if (available) &Blob("fatbin_qmm_group").bytes else &.{};
+diff --git a/zig/src/cuda/launch.zig b/zig/src/cuda/launch.zig
+index f280a0de0..913a44d14 100644
+--- a/zig/src/cuda/launch.zig
++++ b/zig/src/cuda/launch.zig
+@@ -22,7 +22,7 @@ pub const Args = struct {
+     pub const max_args = 48;
+     pub const max_bytes = 2048;
+ 
+-    storage: [max_bytes]u8 align(16) = undefined,
++    storage: [max_bytes]u8 align(64) = undefined,
+     offsets: [max_args]u16 = undefined,
+     sizes: [max_args]u16 = undefined,
+     ptrs: [max_args]?*anyopaque = undefined,
+diff --git a/zig/src/cuda/root.zig b/zig/src/cuda/root.zig
+index 664b2902b..e28ab33c3 100644
+--- a/zig/src/cuda/root.zig
++++ b/zig/src/cuda/root.zig
+@@ -74,6 +74,7 @@ pub const startup_watch = @import("startup_watch.zig");
+ pub const p2p_report = @import("p2p_report.zig");
+ pub const ck = @import("ck.zig");
+ pub const moe_fp4 = @import("moe_fp4.zig");
++pub const dense_tma = @import("dense_tma.zig");
+ pub const modelopt = @import("modelopt.zig");
+ pub const tree_attention = @import("tree_attention.zig");
+ pub const block_attention = @import("block_attention.zig");
+diff --git a/zig/src/families/flashnext/cuda_batch_kernels.zig b/zig/src/families/flashnext/cuda_batch_kernels.zig
+index ef6339e96..b116166fe 100644
+--- a/zig/src/families/flashnext/cuda_batch_kernels.zig
++++ b/zig/src/families/flashnext/cuda_batch_kernels.zig
+@@ -80,6 +80,7 @@ pub const Forms = struct {
+     gdn_split: bool = false, // TF_FLASHNEXT_GDN_SPLIT
+     moe_rt4: bool = false, // TF_FLASHNEXT_MOE_RT4
+     moe_fp4: bool = false, // TF_FLASHNEXT_MOE_FP4
++    dense_tma: bool = false, // TF_FLASHNEXT_DENSE_TMA
+     hc_slot16: bool = false, // TF_FLASHNEXT_HC_SLOT16, with moe_rt4
+     gdn_wy: bool = false, // TF_FLASHNEXT_GDN_WY
+     hc_fuse: bool = true, // TF_FLASHNEXT_HC_FUSE
+@@ -95,6 +96,7 @@ pub const Forms = struct {
+             .gdn_split = gdn_fused.splitWanted(),
+             .moe_rt4 = @import("sys").environment.read(bool, "TF_FLASHNEXT_MOE_RT4", false) catch false,
+             .moe_fp4 = @import("sys").environment.read(bool, "TF_FLASHNEXT_MOE_FP4", false) catch false,
++            .dense_tma = @import("sys").environment.read(bool, "TF_FLASHNEXT_DENSE_TMA", false) catch false,
+             .hc_slot16 = @import("cuda_moe_slot16.zig").wanted(),
+             .gdn_wy = gdn_fused.wyWanted(),
+             .gdn_chain_tpr = @import("cuda_gdn.zig").chainTpr(),
+@@ -140,6 +142,7 @@ pub const Kernels = struct {
+     ck: ?cuda.ck.Ck = null,
+     /// TF_FLASHNEXT_MOE_FP4: SM120/SM121 TMA warp-specialized FP4xFP4 prompt routed MoE.
+     moe_fp4: ?cuda.moe_fp4.MoeFp4 = null,
++    dense_tma: ?cuda.dense_tma.DenseTma = null,
+     /// The DeltaNet kernels for the whole layer's heads and for a rank's half under the head split (gdnSet).
+     gdn: Gdn,
+     gdn_h8: Gdn,
+@@ -208,6 +211,8 @@ pub const Kernels = struct {
+         errdefer if (k.ck) |*c| c.unload();
+         k.moe_fp4 = if (checkpoint and k.forms.moe_fp4) try cuda.moe_fp4.MoeFp4.load(d, @intCast(sms)) else null;
+         errdefer if (k.moe_fp4) |*m| m.unload();
++        k.dense_tma = if (k.forms.dense_tma and (try d.currentCapability()) / 10 == 12) try cuda.dense_tma.DenseTma.load(d, @intCast(sms)) else null;
++        errdefer if (k.dense_tma) |*dt| dt.unload();
+         k.sum = try k.batch.function("fn_sum_slices");
+         k.moe_sum = try k.batch.function("fn_moe_sum");
+         k.copy_cols = try k.batch.function("fn_copy_cols");
+@@ -245,6 +250,7 @@ pub const Kernels = struct {
+ 
+     /// A native projection over m rows on the lane (its 128-row tile for BF16 from qmmf.prompt_rows rows).
+     pub fn nativeMatmul(k: *const Kernels, s: cuda.Stream, x: u64, ldx: usize, m: usize, w: cuda.qmmf.Weight, y: u64, part: u64, out: cuda.qmmf.Out) !void {
++        if (k.dense_tma) |*dt| if (dt.eligible(m, w, x, ldx, w.n)) return dt.matmulStrided(s, x, ldx, m, w, y, out, w.n);
+         return k.native_lane.matmulOut(s, x, ldx, m, w, y, out, part);
+     }
+ 
+@@ -279,6 +285,7 @@ pub const Kernels = struct {
+         if (k.tfq3) |*t| t.unload();
+         if (k.replay_space) |*b| b.free();
+         if (k.expert_tile) |*tile| tile.unload();
++        if (k.dense_tma) |*dt| dt.unload();
+         if (k.moe_fp4) |*m| m.unload();
+         if (k.ck) |*c| c.unload();
+         k.fp8.unload();
+diff --git a/zig/src/families/flashnext/cuda_batch_side.zig b/zig/src/families/flashnext/cuda_batch_side.zig
+index f2a48d0be..482dde252 100644
+--- a/zig/src/families/flashnext/cuda_batch_side.zig
++++ b/zig/src/families/flashnext/cuda_batch_side.zig
+@@ -49,10 +49,16 @@ pub fn down(pass: anytype, st: cuda.Stream, input: u64, native: anytype, n: usiz
+     const strided = w.n == dims and cuda.qmmf_shared.eligible(pass.k.native_lane, n, w, native.shared_width, s.slots * dims);
+     // TF_FLASHNEXT_HC_SLOT16: y holds the routed rows in bf16, the shared rows stay in shared_out [n, dims]
+     if (@import("cuda_moe_slot16.zig").on(pass)) {
++        if (pass.k.dense_tma) |*dt| if (dt.eligible(n, w, input, native.shared_width, dims))
++            return dt.matmulStrided(st, input, native.shared_width, n, w, s.shared_out, .f32, dims);
+         if (strided) return pass.k.native_lane.matmulF32Strided(st, input, native.shared_width, n, w, s.shared_out, dims);
+         return pass.k.nativeMatmul(st, input, native.shared_width, n, w, s.shared_out, s.native_part, .f32);
+     }
+-    if (strided) return pass.k.native_lane.matmulF32Strided(st, input, native.shared_width, n, w, s.y + (s.slots - 1) * dims * 4, s.slots * dims);
++    if (strided) {
++        if (pass.k.dense_tma) |*dt| if (dt.eligible(n, w, input, native.shared_width, s.slots * dims))
++            return dt.matmulStrided(st, input, native.shared_width, n, w, s.y + (s.slots - 1) * dims * 4, .f32, s.slots * dims);
++        return pass.k.native_lane.matmulF32Strided(st, input, native.shared_width, n, w, s.y + (s.slots - 1) * dims * 4, s.slots * dims);
++    }
+     const glue = pass.tri.own orelse return error.NativeGlueRequired;
+     try pass.k.nativeMatmul(st, input, native.shared_width, n, w, s.shared_out, s.native_part, .f32);
+     try glue.sharedScatter(st, s.shared_out, s.y, n, dims, s.slots);
+diff --git a/zig/src/families/flashnext/cuda_disk.zig b/zig/src/families/flashnext/cuda_disk.zig
+index 22ef50203..45f9a9c01 100644
+--- a/zig/src/families/flashnext/cuda_disk.zig
++++ b/zig/src/families/flashnext/cuda_disk.zig
+@@ -122,6 +122,7 @@ pub fn policyOf(c: anytype) [13]u64 {
+         grids.update(std.mem.asBytes(&x.swiglu_prompt_resident));
+     }
+     if (k.moe_fp4 != null) grids.update("moe-fp4");
++    if (k.dense_tma != null) grids.update("dense-tma");
+     grids.update(std.mem.asBytes(&k.native_lane.prompt_sms)); // a BF16 prompt tile runs over half these SMs' worth
+     return .{
+         // TF_FLASHNEXT_CHUNK_SOLO and _CHUNK as resolved: a pass's rows alone, and beside a decoding stream
+diff --git a/zig/src/platform/environment.zig b/zig/src/platform/environment.zig
+index adac4f8cf..dc18e6078 100644
+--- a/zig/src/platform/environment.zig
++++ b/zig/src/platform/environment.zig
+@@ -310,6 +310,7 @@ const stock_rules = [_]Rule{
+     .{ .name = "TF_FLASHNEXT_GDN_SPLIT", .scope = .flashnext, .kind = .flag, .forms = "0 or 1 (default 0)" },
+     .{ .name = "TF_FLASHNEXT_MOE_RT4", .scope = .flashnext, .kind = .flag, .forms = "0 or 1 (default 0; 1: bit-exact RT=4 coalesced NVFP4 MoE down)" },
+     .{ .name = "TF_FLASHNEXT_MOE_FP4", .scope = .flashnext, .kind = .flag, .forms = "0 or 1 (default 0; 1: SM120/SM121 TMA warp-specialized FP4xFP4 routed MoE)" },
++    .{ .name = "TF_FLASHNEXT_DENSE_TMA", .scope = .flashnext, .kind = .flag, .forms = "0 or 1 (default 0; 1: SM120/SM121 TMA warp-specialized BF16 dense GEMM)" },
+     .{ .name = "TF_FLASHNEXT_HC_SLOT16", .scope = .flashnext, .kind = .flag, .forms = "0 or 1 (default 0; 1 with TF_FLASHNEXT_MOE_RT4: prompt passes keep routed expert rows in bf16)" },
+     .{ .name = "TF_FLASHNEXT_GDN_WY", .scope = .flashnext, .kind = .flag, .forms = "0 or 1 (default 0; 1: chunked WY Tensor-Core GDN prompt prefill)" },
+     .{ .name = "TF_FLASHNEXT_QSA_TC", .scope = .flashnext, .kind = .flag, .forms = "0 or 1 (default 0; 1: Tensor-Core BF16 MMA QSA block indexer)" },
+diff --git a/zig/src/platform/environment_flashnext_test.zig b/zig/src/platform/environment_flashnext_test.zig
+index cb16c3b1e..50834b322 100644
+--- a/zig/src/platform/environment_flashnext_test.zig
++++ b/zig/src/platform/environment_flashnext_test.zig
+@@ -33,13 +33,13 @@ fn check(name: []const u8, raw: []const u8, valid: bool) !void {
+     try t.expect(std.mem.endsWith(u8, why.?, e.rule(name).forms));
+ }
+ 
+-test "Flash Next strict env: the table holds all 52 settings: 39 switches, 9 integers, 1 real, 3 structured" {
++test "Flash Next strict env: the table holds all 54 settings: 41 switches, 9 integers, 1 real, 3 structured" {
+     var counts: [4]usize = @splat(0);
+     for (e.rules) |r| if (r.scope == .flashnext) {
+         try t.expect(std.mem.startsWith(u8, r.name, "TF_FLASHNEXT_"));
+         counts[@backingInt(group(r))] += 1;
+     };
+-    try t.expectEqual([4]usize{ 39, 9, 1, 3 }, counts);
++    try t.expectEqual([4]usize{ 41, 9, 1, 3 }, counts);
+ }
+ 
+ test "Flash Next strict env: unset and blank settings both read as the caller's default" {
+diff --git a/zig/tests/cuda/contract_dense_tma.zig b/zig/tests/cuda/contract_dense_tma.zig
+new file mode 100644
+index 000000000..a139c1fa6
+--- /dev/null
++++ b/zig/tests/cuda/contract_dense_tma.zig
+@@ -0,0 +1,175 @@
++//! Flash Next SM120/SM121 TMA warp-specialized BF16 dense GEMM contract (gates 1-4 + controls).
++const std = @import("std");
++const cuda = @import("cuda");
++const core = @import("core");
++const check_ = @import("check.zig");
++const Rig = @import("contract_rig.zig").Rig;
++
++const c = core.contract.spec;
++const g = core.contract.gates;
++const Dense = core.contract.dense.Dense;
++const q = cuda.qmmf;
++const DenseTma = cuda.dense_tma.DenseTma;
++
++pub const Kind = enum { w256_bf16, w256_f32, w128_bf16, w128_f32 };
++
++const served_256 = [_]c.Shape{
++    .{ .rows = 128, .n = 4096, .k = 512 },
++    .{ .rows = 129, .n = 4224, .k = 2560 },
++    .{ .rows = 128, .n = 13952, .k = 2560 },
++    .{ .rows = 128, .n = 16512, .k = 2560 },
++};
++
++const served_128 = [_]c.Shape{
++    .{ .rows = 129, .n = 2560, .k = 640 },
++    .{ .rows = 128, .n = 640, .k = 2560 },
++    .{ .rows = 128, .n = 2560, .k = 4096 },
++    .{ .rows = 128, .n = 2560, .k = 6144 },
++    .{ .rows = 128, .n = 129, .k = 512 },
++};
++
++fn depth(shape: c.Shape) usize {
++    return shape.k / 16 + 24;
++}
++
++pub fn spec(kind: Kind, control: bool) c.Spec {
++    const f32_out = kind == .w256_f32 or kind == .w128_f32;
++    const wide = kind == .w256_bf16 or kind == .w256_f32;
++    const name: []const u8 = if (control)
++        (if (f32_out) "control: dense_tma fp32 scaled 1.5x" else "control: dense_tma bf16 scaled 1.5x")
++    else switch (kind) {
++        .w256_bf16 => "cuda dense_tma BF16 128x256x64 bf16",
++        .w256_f32 => "cuda dense_tma BF16 128x256x64 fp32",
++        .w128_bf16 => "cuda dense_tma BF16 128x128x64 bf16",
++        .w128_f32 => "cuda dense_tma BF16 128x128x64 fp32",
++    };
++    return .{
++        .name = name,
++        .accum = .f32,
++        .depth = depth,
++        .ops = 1,
++        .out = if (f32_out) .f32 else .bf16,
++        .tiles = .{ .{ .size = 128 }, .{ .size = if (wide) 256 else 128, .min = if (wide) 4096 else 128 }, .{ .size = 512, .step = 64, .min = 64 } },
++        .served = if (wide) &served_256 else &served_128,
++    };
++}
++
++pub const Product = struct {
++    rig: Rig,
++    dt: *const DenseTma,
++    kind: Kind,
++    control: bool = false,
++    d: ?Dense = null,
++    w: q.Weight = undefined,
++    x: u64 = 0,
++    out: u64 = 0,
++
++    pub fn deinit(self: *Product) void {
++        if (self.d) |d| d.deinit();
++        self.rig.deinit();
++    }
++
++    const vt = g.hooks(Product);
++
++    pub fn kernel(self: *Product) g.Kernel {
++        return .{ .spec = spec(self.kind, self.control), .ctx = self, .vt = &vt, .control = if (self.control) .shapes else null };
++    }
++
++    fn isF32(self: *const Product) bool {
++        return self.kind == .w256_f32 or self.kind == .w128_f32;
++    }
++
++    fn isWide(self: *const Product) bool {
++        return self.kind == .w256_bf16 or self.kind == .w256_f32;
++    }
++
++    pub fn prepare(self: *Product, shape: c.Shape, fill: g.Fill, seed: u64) !bool {
++        if (self.d) |d| d.deinit();
++        self.d = null;
++        self.rig.reset();
++        if (shape.rows == 0 or shape.k == 0 or shape.k % 64 != 0 or shape.n < 128) return false;
++        if (self.isWide() and shape.n < cuda.dense_tma.wide_n_min) return false;
++        if (!self.isWide() and shape.n >= cuda.dense_tma.wide_n_min) return false;
++        const a = self.rig.gpu.gpa;
++        const d = try Dense.init(a, shape, 1);
++        self.d = d;
++        d.fillX(fill, seed, 16);
++        const weights = try a.alloc(u16, shape.n * shape.k);
++        defer a.free(weights);
++        var prng = std.Random.DefaultPrng.init(seed ^ 0xb16);
++        const random = prng.random();
++        for (weights) |*v| v.* = c.toBf16(if (fill == .stress) @floatFromInt(1 + random.uintLessThan(u32, 7)) else random.float(f32) * 4 - 2);
++        if (fill == .stress) for (0..shape.n) |j| for (shape.k / 2..shape.k) |i| {
++            weights[j * shape.k + i] = weights[j * shape.k + i - shape.k / 2] ^ 0x8000;
++        };
++        for (weights, 0..) |v, i| d.w[i] = c.fromBf16(v);
++        const npad = (shape.n + 127) / 128 * 128;
++        const packed_w = try a.alloc(u16, npad * shape.k);
++        defer a.free(packed_w);
++        q.packBf16(packed_w, weights, shape.n, shape.k);
++        self.x = try self.rig.input(std.mem.sliceAsBytes(d.x));
++        const wd = try self.rig.input(std.mem.sliceAsBytes(packed_w));
++        self.w = .{ .mode = .bf16, .codes = wd, .scales = 0, .scale = if (self.control) 1.5 else 1.0, .n = @intCast(shape.n), .k = @intCast(shape.k), .npad = @intCast(npad) };
++        const elem: usize = if (self.isF32()) 4 else 2;
++        self.out = try self.rig.output(shape.rows * shape.n * elem);
++        return true;
++    }
++
++    pub fn run(self: *Product) !void {
++        const s = self.d.?.shape;
++        const out_fmt: q.Out = if (self.isF32()) .f32 else .bf16;
++        try self.dt.matmulStrided(self.rig.s, self.x, s.k, s.rows, self.w, self.out, out_fmt, s.n);
++        try self.rig.s.synchronize();
++    }
++
++    pub fn count(self: *Product) usize {
++        const s = self.d.?.shape;
++        return s.rows * s.n;
++    }
++
++    pub fn reference(self: *Product, want: []f64, mag: []f64) !void {
++        try self.d.?.reference(want, mag);
++    }
++
++    pub fn simulate(self: *Product, acc: c.Accum, order: g.Order, out: []f64) !void {
++        try self.d.?.simulate(acc, order, out);
++    }
++};
++
++pub const Group = struct {
++    a: std.mem.Allocator,
++    dt: ?DenseTma = null,
++    entries: [6]Product = undefined,
++    n: usize = 0,
++
++    pub fn create(a: std.mem.Allocator, gpu: check_.Gpu, s: cuda.Stream, kernels: *std.ArrayList(g.Kernel)) !*Group {
++        const self = try a.create(Group);
++        self.* = .{ .a = a };
++        errdefer self.destroy();
++        if ((try gpu.d.currentCapability()) / 10 != 12) return self;
++        var sms: c_int = 0;
++        var dev: cuda.abi.Device = 0;
++        try gpu.d.check(gpu.d.api.cuCtxGetDevice(&dev), "cuCtxGetDevice");
++        try gpu.d.check(gpu.d.api.cuDeviceGetAttribute(&sms, .multiprocessor_count, dev), "cuDeviceGetAttribute");
++        self.dt = try DenseTma.load(gpu.d, @intCast(@max(1, sms)));
++        const dt_ptr = &self.dt.?;
++        for ([_]Kind{ .w256_bf16, .w256_f32, .w128_bf16, .w128_f32 }) |kind| {
++            try self.add(.{ .rig = .{ .gpu = gpu, .s = s }, .dt = dt_ptr, .kind = kind }, kernels);
++        }
++        try self.add(.{ .rig = .{ .gpu = gpu, .s = s }, .dt = dt_ptr, .kind = .w128_bf16, .control = true }, kernels);
++        try self.add(.{ .rig = .{ .gpu = gpu, .s = s }, .dt = dt_ptr, .kind = .w128_f32, .control = true }, kernels);
++        return self;
++    }
++
++    fn add(self: *Group, x: Product, kernels: *std.ArrayList(g.Kernel)) !void {
++        self.entries[self.n] = x;
++        self.n += 1;
++        try kernels.append(self.a, self.entries[self.n - 1].kernel());
++    }
++
++    pub fn destroy(self: *Group) void {
++        for (self.entries[0..self.n]) |*x| x.deinit();
++        if (self.dt) |*dt| dt.unload();
++        self.a.destroy(self);
++    }
++};
+diff --git a/zig/tests/cuda/contract_limits.zig b/zig/tests/cuda/contract_limits.zig
+index 04ee1cc75..4fc2ecb71 100644
+--- a/zig/tests/cuda/contract_limits.zig
++++ b/zig/tests/cuda/contract_limits.zig
+@@ -41,6 +41,7 @@ pub fn image(name: []const u8) error{UnknownContractImage}![]const u8 {
+     if (std.mem.eql(u8, name, "flashnext_gdn_wy")) return kk.flashnext_gdn_wy;
+     if (std.mem.eql(u8, name, "flashnext_moe_fp4")) return kk.flashnext_moe_fp4;
+     if (std.mem.eql(u8, name, "flashnext_qsa_tc")) return kk.flashnext_qsa_tc;
++    if (std.mem.eql(u8, name, "flashnext_dense_tma")) return kk.flashnext_dense_tma;
+     if (std.mem.eql(u8, name, "h3_image_decoder")) return &h3_image_decoder.bytes;
+     if (std.mem.eql(u8, name, "h3_image_prompt")) return &h3_image_prompt.bytes;
+     inline for (.{ "qwen4_projection", "qwen4_hc", "qwen4_gdn", "qwen4_ple", "gemma4_ple" }) |n|
+diff --git a/zig/tests/cuda/contract_tests.zig b/zig/tests/cuda/contract_tests.zig
+index 3f0af6f9a..91319e056 100644
+--- a/zig/tests/cuda/contract_tests.zig
++++ b/zig/tests/cuda/contract_tests.zig
+@@ -348,6 +348,8 @@ fn registered(gpu: check.Gpu, only: []const []const u8, t0: *i96) !g.Tally {
+     defer swiglu.destroy();
+     const moe_fp4 = try @import("contract_moe_fp4.zig").Group.create(a, gpu, s, if (ck) |*q| q else null, try cuda.grouped.Router.resolve(mods[6]), &kernels);
+     defer moe_fp4.destroy();
++    const dense_tma = try @import("contract_dense_tma.zig").Group.create(a, gpu, s, &kernels);
++    defer dense_tma.destroy();
+     var e3_mods = try e3_k.Loaded.init(gpu);
+     defer e3_mods.deinit();
+     var e3_splits: [std.enums.values(e3_k.Fault).len]e3_k.Split = undefined;
+-- 
+2.43.0
+

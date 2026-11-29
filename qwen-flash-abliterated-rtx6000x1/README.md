@@ -228,6 +228,28 @@ kernel contract on sm_121 and sm_120 (gates 1 to 4, including exact FP32 sums at
 about 7,000x). Eval with the `fast` flags against `default`: refusal 0/50, over-refusal 0/30, MMLU 85.0%, HumanEval
 82.5% on the GB10; MMLU 85.0, HumanEval 82.5 on the 6000. `moe-fp4` keeps it ([below](#the-moe-fp4-profile)).
 
+`TF_FLASHNEXT_DENSE_TMA` (`patches/dense-tma`) runs SM120/SM121 warp-specialized 2D-TMA (`X`, 128B swizzle) + 1D-TMA
+(`W`) BF16 dense GEMMs directly on the `qmmf` K64 packed weight layout (`128x256x64` 2-stage for `N >= 4096`,
+`128x128x64` 3-stage for narrower projections, both BF16 and FP32 outputs, 0 spills on `sm_120a`/`sm_121a`). Unset,
+its image is not loaded and `default` keeps its recorded 12/12 decode hashes and cold 8K hash (`16307318fc93`).
+
+Measured on one GB10 (served `--context 65536 --parallel 4`, ABBA, a fresh server a cell, cold prompts, tok/s):
+
+| arm | cold 8K | cold 32K |
+| --- | --- | --- |
+| `moe-fp4` (`DENSE_TMA` off) | 2,750.7 and 2,749.3 | 2,694.0 and 2,691.0 |
+| `moe-fp4` + `DENSE_TMA` | 2,860.8 and 2,856.9: **+4.0%** | 2,799.3 and 2,722.3: **+2.5%** |
+| `fast` + `DENSE_TMA` | 2,606.5 (**+3.4%** vs `fast`) | 2,557.2 (**+3.3%** vs `fast`) |
+
+On GB10 `nsys` (8K cold pass), `tf_dense_tma_256_bf16` (380.1 ms) and `tf_dense_tma_128_f32` (186.4 ms) replace
+`qmmf_prompt_k32` + `qmmf_128x128(f32)` + `tf_qmmf_shared64` (675.4 ms -> 566.5 ms, **-108.9 ms/pass**). All 4
+`dense_tma` kernels pass the engine's kernel contract (4/4 gates 1 to 4 including odd `ldy`, 2/2 planted controls red,
+4/4 live register/shared-memory limits exact; all 6 `qmmf prompt` kernels pass unchanged). All 12 decode hashes match
+(`*` on `fast`, `w4a4` on `moe-fp4`), 16 concurrent copies agree, and cold rows give one answer each (`moe-fp4`: 8K
+`b9a906d69b0a`, 32K `b3f8e73c2e55`; `fast`: 8K `846779b52ee2`, 32K `30ae77ca5664`). Eval on the combined
+`moe-fp4 + DENSE_TMA` stack against `default`: refusal 0/50, over-refusal 0/30, MMLU 84.5% (-0.5), HumanEval 80.0%
+(-2.5). Not yet measured on a 6000.
+
 ## The `moe-fp4` profile
 
 `TF_FLASHNEXT_MOE_FP4` (`patches/moe-fp4`) replaces the `--precision checkpoint` prompt routed experts with SM120/SM121
