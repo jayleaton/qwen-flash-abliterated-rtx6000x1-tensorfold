@@ -32,7 +32,7 @@ repository [README](../README.md) and [RUNBOOK](../RUNBOOK.md), and what is stil
 | `default` | one GPU, `--context 16384 --parallel 16`, `KEPT=device` | the shipped profile: every lane off, gated and soaked, and the reproduction reference; `KEPT=device` pins main's memory layout for that check |
 | `optimised` | `--parallel 12`: `GDN_SPLIT`, `CHUNK_SOLO` 8192, `ATTN_LANES`, `ROLL_BATCH`, `ROUTE_FUSED`, `READOUT_DECODE`, `MOE_RT4`, `KEPT=host` | every one-GPU lever: cold 8K +4.6%, x12 +8% code and +12% chat over `default`, one stream flat; not soaked yet |
 | `agent` | `optimised` less `CHUNK_SOLO` at `--context 262144 --parallel 8`, every stream on one shared K/V page pool, prompt cache 32 GiB in host RAM and on disk ([below](#prompt-states-on-nvme)) | the coding-agent window, where agents stop compacting and mis-quoting `edit` text: short chats cost little, one session can grow to 262,144 tokens; gated and soaked on a GB10 and on a 6000 (RUNBOOK G2-G9) |
-| `fast` | `optimised` plus `HC_SLOT16`, `GDN_WY` | opt-in, not shipped: the prefill levers that change long-prompt tokens, each with default's eval; cold 8K about +7% over `optimised` on a GB10 ([below](#the-fast-profile)) |
+| `fast` | `optimised` plus `HC_SLOT16`, `GDN_WY` | opt-in, not shipped: the prefill levers that change long-prompt tokens, each with default's eval; cold 8K about +7% over `optimised` on a GB10, +1.8% on a 6000 ([below](#the-fast-profile)) |
 | `moe-fp4` | `fast` plus `--precision checkpoint`, `MOE_FP4` | opt-in, not shipped: SM120/SM121 TMA warp-specialized and W-resident FP4xFP4 routed MoE stacked with `fast`; cold 8K +9.3% over `fast` on a GB10 ([below](#the-moe-fp4-profile)) |
 | `w4a4` | `optimised` plus `--precision checkpoint` | opt-in, not shipped: the routed experts in the pack's own NVFP4 x NVFP4 math; other tokens, its own hash rows; measured on a GB10 only ([below](#the-w4a4-profile)) |
 
@@ -54,8 +54,8 @@ lever alone.
 | `TF_FLASHNEXT_ROUTE_FUSED` | `optimised` | the NVFP4 plan path never ran on a GPU | no |
 | `TF_FLASHNEXT_READOUT_DECODE` | `optimised` | small decode gain elsewhere | no |
 | `TF_FLASHNEXT_MOE_RT4` | `optimised` | **measured** on one GB10 (`patches/moe-rt4`): the same tokens, 12 decode hashes and the cold 8K and 32K rows; cold 8K +1.4%, 32K +1.4% between two `optimised` arms within 0.1% | on a GB10; not on a 6000 |
-| `TF_FLASHNEXT_HC_SLOT16` | `fast` | **measured** on one GB10 (`patches/hc-slot16`): cold 8K +4.6%, 32K +4.1% over `optimised`; other long-prompt tokens, default's eval ([below](#the-fast-profile)) | on a GB10; not on a 6000 |
-| `TF_FLASHNEXT_GDN_WY` | `fast` | **measured** on one GB10 (`patches/gdn-wy`): cold 8K +3.3%, 32K +2.5% over `fast` without it; other long-prompt tokens, default's eval ([below](#the-fast-profile)) | on a GB10; not on a 6000 |
+| `TF_FLASHNEXT_HC_SLOT16` | `fast` | **measured** on one GB10 (`patches/hc-slot16`): cold 8K +4.6%, 32K +4.1% over `optimised`; on one 6000 +1.8%, +1.7%; other long-prompt tokens, default's eval ([below](#the-fast-profile)) | on a GB10 and a 6000 |
+| `TF_FLASHNEXT_GDN_WY` | `fast` | **measured** on one GB10 (`patches/gdn-wy`): cold 8K +3.3%, 32K +2.5% over `fast` without it; other long-prompt tokens, default's eval; fused only, so a 6000 keeps the split chain ([below](#the-fast-profile)) | on a GB10; a no-op on a 6000 |
 | `TF_FLASHNEXT_MOE_FP4` | `moe-fp4` | **measured** on one GB10 (`patches/moe-fp4`): bit-exact with `w4a4` in fp32 mode; stacked with `fast`, cold 8K +9.3%, 32K +8.5% over `fast` ([below](#the-moe-fp4-profile)) | on a GB10; not on a 6000 |
 | `TF_FLASHNEXT_KV_PAGES=256`, `_KV_PAGES_ALL=1` | `agent` | **measured** on one GB10: the same tokens as fixed windows, ABBA within 0.3% at the 3% bar, and on one 6000 within 1% ([CAPACITY](docs/CAPACITY.md#one-shared-kv-pool-agent)) | |
 | `TF_FLASHNEXT_KEPT=host` | `optimised`, `agent` | frees VRAM for KV, restores cross PCIe; tokens should not depend on it | no |
@@ -173,12 +173,15 @@ Measured on one GB10 (served `--context 65536 --parallel 4`, ABBA, a fresh serve
 With the switch on, all 12 decode hashes match, 16 copies sent together agree, and the cold rows give one answer each
 (8K `c9224ae8522b`, 32K `b3f8e73c2e55`). The writeback kernel passes the engine's kernel contract (7 writeback
 kernels, gates 1 to 4). Quality against `default`, the recipe's [eval](eval/README.md) with the same flags: refusal
-0/50, over-refusal 0/30, MMLU 85.0%, HumanEval 82.5%, all the same as `default`. Not yet measured on a 6000.
+0/50, over-refusal 0/30, MMLU 85.0%, HumanEval 82.5%, all the same as `default`.
 
 `TF_FLASHNEXT_GDN_WY` (`patches/gdn-wy`) runs a prompt pass's 36 DeltaNet layers as a chunked WY recurrence: 64-row
-chunks on bf16 Tensor-Core tiles, with the convolution, gates and gated norm in the same kernel (`fn_gdn_wy`; a
-split-V form on 188-SM parts). It reads the projection row as `fn_gdn_fused` does. Unset, its image is not loaded
-and the served launches are unchanged.
+chunks on bf16 Tensor-Core tiles, with the convolution, gates and gated norm in the same kernel (`fn_gdn_wy`). It
+reads the projection row as `fn_gdn_fused` does. Unset, its image is not loaded and the served launches are
+unchanged. It runs fused only, one block a value head: on a part with at least twice as many SMs as value heads, such
+as a 188-SM 6000, the switch keeps the split chain (`patches/gdn-wy` 0003). The split WY form (`fn_gdn_wy_split`)
+measured 214 ms of a cold 8K pass on a 6000 against the split chain's 154 ms, and `fast` ran 5.6% slower than
+`optimised` with it; the split kernels stay in the image and under the contract for a faster replacement.
 
 Measured the same way on top of `HC_SLOT16` (the `fast` rows above, then this switch):
 
@@ -192,6 +195,18 @@ same build, `optimised` and `optimised` + `HC_SLOT16` give their own cold rows e
 the kernel contract (gates 1 to 4: within relative L2 0.03 of `fn_gdn_fused`, the split forms bit-equal to the
 full one), and the eval with the `fast` flags is again the same as `default`'s: refusal 0/50, over-refusal 0/30,
 MMLU 85.0%, HumanEval 82.5%.
+
+Measured on one RTX PRO 6000 (Colab G4, 600 W; the same flags and prompts, A B B A on one build of these series and
+the QSA-TC series, unset; before moe-fp4):
+
+| arm | cold 8K | cold 32K |
+| --- | --- | --- |
+| `optimised` | 9,856 and 9,910 | 9,691 and 9,674 |
+| `fast` | 10,065 and 10,057: **+1.8%** | 9,847 and 9,838: **+1.7%** |
+
+On the 6000 `fast` is `HC_SLOT16` alone, and its cold rows are `HC_SLOT16`'s from the GB10 (8K `c9224ae8522b`, 32K
+`b3f8e73c2e55`). The two series' 10 contract kernels (3 WY, 7 writeback) pass on sm_120, and MMLU 85.0, HumanEval
+82.5 with the `fast` flags match `default`. vLLM 0.34.0 in the same session: 12,996 and 12,768.
 
 ## The `moe-fp4` profile
 

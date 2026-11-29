@@ -1,0 +1,35 @@
+From e50ac6cb43c606c5d9e19c2ae5cb8ac81e0073cb Mon Sep 17 00:00:00 2001
+From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 11:04:13 +0700
+Subject: [PATCH] flashnext cuda: TF_FLASHNEXT_GDN_WY runs fused only; parts
+ wide enough for its split form keep the split chain
+
+On a 188-SM RTX PRO 6000 the split WY form (fn_gdn_wy_split, 192 blocks) took 213.9 ms of a cold 8K pass where the
+split chain (fn_gdn_front, fn_gdn_chain_split, fn_gdn_norm) takes 153.5, and the profile with the switch ran 5.6%
+slower than without it. The switch now launches the WY kernel only where its fused form runs (fewer SMs than twice
+the value heads, as on a 48-SM GB10, where it measured +3.3%); wider parts keep launchForm. The split kernels stay
+in the image and under the kernel contract. Unset, nothing changes.
+---
+ zig/src/families/flashnext/cuda_gdn_fused.zig | 5 +++--
+ 1 file changed, 3 insertions(+), 2 deletions(-)
+
+diff --git a/zig/src/families/flashnext/cuda_gdn_fused.zig b/zig/src/families/flashnext/cuda_gdn_fused.zig
+index 17a29f447..8958942b2 100644
+--- a/zig/src/families/flashnext/cuda_gdn_fused.zig
++++ b/zig/src/families/flashnext/cuda_gdn_fused.zig
+@@ -114,9 +114,10 @@ pub fn launchWy(w: *const WyGdn, forms: anytype, stream: cuda.Stream, in: In, ro
+     return cuda.launch.launch(w.fused, .{ .grid = .{ .x = in.heads.nv }, .block = .{ .x = wy_threads }, .shared = wy_smem }, stream, &a);
+ }
+ 
+-/// The prompt GDN block: the WY kernels with TF_FLASHNEXT_GDN_WY (their head set loaded), else `launchForm`.
++/// The prompt GDN block: fused WY with TF_FLASHNEXT_GDN_WY where its split form is not needed, else `launchForm`.
+ pub fn launchPick(g: *const Gdn, k: anytype, stream: cuda.Stream, in: In, rows: usize, r: Rows, out: u64, xs: u64) !void {
+-    if (k.forms.gdn_wy) if (k.wySet(in.heads)) |wy| return launchWy(wy, k.forms, stream, in, rows, r.ys, out, xs);
++    const wide = wySplitOn(k.forms.sms, in.heads);
++    if (k.forms.gdn_wy and !wide) if (k.wySet(in.heads)) |wy| return launchWy(wy, k.forms, stream, in, rows, r.ys, out, xs);
+     return launchForm(g, k.forms, stream, in, rows, r, out, xs);
+ }
+ 
+-- 
+2.43.0
+

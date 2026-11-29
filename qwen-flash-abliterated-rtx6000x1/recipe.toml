@@ -30,13 +30,13 @@ testkit = ">=0.1,<1"
 # patches/hc-slot16 adds TF_FLASHNEXT_HC_SLOT16 (the fast profile): with MOE_RT4, a prompt pass keeps its routed
 # expert rows in bf16 for the hyper-connection writeback; other long-prompt tokens, unset nothing changes.
 # patches/gdn-wy adds TF_FLASHNEXT_GDN_WY (the fast profile): a prompt pass's DeltaNet layers as a chunked WY
-# recurrence on bf16 Tensor-Core tiles; other long-prompt tokens, unset nothing loads.
+# recurrence on bf16 Tensor-Core tiles, fused only (a 188-SM 6000 keeps the split chain); unset nothing loads.
 # patches/moe-fp4 adds TF_FLASHNEXT_MOE_FP4 (the moe-fp4 profile): SM120/SM121 TMA warp-specialized and W-resident
 # FP4xFP4 grouped MoE GEMM under --precision checkpoint, stacking with HC_SLOT16; unset, nothing loads.
 [engine.cuda]
 repo = "https://github.com/ashhart/TensorFold.git"
 rev = "1a3a10d9194c58decd228ce3084f1ccae885a26a"  # upstream main, 2026-11-26
-tree = "71cf25f1f90d50b348560d37c3d965ef0be58477"
+tree = "c62254ecf082f2c9cb599eae13889d4ce4268816"
 series = ["patches/loader", "patches/tp1:0011", "patches/re-pin", "patches/disk", "patches/dynkv", "patches/precision", "patches/moe-rt4", "patches/hc-slot16", "patches/gdn-wy", "patches/moe-fp4"]
 
 # vars are defaults that the environment overrides (NVCC=... GPU=... recipe prepare).
@@ -221,14 +221,14 @@ hardware = ["rtx6000x1"]
 [[switch]]
 name = "TF_FLASHNEXT_HC_SLOT16"
 kind = "product"
-reason = "with MOE_RT4, a prompt pass's routed expert rows in bf16 for the hyper-connection writeback (patches/hc-slot16, the fast profile): on one GB10 cold 8K +4.6% and 32K +4.1% over optimised, other long-prompt tokens with MMLU 85.0, HumanEval 82.5 and 0/50 refusals as default; the 12 decode hashes unchanged; not yet measured on a 6000"
+reason = "with MOE_RT4, a prompt pass's routed expert rows in bf16 for the hyper-connection writeback (patches/hc-slot16, the fast profile): on one GB10 cold 8K +4.6% and 32K +4.1% over optimised, on one 6000 +1.8% and +1.7%; other long-prompt tokens with MMLU 85.0, HumanEval 82.5 and 0/50 refusals as default; the 12 decode hashes unchanged"
 doc = "README.md#the-fast-profile"
 hardware = ["rtx6000x1"]
 
 [[switch]]
 name = "TF_FLASHNEXT_GDN_WY"
 kind = "product"
-reason = "a prompt pass's DeltaNet layers as a chunked WY recurrence on bf16 Tensor-Core tiles (patches/gdn-wy, the fast profile): on one GB10 cold 8K +3.3% and 32K +2.5% over fast without it, other long-prompt tokens with MMLU 85.0, HumanEval 82.5 and 0/50 refusals as default; the 12 decode hashes unchanged; not yet measured on a 6000"
+reason = "a prompt pass's DeltaNet layers as a chunked WY recurrence on bf16 Tensor-Core tiles (patches/gdn-wy, the fast profile): on one GB10 cold 8K +3.3% and 32K +2.5% over fast without it, other long-prompt tokens with MMLU 85.0, HumanEval 82.5 and 0/50 refusals as default; the 12 decode hashes unchanged. Fused only: a 188-SM 6000 keeps the split chain, where the split WY form was 5.6% slower"
 doc = "README.md#the-fast-profile"
 hardware = ["rtx6000x1"]
 
