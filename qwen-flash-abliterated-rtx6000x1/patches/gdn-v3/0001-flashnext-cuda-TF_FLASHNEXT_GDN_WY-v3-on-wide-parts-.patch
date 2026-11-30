@@ -1,0 +1,1052 @@
+From 2a353d4e68bc46beeb2b9da919fc3715528471a7 Mon Sep 17 00:00:00 2001
+From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 03:55:44 +0700
+Subject: [PATCH] flashnext cuda: TF_FLASHNEXT_GDN_WY v3 on wide parts (bf16
+ front, pl3, rec3 with the norm fused)
+
+The wide form now runs three kernels. fn_gdn_wy_front is fn_gdn_front 32 rows a block, written bf16 (bit for bit
+what pl3 reads). fn_gdn_wy_pl3 runs one key head a block: k k^T and q k^T once, then for each of its three value
+heads the WY inverse T and the W, U and P tiles; q and k are stored once a key head. fn_gdn_wy_rec3 applies the q
+and k decays as row scales and fuses the gated norm: a 2-CTA cluster on BV 64 exchanges row sums. This replaces
+prep, loc, rec2 and fn_gdn_norm_bf16 on that path and cuts the workspace from 514 MB to 317 MB at 8K. Narrow parts
+keep fused WY.
+---
+ zig/kernels/cuda/flashnext_gdn_wy.cu          |  32 +-
+ zig/kernels/cuda/flashnext_gdn_wy_front.cuh   |  63 +++
+ zig/kernels/cuda/flashnext_gdn_wy_loc.cuh     | 388 ++++++++++--------
+ .../core/contract/flashnext_wy_records.zig    |  41 +-
+ .../families/flashnext/cuda_batch_kernels.zig |  15 +-
+ zig/src/families/flashnext/cuda_gdn_fused.zig |   4 +-
+ zig/src/families/flashnext/cuda_gdn_wide.zig  |  80 ++--
+ zig/tests/cuda/contract_flashnext_wy.zig      |  27 +-
+ 8 files changed, 371 insertions(+), 279 deletions(-)
+ create mode 100644 zig/kernels/cuda/flashnext_gdn_wy_front.cuh
+
+diff --git a/zig/kernels/cuda/flashnext_gdn_wy.cu b/zig/kernels/cuda/flashnext_gdn_wy.cu
+index 2db60ac16..2628b41a3 100644
+--- a/zig/kernels/cuda/flashnext_gdn_wy.cu
++++ b/zig/kernels/cuda/flashnext_gdn_wy.cu
+@@ -20,6 +20,7 @@ constexpr int BT = 64, DK = 128, DV = 128;
+ constexpr int MAT128 = BT * (DK + 8) * 2;
+ constexpr int HBUF_BYTES = 64 * 128 * 2;
+ constexpr int BV_SPLIT = 32;
++constexpr int BV_WIDE = 64;
+ 
+ __device__ __forceinline__ float bf(float x) { return __bfloat162float(__float2bfloat16_rn(x)); }
+ __device__ __forceinline__ __nv_bfloat16 f2bf(float x) { return __float2bfloat16_rn(x); }
+@@ -50,6 +51,7 @@ __device__ __forceinline__ void load_win67_cols(
+ #include "flashnext_gdn_wy_fused.cuh"
+ #include "flashnext_gdn_wy_split.cuh"
+ #include "flashnext_gdn_wy_loc.cuh"
++#include "flashnext_gdn_wy_front.cuh"
+ 
+ // one warp a (row, value head), 256 threads, grid (rows, NV / 8): run_fused's 4-element reduction tree, its bits.
+ template <int NK, int NV>
+@@ -141,22 +143,24 @@ extern "C" __global__ void __launch_bounds__(256) fn_gdn_norm_bf16_h8(
+     gdn_wy::run_norm_bf16<8, 24>(ys, P, norm_w, eps, out, xs);
+ }
+ 
+-extern "C" __global__ void __launch_bounds__(256) fn_gdn_wy_prep(
+-        const __nv_bfloat16* __restrict__ P, const float* __restrict__ a_log, const float* __restrict__ dt_bias,
+-        const float* __restrict__ kn, int rows, int cut0, int cut1, __nv_bfloat16* __restrict__ TG, float* __restrict__ GB) {
+-    gdn_wy::run_prep<16, 48, true>(P, a_log, dt_bias, kn, rows, cut0, cut1, TG, GB);
++extern "C" __global__ void __launch_bounds__(256) fn_gdn_wy_front(
++        const __nv_bfloat16* __restrict__ P, const __nv_bfloat16* __restrict__ cs, const __nv_bfloat16* __restrict__ cw,
++        int rows, __nv_bfloat16* __restrict__ qn, __nv_bfloat16* __restrict__ kn, __nv_bfloat16* __restrict__ vn) {
++    gdn_wy::run_front_bf<16, 48>(P, cs, cw, rows, qn, kn, vn);
+ }
+ 
+-extern "C" __global__ void __launch_bounds__(256) fn_gdn_wy_loc(
+-        const float* __restrict__ qn, const float* __restrict__ kn, const float* __restrict__ vn,
+-        const __nv_bfloat16* __restrict__ TG, const float* __restrict__ GB, int rows, int cut0, int cut1,
+-        __nv_bfloat16* __restrict__ LW) {
+-    gdn_wy::run_loc<16, 48, true>(qn, kn, vn, TG, GB, rows, cut0, cut1, LW);
++extern "C" __global__ void __launch_bounds__(256) fn_gdn_wy_pl3(
++        const __nv_bfloat16* __restrict__ P, const float* __restrict__ a_log, const float* __restrict__ dt_bias,
++        const __nv_bfloat16* __restrict__ qn, const __nv_bfloat16* __restrict__ kn, const __nv_bfloat16* __restrict__ vn,
++        int rows, int cut0, int cut1, __nv_bfloat16* __restrict__ KQ, __nv_bfloat16* __restrict__ LW, float* __restrict__ G3) {
++    gdn_wy::run_pl3<16, 48, true, __nv_bfloat16>(P, a_log, dt_bias, qn, kn, vn, rows, cut0, cut1, KQ, LW, G3);
+ }
+ 
+-extern "C" __global__ void __launch_bounds__(256) fn_gdn_wy_rec2(
+-        const __nv_bfloat16* __restrict__ LW, const float* __restrict__ GB, const float* __restrict__ state_in,
+-        float* __restrict__ state_out, int rows, __nv_bfloat16* __restrict__ ys_out,
+-        int cut0, float* cut0_state, int cut1, float* cut1_state) {
+-    gdn_wy::run_rec2<16, 48, gdn_wy::BV_SPLIT, true>(LW, GB, state_in, state_out, rows, ys_out, cut0, cut0_state, cut1, cut1_state);
++extern "C" __global__ void __launch_bounds__(256) fn_gdn_wy_rec3(
++        const __nv_bfloat16* __restrict__ KQ, const __nv_bfloat16* __restrict__ LW, const float* __restrict__ G3,
++        const float* __restrict__ state_in, float* __restrict__ state_out, int rows, int cut0, float* cut0_state,
++        int cut1, float* cut1_state, const __nv_bfloat16* __restrict__ P, const __nv_bfloat16* __restrict__ norm_w,
++        float eps, __nv_bfloat16* __restrict__ out, float* __restrict__ xs) {
++    gdn_wy::run_rec3<16, 48, gdn_wy::BV_WIDE, true, true>(KQ, LW, G3, state_in, state_out, rows, nullptr, cut0, cut0_state,
++                                                          cut1, cut1_state, P, norm_w, eps, out, xs);
+ }
+diff --git a/zig/kernels/cuda/flashnext_gdn_wy_front.cuh b/zig/kernels/cuda/flashnext_gdn_wy_front.cuh
+new file mode 100644
+index 000000000..3be2dc5f1
+--- /dev/null
++++ b/zig/kernels/cuda/flashnext_gdn_wy_front.cuh
+@@ -0,0 +1,63 @@
++// TF_FLASHNEXT_GDN_WY v3 on wide parts: fn_gdn_wy_front, fn_gdn_front's conv and norms 32 rows a block, bf16 out.
++
++// grid (row tiles of 32, NK + NV / 2), 256 threads: fn_gdn_front's conv and q, k norms bit for bit, bf16, no gates.
++template <int NK, int NV>
++__device__ __forceinline__ void run_front_bf(
++        const __nv_bfloat16* __restrict__ P,
++        const __nv_bfloat16* __restrict__ cs,
++        const __nv_bfloat16* __restrict__ cw,
++        int rows,
++        __nv_bfloat16* __restrict__ qn,
++        __nv_bfloat16* __restrict__ kn,
++        __nv_bfloat16* __restrict__ vn) {
++    constexpr int C = 2 * NK * DK + NV * DV;
++    constexpr int PW = C + NV * DV + 2 * NV;
++    constexpr int TAPS = 4, RT = 32;
++    const int rt0 = blockIdx.x * RT, u = blockIdx.y, t = threadIdx.x, warp = t >> 5, lane = t & 31;
++    const int nr = min(RT, rows - rt0);
++    const bool key = u < NK;
++    const int c = key ? (t < DK ? u * DK + t : NK * DK + u * DK + (t - DK)) : 2 * NK * DK + 2 * (u - NK) * DV + t;
++    __shared__ float X[RT][2 * DK];
++    float w[TAPS];
++#pragma unroll
++    for (int tap = 0; tap < TAPS; ++tap) w[tap] = __bfloat162float(cw[c * TAPS + tap]);
++    auto x_at = [&](int at) -> float {
++        return at < TAPS - 1 ? __bfloat162float(cs[at * C + c]) : __bfloat162float(P[static_cast<size_t>(at - (TAPS - 1)) * PW + c]);
++    };
++    float x0 = x_at(rt0), x1 = x_at(rt0 + 1), x2 = x_at(rt0 + 2);
++#pragma unroll 4
++    for (int i = 0; i < nr; ++i) {
++        const int r = rt0 + i;
++        const float x3 = x_at(r + 3);
++        float acc = 0.0f;
++        acc = acc + w[0] * x0;
++        acc = acc + w[1] * x1;
++        acc = acc + w[2] * x2;
++        acc = acc + w[3] * x3;
++        const float y = bf(acc / (1.0f + expf(-acc)));
++        if (key) X[i][t] = y;
++        else vn[static_cast<size_t>(r) * NV * DV + 2 * (u - NK) * DV + t] = f2bf(y);
++        x0 = x1; x1 = x2; x2 = x3;
++    }
++    if (!key) return;
++    __syncthreads();
++    for (int i = warp; i < nr; i += 8) {
++#pragma unroll
++        for (int h = 0; h < 2; ++h) {
++            float v4[4], ss = 0.0f;
++#pragma unroll
++            for (int j = 0; j < 4; ++j) {
++                v4[j] = X[i][h * DK + lane * 4 + j];
++                ss = ss + v4[j] * v4[j];
++            }
++            ss = warp_sum(ss);
++            float inv = 1.0f / sqrtf(ss + 1e-6f);
++            if (h == 0) inv = inv * (1.0f / sqrtf(static_cast<float>(DK)));
++            __nv_bfloat16* dst = (h == 0 ? qn : kn) + (static_cast<size_t>(rt0 + i) * NK + u) * DK + lane * 4;
++            __nv_bfloat16 o4[4];
++#pragma unroll
++            for (int j = 0; j < 4; ++j) o4[j] = f2bf(v4[j] * inv);
++            *reinterpret_cast<uint2*>(dst) = *reinterpret_cast<const uint2*>(o4);
++        }
++    }
++}
+diff --git a/zig/kernels/cuda/flashnext_gdn_wy_loc.cuh b/zig/kernels/cuda/flashnext_gdn_wy_loc.cuh
+index 95c251f6b..e5b2b364b 100644
+--- a/zig/kernels/cuda/flashnext_gdn_wy_loc.cuh
++++ b/zig/kernels/cuda/flashnext_gdn_wy_loc.cuh
+@@ -1,4 +1,4 @@
+-// TF_FLASHNEXT_GDN_WY on wide parts: fn_gdn_wy_prep (T, decays, betas), fn_gdn_wy_loc (state-free tiles), rec2.
++// TF_FLASHNEXT_GDN_WY v3 on wide parts: fn_gdn_wy_pl3 (prep and loc for one key head's value heads) and rec3.
+ 
+ // The c-th chunk of a pass: 64-row steps, each cut to end at cut0 and cut1 (run_split's chunks); n 0 past the end.
+ template <bool CUTS>
+@@ -16,90 +16,132 @@ __device__ __forceinline__ int2 chunk_at(int c, int rows, int cut0, int cut1) {
+     return make_int2(r0, n);
+ }
+ 
+-// The workspace of chunk c, value head hv: T (64 x 64 bf16) at TG, cumulative decay then beta (2 x 64 fp32) at GB.
+-constexpr int PREP_T = BT * BT, PREP_G = 2 * BT;
++__device__ __forceinline__ void r2_cp16(void* s, const void* g) {
++    const unsigned a = static_cast<unsigned>(__cvta_generic_to_shared(s));
++    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" ::"r"(a), "l"(g));
++}
++__device__ __forceinline__ void r2_commit() { asm volatile("cp.async.commit_group;\n" ::); }
++__device__ __forceinline__ void r2_wait_all() { asm volatile("cp.async.wait_group 0;\n" ::); }
+ 
+-// fn_gdn_wy_prep's body, grid (chunks, NV), 256 threads: run_split's decays, A and inverse for one chunk.
+-template <int NK, int NV, bool CUTS>
+-__device__ __forceinline__ void run_prep(
++// The v3 workspace of chunk c: raw bf16 k and q per key head (KQ), then per value head W, U and P (bf16) and g (fp32).
++constexpr int V3_KQ = 2 * BT * DK, V3_L = 2 * BT * DK + BT * BT, V3_G = BT;
++
++// grid (chunks, NK), 256 threads: k k^T, q k^T once, then a value head at a time T, W, U and P; decays go to rec3.
++__device__ __forceinline__ float4 ld4(const float* p) { return *reinterpret_cast<const float4*>(p); }
++__device__ __forceinline__ float4 ld4(const __nv_bfloat16* p) {
++    const uint2 u = *reinterpret_cast<const uint2*>(p);
++    const __nv_bfloat162 a = *reinterpret_cast<const __nv_bfloat162*>(&u.x), b = *reinterpret_cast<const __nv_bfloat162*>(&u.y);
++    return make_float4(__low2float(a), __high2float(a), __low2float(b), __high2float(b));
++}
++__device__ __forceinline__ float ld1(const float* p) { return *p; }
++__device__ __forceinline__ float ld1(const __nv_bfloat16* p) { return __bfloat162float(*p); }
++
++template <int NK, int NV, bool CUTS, typename TI>
++__device__ __forceinline__ void run_pl3(
+         const __nv_bfloat16* __restrict__ P,
+         const float* __restrict__ a_log,
+         const float* __restrict__ dt_bias,
+-        const float* __restrict__ kn,
++        const TI* __restrict__ qn,
++        const TI* __restrict__ kn,
++        const TI* __restrict__ vn,
+         int rows, int cut0, int cut1,
+-        __nv_bfloat16* __restrict__ TG,
+-        float* __restrict__ GB) {
++        __nv_bfloat16* __restrict__ KQ,
++        __nv_bfloat16* __restrict__ LW,
++        float* __restrict__ G3) {
+     constexpr int C = 2 * NK * DK + NV * DV;
+     constexpr int PW = C + NV * DV + 2 * NV;
++    constexpr int HPK = NV / NK;
+     const int2 ch = chunk_at<CUTS>(blockIdx.x, rows, cut0, cut1);
+     const int r0 = ch.x, n = ch.y;
+     if (n == 0) return;
+-    const int hv = blockIdx.y, hk = hv / (NV / NK);
++    const int hk = blockIdx.y;
+     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+     const int g8 = lane >> 2, t4 = lane & 3;
+     const int wm = warp >> 1, wn = warp & 1;
+ 
+     extern __shared__ __align__(128) unsigned char raw_smem[];
+     auto* K_s = reinterpret_cast<__nv_bfloat16(*)[DK + 8]>(raw_smem + 0 * MAT128);
+-    auto* A_s = reinterpret_cast<float(*)[BT + 4]>(raw_smem + 1 * MAT128);
++    auto* H_s = reinterpret_cast<__nv_bfloat16(*)[DK + 8]>(raw_smem + 1 * MAT128);
+     auto* W_s = reinterpret_cast<__nv_bfloat16(*)[DK + 8]>(raw_smem + 2 * MAT128);
+-    auto* T_s = reinterpret_cast<__nv_bfloat16(*)[BT + 8]>(raw_smem + 3 * MAT128);
+-    float* g_s = reinterpret_cast<float*>(raw_smem + 3 * MAT128 + BT * (BT + 8) * 2);
++    auto* V_s = reinterpret_cast<__nv_bfloat16(*)[DV + 8]>(raw_smem + 3 * MAT128);
++    auto* A_s = reinterpret_cast<float(*)[BT + 4]>(raw_smem + 4 * MAT128);
++    auto* T_s = reinterpret_cast<__nv_bfloat16(*)[BT + 8]>(raw_smem + 5 * MAT128);
++    float* g_s = reinterpret_cast<float*>(raw_smem + 5 * MAT128 + BT * (BT + 8) * 2);
+     float* b_s = g_s + BT;
++    auto* Q_s = H_s;
+ 
+-    const float alog_v = a_log[hv], dt_v = dt_bias[hv];
+-    if (tid < BT) {
+-        float gi = 0.0f, bi = 0.0f;
+-        if (tid < n) {
+-            const float b_in = __bfloat162float(P[static_cast<size_t>(r0 + tid) * PW + C + NV * DV + hv]);
+-            const float a_in = __bfloat162float(P[static_cast<size_t>(r0 + tid) * PW + C + NV * DV + NV + hv]);
+-            gi = -expf(alog_v) * softplusf_(a_in + dt_v);
+-            bi = bf(sigmoidf_(b_in));
+-        }
+-        g_s[tid] = gi; b_s[tid] = bi;
+-    }
+     for (int idx = tid; idx < BT * (DK / 4); idx += 256) {
+         const int r = idx / (DK / 4), c4 = (idx % (DK / 4)) * 4;
+-        float4 k = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+-        if (r < n) k = *reinterpret_cast<const float4*>(kn + (static_cast<size_t>(r0 + r) * NK + hk) * DK + c4);
++        float4 k = make_float4(0.0f, 0.0f, 0.0f, 0.0f), q = k;
++        if (r < n) {
++            k = ld4(kn + (static_cast<size_t>(r0 + r) * NK + hk) * DK + c4);
++            q = ld4(qn + (static_cast<size_t>(r0 + r) * NK + hk) * DK + c4);
++        }
+         K_s[r][c4 + 0] = f2bf(k.x); K_s[r][c4 + 1] = f2bf(k.y); K_s[r][c4 + 2] = f2bf(k.z); K_s[r][c4 + 3] = f2bf(k.w);
++        Q_s[r][c4 + 0] = f2bf(q.x); Q_s[r][c4 + 1] = f2bf(q.y); Q_s[r][c4 + 2] = f2bf(q.z); Q_s[r][c4 + 3] = f2bf(q.w);
+     }
+     __syncthreads();
+-    if (tid == 0) {
+-        float acc = 0.0f;
+-        for (int i = 0; i < BT; ++i) { acc += g_s[i]; g_s[i] = acc; }
++    __nv_bfloat16* kq = KQ + (static_cast<size_t>(blockIdx.x) * NK + hk) * V3_KQ;
++    for (int idx = tid; idx < BT * (DK / 8); idx += 256) {
++        const int r = idx / (DK / 8), c8 = (idx % (DK / 8)) * 8;
++        *reinterpret_cast<uint4*>(kq + r * DK + c8) = *reinterpret_cast<const uint4*>(&K_s[r][c8]);
++        *reinterpret_cast<uint4*>(kq + BT * DK + r * DK + c8) = *reinterpret_cast<const uint4*>(&Q_s[r][c8]);
++    }
++    float kk[4][4] = {}, qk[4][4] = {};
++    {
++        const int m0 = wm * 16, n0 = wn * 32;
++        const int ra = m0 + (lane & 7) + ((lane >> 3) & 1) * 8;
++        const int ka_off = (lane >> 4) * 8;
++        const int nb_off = (lane >> 4) * 8 + (lane & 7);
++        const int kb_off = ((lane >> 3) & 1) * 8;
++        for (int k0 = 0; k0 < DK; k0 += 16) {
++            uint32_t a[4], aq[4], b0[4], b1[4];
++            ldmatrix4(a, &K_s[ra][k0 + ka_off]);
++            ldmatrix4(aq, &Q_s[ra][k0 + ka_off]);
++            ldmatrix4(b0, &K_s[n0 + nb_off][k0 + kb_off]);
++            ldmatrix4(b1, &K_s[n0 + 16 + nb_off][k0 + kb_off]);
++            mma(kk[0], a, b0[0], b0[1]); mma(kk[1], a, b0[2], b0[3]);
++            mma(kk[2], a, b1[0], b1[1]); mma(kk[3], a, b1[2], b1[3]);
++            mma(qk[0], aq, b0[0], b0[1]); mma(qk[1], aq, b0[2], b0[3]);
++            mma(qk[2], aq, b1[0], b1[1]); mma(qk[3], aq, b1[2], b1[3]);
++        }
+     }
+     __syncthreads();
+ 
++    for (int hi = 0; hi < HPK; ++hi) {
++        const int hv = hk * HPK + hi;
++        const float alog_v = a_log[hv], dt_v = dt_bias[hv];
++        if (tid < BT) {
++            float gi = 0.0f, bi = 0.0f;
++            if (tid < n) {
++                const float b_in = __bfloat162float(P[static_cast<size_t>(r0 + tid) * PW + C + NV * DV + hv]);
++                const float a_in = __bfloat162float(P[static_cast<size_t>(r0 + tid) * PW + C + NV * DV + NV + hv]);
++                gi = -expf(alog_v) * softplusf_(a_in + dt_v);
++                bi = bf(sigmoidf_(b_in));
++            }
++            g_s[tid] = gi; b_s[tid] = bi;
++        }
++        __syncthreads();
++        if (tid == 0) {
++            float acc = 0.0f;
++            for (int i = 0; i < BT; ++i) { acc += g_s[i]; g_s[i] = acc; }
++        }
++        __syncthreads();
+         {
+             const int m0 = wm * 16, n0 = wn * 32;
+-            float acc[4][4] = {};
+-            const int ra = m0 + (lane & 7) + ((lane >> 3) & 1) * 8;
+-            const int ka_off = (lane >> 4) * 8;
+-            const int nb_off = (lane >> 4) * 8 + (lane & 7);
+-            const int kb_off = ((lane >> 3) & 1) * 8;
+-            for (int k0 = 0; k0 < DK; k0 += 16) {
+-                uint32_t a[4], b0[4], b1[4];
+-                ldmatrix4(a, &K_s[ra][k0 + ka_off]);
+-                ldmatrix4(b0, &K_s[n0 + nb_off][k0 + kb_off]);
+-                ldmatrix4(b1, &K_s[n0 + 16 + nb_off][k0 + kb_off]);
+-                mma(acc[0], a, b0[0], b0[1]); mma(acc[1], a, b0[2], b0[3]);
+-                mma(acc[2], a, b1[0], b1[1]); mma(acc[3], a, b1[2], b1[3]);
+-            }
+ #pragma unroll
+             for (int j = 0; j < 4; ++j) {
+                 const int c0 = n0 + j * 8 + 2 * t4;
+                 const int r_lo = m0 + g8, r_hi = r_lo + 8;
+                 const float g_lo = g_s[r_lo], bl = b_s[r_lo];
+                 const float g_hi = g_s[r_hi], bh = b_s[r_hi];
+-                A_s[r_lo][c0 + 0] = (r_lo > c0 + 0) ? (bl * expf(g_lo - g_s[c0 + 0]) * acc[j][0]) : 0.0f;
+-                A_s[r_lo][c0 + 1] = (r_lo > c0 + 1) ? (bl * expf(g_lo - g_s[c0 + 1]) * acc[j][1]) : 0.0f;
+-                A_s[r_hi][c0 + 0] = (r_hi > c0 + 0) ? (bh * expf(g_hi - g_s[c0 + 0]) * acc[j][2]) : 0.0f;
+-                A_s[r_hi][c0 + 1] = (r_hi > c0 + 1) ? (bh * expf(g_hi - g_s[c0 + 1]) * acc[j][3]) : 0.0f;
++                A_s[r_lo][c0 + 0] = (r_lo > c0 + 0) ? (bl * expf(g_lo - g_s[c0 + 0]) * kk[j][0]) : 0.0f;
++                A_s[r_lo][c0 + 1] = (r_lo > c0 + 1) ? (bl * expf(g_lo - g_s[c0 + 1]) * kk[j][1]) : 0.0f;
++                A_s[r_hi][c0 + 0] = (r_hi > c0 + 0) ? (bh * expf(g_hi - g_s[c0 + 0]) * kk[j][2]) : 0.0f;
++                A_s[r_hi][c0 + 1] = (r_hi > c0 + 1) ? (bh * expf(g_hi - g_s[c0 + 1]) * kk[j][3]) : 0.0f;
+             }
+         }
+         __syncthreads();
+-
+         if (warp < 4 && lane < 16) {
+             const int b0 = warp * 16, j = lane;
+             float col_t[16];
+@@ -178,76 +220,7 @@ __device__ __forceinline__ void run_prep(
+         }
+         __syncthreads();
+ 
+-    const size_t at = static_cast<size_t>(blockIdx.x) * NV + hv;
+-    __nv_bfloat16* tg = TG + at * PREP_T;
+-    for (int idx = tid; idx < BT * (BT / 8); idx += 256) {
+-        const int r = idx / (BT / 8), c8 = (idx % (BT / 8)) * 8;
+-        *reinterpret_cast<uint4*>(tg + r * BT + c8) = *reinterpret_cast<const uint4*>(&T_s[r][c8]);
+-    }
+-    if (tid < BT) {
+-        GB[at * PREP_G + tid] = g_s[tid];
+-        GB[at * PREP_G + BT + tid] = b_s[tid];
+-    }
+-}
+-
+-// Chunk c, value head hv, bf16 tiles: W = T (beta e^g k), q e^g, k e^(g_last - g), U = T (beta v), then P.
+-constexpr int LOC_M = BT * DK, LOC_P = BT * BT, LOC = 4 * LOC_M + LOC_P;
+-
+-__device__ __forceinline__ void r2_cp16(void* s, const void* g) {
+-    const unsigned a = static_cast<unsigned>(__cvta_generic_to_shared(s));
+-    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" ::"r"(a), "l"(g));
+-}
+-__device__ __forceinline__ void r2_commit() { asm volatile("cp.async.commit_group;\n" ::); }
+-__device__ __forceinline__ void r2_wait_all() { asm volatile("cp.async.wait_group 0;\n" ::); }
+-
+-// fn_gdn_wy_loc's body, grid (chunks, NV), 256 threads: run_rec's state-free steps for all DV columns, written out.
+-template <int NK, int NV, bool CUTS>
+-__device__ __forceinline__ void run_loc(
+-        const float* __restrict__ qn,
+-        const float* __restrict__ kn,
+-        const float* __restrict__ vn,
+-        const __nv_bfloat16* __restrict__ TG,
+-        const float* __restrict__ GB,
+-        int rows, int cut0, int cut1,
+-        __nv_bfloat16* __restrict__ LW) {
+-    const int2 ch = chunk_at<CUTS>(blockIdx.x, rows, cut0, cut1);
+-    const int r0 = ch.x, n = ch.y;
+-    if (n == 0) return;
+-    const int hv = blockIdx.y, hk = hv / (NV / NK);
+-    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+-    const int g8 = lane >> 2, t4 = lane & 3;
+-    const int wm = warp >> 1, wn = warp & 1;
+-
+-    extern __shared__ __align__(128) unsigned char raw_smem[];
+-    auto* K_s = reinterpret_cast<__nv_bfloat16(*)[DK + 8]>(raw_smem + 0 * MAT128);
+-    auto* Q_s = reinterpret_cast<__nv_bfloat16(*)[DK + 8]>(raw_smem + 1 * MAT128);
+-    auto* W_s = reinterpret_cast<__nv_bfloat16(*)[DK + 8]>(raw_smem + 2 * MAT128);
+-    auto* H_s = reinterpret_cast<__nv_bfloat16(*)[DK + 8]>(raw_smem + 3 * MAT128);
+-    auto* V_s = reinterpret_cast<__nv_bfloat16(*)[DV + 8]>(raw_smem + 4 * MAT128);
+-    auto* T_s = reinterpret_cast<__nv_bfloat16(*)[BT + 8]>(raw_smem + 5 * MAT128);
+-    float* g_s = reinterpret_cast<float*>(raw_smem + 5 * MAT128 + BT * (BT + 8) * 2);
+-    float* b_s = g_s + BT;
+ 
+-    const size_t at = static_cast<size_t>(blockIdx.x) * NV + hv;
+-    if (tid < BT) {
+-        g_s[tid] = GB[at * PREP_G + tid];
+-        b_s[tid] = GB[at * PREP_G + BT + tid];
+-    }
+-    for (int idx = tid; idx < BT * (BT / 8); idx += 256) {
+-        const int r = idx / (BT / 8), c8 = (idx % (BT / 8)) * 8;
+-        *reinterpret_cast<uint4*>(&T_s[r][c8]) = *reinterpret_cast<const uint4*>(TG + at * PREP_T + r * BT + c8);
+-    }
+-    for (int idx = tid; idx < BT * (DK / 4); idx += 256) {
+-        const int r = idx / (DK / 4), c4 = (idx % (DK / 4)) * 4;
+-        float4 k = make_float4(0.0f, 0.0f, 0.0f, 0.0f), q = k;
+-        if (r < n) {
+-            k = *reinterpret_cast<const float4*>(kn + (static_cast<size_t>(r0 + r) * NK + hk) * DK + c4);
+-            q = *reinterpret_cast<const float4*>(qn + (static_cast<size_t>(r0 + r) * NK + hk) * DK + c4);
+-        }
+-        K_s[r][c4 + 0] = f2bf(k.x); K_s[r][c4 + 1] = f2bf(k.y); K_s[r][c4 + 2] = f2bf(k.z); K_s[r][c4 + 3] = f2bf(k.w);
+-        Q_s[r][c4 + 0] = f2bf(q.x); Q_s[r][c4 + 1] = f2bf(q.y); Q_s[r][c4 + 2] = f2bf(q.z); Q_s[r][c4 + 3] = f2bf(q.w);
+-    }
+-    __syncthreads();
+     for (int idx = tid; idx < BT * (DK / 4); idx += 256) {
+         const int r = idx / (DK / 4), c4 = (idx % (DK / 4)) * 4;
+         const float sc = (r < n) ? (b_s[r] * expf(g_s[r])) : 0.0f;
+@@ -256,10 +229,9 @@ __device__ __forceinline__ void run_loc(
+     }
+     for (int idx = tid; idx < BT * DV; idx += 256) {
+         const int r = idx / DV, cc = idx % DV;
+-        V_s[r][cc] = (r < n) ? f2bf(vn[static_cast<size_t>(r0 + r) * NV * DV + hv * DV + cc] * b_s[r]) : f2bf(0.0f);
++        V_s[r][cc] = (r < n) ? f2bf(ld1(vn + static_cast<size_t>(r0 + r) * NV * DV + hv * DV + cc) * b_s[r]) : f2bf(0.0f);
+     }
+     __syncthreads();
+-
+     float au[DV / 16][4] = {};
+     {
+         const int m0 = wm * 16, n_base = wn * 64;
+@@ -306,72 +278,81 @@ __device__ __forceinline__ void run_loc(
+             *reinterpret_cast<__nv_bfloat162*>(&V_s[m0 + g8 + 8][col]) = __floats2bfloat162_rn(au[j][2], au[j][3]);
+         }
+     }
++    __syncthreads();
+     {
+         const int m0 = wm * 16, n0 = wn * 32;
+-        const int ra = m0 + (lane & 7) + ((lane >> 3) & 1) * 8;
+-        const int ka_off = (lane >> 4) * 8;
+-        const int nb_off = (lane >> 4) * 8 + (lane & 7);
+-        const int kb_off = ((lane >> 3) & 1) * 8;
+-        float acc[4][4] = {};
+-        for (int k0 = 0; k0 < DK; k0 += 16) {
+-            uint32_t a[4], b0[4], b1[4];
+-            ldmatrix4(a, &Q_s[ra][k0 + ka_off]);
+-            ldmatrix4(b0, &K_s[n0 + nb_off][k0 + kb_off]);
+-            ldmatrix4(b1, &K_s[n0 + 16 + nb_off][k0 + kb_off]);
+-            mma(acc[0], a, b0[0], b0[1]); mma(acc[1], a, b0[2], b0[3]);
+-            mma(acc[2], a, b1[0], b1[1]); mma(acc[3], a, b1[2], b1[3]);
+-        }
+-        __syncthreads();
+ #pragma unroll
+         for (int j = 0; j < 4; ++j) {
+             const int c0 = n0 + j * 8 + 2 * t4;
+             const int r_lo = m0 + g8, r_hi = r_lo + 8;
+             const float g_lo = g_s[r_lo], g_hi = g_s[r_hi];
+-            T_s[r_lo][c0 + 0] = (r_lo >= c0 + 0) ? f2bf(expf(g_lo - g_s[c0 + 0]) * acc[j][0]) : f2bf(0.0f);
+-            T_s[r_lo][c0 + 1] = (r_lo >= c0 + 1) ? f2bf(expf(g_lo - g_s[c0 + 1]) * acc[j][1]) : f2bf(0.0f);
+-            T_s[r_hi][c0 + 0] = (r_hi >= c0 + 0) ? f2bf(expf(g_hi - g_s[c0 + 0]) * acc[j][2]) : f2bf(0.0f);
+-            T_s[r_hi][c0 + 1] = (r_hi >= c0 + 1) ? f2bf(expf(g_hi - g_s[c0 + 1]) * acc[j][3]) : f2bf(0.0f);
++            T_s[r_lo][c0 + 0] = (r_lo >= c0 + 0) ? f2bf(expf(g_lo - g_s[c0 + 0]) * qk[j][0]) : f2bf(0.0f);
++            T_s[r_lo][c0 + 1] = (r_lo >= c0 + 1) ? f2bf(expf(g_lo - g_s[c0 + 1]) * qk[j][1]) : f2bf(0.0f);
++            T_s[r_hi][c0 + 0] = (r_hi >= c0 + 0) ? f2bf(expf(g_hi - g_s[c0 + 0]) * qk[j][2]) : f2bf(0.0f);
++            T_s[r_hi][c0 + 1] = (r_hi >= c0 + 1) ? f2bf(expf(g_hi - g_s[c0 + 1]) * qk[j][3]) : f2bf(0.0f);
+         }
+     }
+     __syncthreads();
+-    const float g_last = g_s[n - 1];
+-    for (int idx = tid; idx < BT * (DK / 4); idx += 256) {
+-        const int r = idx / (DK / 4), c4 = (idx % (DK / 4)) * 4;
+-        const float kd = (r < n) ? expf(g_last - g_s[r]) : 0.0f;
+-        const float qe = (r < n) ? expf(g_s[r]) : 0.0f;
+-#pragma unroll
+-        for (int i = 0; i < 4; ++i) {
+-            K_s[r][c4 + i] = f2bf(__bfloat162float(K_s[r][c4 + i]) * kd);
+-            Q_s[r][c4 + i] = f2bf(__bfloat162float(Q_s[r][c4 + i]) * qe);
+-        }
+-    }
+-    __syncthreads();
+-    __nv_bfloat16* lw = LW + at * LOC;
++    const size_t at = static_cast<size_t>(blockIdx.x) * NV + hv;
++    __nv_bfloat16* lw = LW + at * V3_L;
+     for (int idx = tid; idx < BT * (DK / 8); idx += 256) {
+         const int r = idx / (DK / 8), c8 = (idx % (DK / 8)) * 8;
+-        *reinterpret_cast<uint4*>(lw + 0 * LOC_M + r * DK + c8) = *reinterpret_cast<const uint4*>(&W_s[r][c8]);
+-        *reinterpret_cast<uint4*>(lw + 1 * LOC_M + r * DK + c8) = *reinterpret_cast<const uint4*>(&Q_s[r][c8]);
+-        *reinterpret_cast<uint4*>(lw + 2 * LOC_M + r * DK + c8) = *reinterpret_cast<const uint4*>(&K_s[r][c8]);
+-        *reinterpret_cast<uint4*>(lw + 3 * LOC_M + r * DV + c8) = *reinterpret_cast<const uint4*>(&V_s[r][c8]);
++        *reinterpret_cast<uint4*>(lw + r * DK + c8) = *reinterpret_cast<const uint4*>(&W_s[r][c8]);
++        *reinterpret_cast<uint4*>(lw + BT * DK + r * DV + c8) = *reinterpret_cast<const uint4*>(&V_s[r][c8]);
+     }
+     for (int idx = tid; idx < BT * (BT / 8); idx += 256) {
+         const int r = idx / (BT / 8), c8 = (idx % (BT / 8)) * 8;
+-        *reinterpret_cast<uint4*>(lw + 4 * LOC_M + r * BT + c8) = *reinterpret_cast<const uint4*>(&T_s[r][c8]);
++        *reinterpret_cast<uint4*>(lw + 2 * BT * DK + r * BT + c8) = *reinterpret_cast<const uint4*>(&T_s[r][c8]);
+     }
++    if (tid < BT) G3[at * V3_G + tid] = g_s[tid];
++    __syncthreads();
++    }
++}
++
++// A 2-CTA cluster's barrier and a float from a rank's shared memory (rec3's norm); none before sm_90, never run there.
++__device__ __forceinline__ void r3_csync() {
++#if __CUDA_ARCH__ >= 900
++    asm volatile("barrier.cluster.arrive.release.aligned;\nbarrier.cluster.wait.acquire.aligned;\n" ::: "memory");
++#else
++    __trap();
++#endif
++}
++__device__ __forceinline__ float r3_ld(const float* p, unsigned rank) {
++#if __CUDA_ARCH__ >= 900
++    const unsigned a = static_cast<unsigned>(__cvta_generic_to_shared(p));
++    unsigned ra;
++    float v;
++    asm volatile("mapa.shared::cluster.u32 %0, %1, %2;" : "=r"(ra) : "r"(a), "r"(rank));
++    asm volatile("ld.shared::cluster.f32 %0, [%1];" : "=f"(v) : "r"(ra) : "memory");
++    return v;
++#else
++    (void)p; (void)rank;
++    __trap();
++    return 0.0f;
++#endif
+ }
+ 
+-// fn_gdn_wy_rec2's body, grid (NV, DV / BV), 256 threads: per chunk W S, q S, P (U - W S) and the state update.
+-template <int NK, int NV, int BV, bool CUTS>
+-__device__ __forceinline__ void run_rec2(
++// grid (NV, DV / BV), 256 threads: per chunk W S, q S, P (U - W S), the state; e^g and e^(g_last - g) as row scales.
++template <int NK, int NV, int BV, bool CUTS, bool NORM>
++__device__ __forceinline__ void run_rec3(
++        const __nv_bfloat16* __restrict__ KQ,
+         const __nv_bfloat16* __restrict__ LW,
+-        const float* __restrict__ GB,
++        const float* __restrict__ G3,
+         const float* __restrict__ state_in,
+         float* __restrict__ state_out,
+         int rows,
+         __nv_bfloat16* __restrict__ YS_out,
+         int cut0, float* cut0_state,
+-        int cut1, float* cut1_state) {
+-    const int hv = blockIdx.x, vb = blockIdx.y, v0 = vb * BV;
++        int cut1, float* cut1_state,
++        const __nv_bfloat16* __restrict__ PZ,
++        const __nv_bfloat16* __restrict__ norm_w,
++        float eps,
++        __nv_bfloat16* __restrict__ out,
++        float* __restrict__ xs) {
++    static_assert(!NORM || BV * 2 == DV, "the fused norm pairs two BV halves in a cluster");
++    constexpr int C = 2 * NK * DK + NV * DV;
++    constexpr int PW = C + NV * DV + 2 * NV;
++    const int hv = blockIdx.x, hk = hv / (NV / NK), vb = blockIdx.y, v0 = vb * BV;
+     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+     const int g8 = lane >> 2, t4 = lane & 3;
+     const int wm = warp >> 1, wn = warp & 1;
+@@ -382,7 +363,10 @@ __device__ __forceinline__ void run_rec2(
+     auto* K_s = reinterpret_cast<__nv_bfloat16(*)[DK + 8]>(raw_smem + 2 * MAT128);
+     auto* P_s = reinterpret_cast<__nv_bfloat16(*)[BT + 8]>(raw_smem + 3 * MAT128);
+     auto* U_s = reinterpret_cast<__nv_bfloat16(*)[BV + 8]>(raw_smem + 3 * MAT128 + BT * (BT + 8) * 2);
+-    auto* H_s = reinterpret_cast<__nv_bfloat16(*)[DK + 8]>(raw_smem + 3 * MAT128 + BT * (BT + 8) * 2 + BT * (BV + 8) * 2);
++    auto* U2_s = reinterpret_cast<__nv_bfloat16(*)[BV + 8]>(raw_smem + 3 * MAT128 + BT * (BT + 8) * 2 + BT * (BV + 8) * 2);
++    auto* H_s = reinterpret_cast<__nv_bfloat16(*)[DK + 8]>(raw_smem + 3 * MAT128 + BT * (BT + 8) * 2 + 2 * BT * (BV + 8) * 2);
++    float* G_s = reinterpret_cast<float*>(raw_smem + 3 * MAT128 + BT * (BT + 8) * 2 + 2 * BT * (BV + 8) * 2 + BV * (DK + 8) * 2);
++    float* RS = G_s + BT;
+ 
+     constexpr int W_M = (BV == 64) ? 4 : 2;
+     constexpr int W_N = 8 / W_M;
+@@ -400,27 +384,30 @@ __device__ __forceinline__ void run_rec2(
+     }
+ 
+     auto load_wq = [&](int c) {
+-        const __nv_bfloat16* lw = LW + (static_cast<size_t>(c) * NV + hv) * LOC;
++        const __nv_bfloat16* lw = LW + (static_cast<size_t>(c) * NV + hv) * V3_L;
++        const __nv_bfloat16* kq = KQ + (static_cast<size_t>(c) * NK + hk) * V3_KQ;
+         for (int idx = tid; idx < BT * (DK / 8); idx += 256) {
+             const int r = idx / (DK / 8), c8 = (idx % (DK / 8)) * 8;
+-            r2_cp16(&W_s[r][c8], lw + 0 * LOC_M + r * DK + c8);
+-            r2_cp16(&Q_s[r][c8], lw + 1 * LOC_M + r * DK + c8);
++            r2_cp16(&W_s[r][c8], lw + r * DK + c8);
++            r2_cp16(&Q_s[r][c8], kq + BT * DK + r * DK + c8);
+         }
+     };
+     auto load_kpu = [&](int c) {
+-        const __nv_bfloat16* lw = LW + (static_cast<size_t>(c) * NV + hv) * LOC;
++        const __nv_bfloat16* lw = LW + (static_cast<size_t>(c) * NV + hv) * V3_L;
++        const __nv_bfloat16* kq = KQ + (static_cast<size_t>(c) * NK + hk) * V3_KQ;
+         for (int idx = tid; idx < BT * (DK / 8); idx += 256) {
+             const int r = idx / (DK / 8), c8 = (idx % (DK / 8)) * 8;
+-            r2_cp16(&K_s[r][c8], lw + 2 * LOC_M + r * DK + c8);
++            r2_cp16(&K_s[r][c8], kq + r * DK + c8);
+         }
+         for (int idx = tid; idx < BT * (BT / 8); idx += 256) {
+             const int r = idx / (BT / 8), c8 = (idx % (BT / 8)) * 8;
+-            r2_cp16(&P_s[r][c8], lw + 4 * LOC_M + r * BT + c8);
++            r2_cp16(&P_s[r][c8], lw + 2 * BT * DK + r * BT + c8);
+         }
+         for (int idx = tid; idx < BT * (BV / 8); idx += 256) {
+             const int r = idx / (BV / 8), c8 = (idx % (BV / 8)) * 8;
+-            r2_cp16(&U_s[r][c8], lw + 3 * LOC_M + r * DV + v0 + c8);
++            r2_cp16(&U_s[r][c8], lw + BT * DK + r * DV + v0 + c8);
+         }
++        if (tid < BT / 4) r2_cp16(G_s + 4 * tid, G3 + (static_cast<size_t>(c) * NV + hv) * V3_G + 4 * tid);
+     };
+     load_wq(0);
+     load_kpu(0);
+@@ -434,7 +421,6 @@ __device__ __forceinline__ void run_rec2(
+             if (cut1 > r0 && cut1 < r0 + n) n = cut1 - r0;
+         }
+         const bool more = r0 + n < rows;
+-        const float g_last = GB[(static_cast<size_t>(c) * NV + hv) * PREP_G + n - 1];
+ #pragma unroll
+         for (int j = 0; j < NJ; ++j) {
+             const int col = h_wn * (NJ * 8) + j * 8 + 2 * t4;
+@@ -443,6 +429,7 @@ __device__ __forceinline__ void run_rec2(
+         }
+         r2_wait_all();
+         __syncthreads();
++        const float g_last = G_s[n - 1];
+ 
+         float oo[BV / 16][4] = {};
+         {
+@@ -465,13 +452,20 @@ __device__ __forceinline__ void run_rec2(
+                 }
+             }
+             const int r_lo = m0 + g8, r_hi = r_lo + 8;
++            const float e_lo = (r_lo < n) ? expf(G_s[r_lo]) : 0.0f, e_hi = (r_hi < n) ? expf(G_s[r_hi]) : 0.0f;
++            const float d_lo = (r_lo < n) ? expf(g_last - G_s[r_lo]) : 0.0f, d_hi = (r_hi < n) ? expf(g_last - G_s[r_hi]) : 0.0f;
+ #pragma unroll
+             for (int j = 0; j < BV / 16; ++j) {
+                 const int cc = vn0 + j * 8 + 2 * t4;
++                oo[j][0] *= e_lo; oo[j][1] *= e_lo; oo[j][2] *= e_hi; oo[j][3] *= e_hi;
+                 const __nv_bfloat162 ulo = *reinterpret_cast<const __nv_bfloat162*>(&U_s[r_lo][cc]);
+                 const __nv_bfloat162 uhi = *reinterpret_cast<const __nv_bfloat162*>(&U_s[r_hi][cc]);
+-                *reinterpret_cast<__nv_bfloat162*>(&U_s[r_lo][cc]) = (r_lo < n) ? __floats2bfloat162_rn(__low2float(ulo) - aw[j][0], __high2float(ulo) - aw[j][1]) : __floats2bfloat162_rn(0.0f, 0.0f);
+-                *reinterpret_cast<__nv_bfloat162*>(&U_s[r_hi][cc]) = (r_hi < n) ? __floats2bfloat162_rn(__low2float(uhi) - aw[j][2], __high2float(uhi) - aw[j][3]) : __floats2bfloat162_rn(0.0f, 0.0f);
++                const float u0 = __low2float(ulo) - aw[j][0], u1 = __high2float(ulo) - aw[j][1];
++                const float u2 = __low2float(uhi) - aw[j][2], u3 = __high2float(uhi) - aw[j][3];
++                *reinterpret_cast<__nv_bfloat162*>(&U_s[r_lo][cc]) = (r_lo < n) ? __floats2bfloat162_rn(u0, u1) : __floats2bfloat162_rn(0.0f, 0.0f);
++                *reinterpret_cast<__nv_bfloat162*>(&U_s[r_hi][cc]) = (r_hi < n) ? __floats2bfloat162_rn(u2, u3) : __floats2bfloat162_rn(0.0f, 0.0f);
++                *reinterpret_cast<__nv_bfloat162*>(&U2_s[r_lo][cc]) = __floats2bfloat162_rn(u0 * d_lo, u1 * d_lo);
++                *reinterpret_cast<__nv_bfloat162*>(&U2_s[r_hi][cc]) = __floats2bfloat162_rn(u2 * d_hi, u3 * d_hi);
+             }
+         }
+         __syncthreads();
+@@ -493,11 +487,53 @@ __device__ __forceinline__ void run_rec2(
+                 }
+             }
+             const int r_lo = m0 + g8, r_hi = r_lo + 8;
++            if constexpr (NORM) {
++                float* rs = RS + (c & 1) * 2 * BT;
++                float s_lo = 0.0f, s_hi = 0.0f;
+ #pragma unroll
+-            for (int j = 0; j < BV / 16; ++j) {
+-                const int col = v0 + vn0 + j * 8 + 2 * t4;
+-                if (r_lo < n) *reinterpret_cast<__nv_bfloat162*>(YS_out + (static_cast<size_t>(r0 + r_lo) * NV + hv) * DV + col) = __floats2bfloat162_rn(oo[j][0], oo[j][1]);
+-                if (r_hi < n) *reinterpret_cast<__nv_bfloat162*>(YS_out + (static_cast<size_t>(r0 + r_hi) * NV + hv) * DV + col) = __floats2bfloat162_rn(oo[j][2], oo[j][3]);
++                for (int j = 0; j < BV / 16; ++j) {
++#pragma unroll
++                    for (int e = 0; e < 4; ++e) oo[j][e] = bf(oo[j][e]);
++                    s_lo += oo[j][0] * oo[j][0] + oo[j][1] * oo[j][1];
++                    s_hi += oo[j][2] * oo[j][2] + oo[j][3] * oo[j][3];
++                }
++                s_lo += __shfl_xor_sync(0xffffffffu, s_lo, 1); s_lo += __shfl_xor_sync(0xffffffffu, s_lo, 2);
++                s_hi += __shfl_xor_sync(0xffffffffu, s_hi, 1); s_hi += __shfl_xor_sync(0xffffffffu, s_hi, 2);
++                if (t4 == 0) { rs[wn * BT + r_lo] = s_lo; rs[wn * BT + r_hi] = s_hi; }
++                r3_csync();
++                const float t_lo = ((r3_ld(&rs[r_lo], 0) + r3_ld(&rs[BT + r_lo], 0)) + r3_ld(&rs[r_lo], 1)) + r3_ld(&rs[BT + r_lo], 1);
++                const float t_hi = ((r3_ld(&rs[r_hi], 0) + r3_ld(&rs[BT + r_hi], 0)) + r3_ld(&rs[r_hi], 1)) + r3_ld(&rs[BT + r_hi], 1);
++                const float i_lo = 1.0f / sqrtf(t_lo / static_cast<float>(DV) + eps);
++                const float i_hi = 1.0f / sqrtf(t_hi / static_cast<float>(DV) + eps);
++                float p_lo = 0.0f, p_hi = 0.0f;
++#pragma unroll
++                for (int j = 0; j < BV / 16; ++j) {
++                    const int col = v0 + vn0 + j * 8 + 2 * t4;
++                    const __nv_bfloat162 w2 = *reinterpret_cast<const __nv_bfloat162*>(norm_w + col);
++#pragma unroll
++                    for (int h = 0; h < 2; ++h) {
++                        const int rr = h ? r_hi : r_lo;
++                        const float iv = h ? i_hi : i_lo;
++                        const size_t prow = static_cast<size_t>(r0 + (rr < n ? rr : 0)) * PW;
++                        const __nv_bfloat162 z2 = *reinterpret_cast<const __nv_bfloat162*>(PZ + prow + C + hv * DV + col);
++                        const float a = bf(bf(bf(oo[j][2 * h] * iv) * __low2float(w2)) * sigmoidf_(__low2float(z2)));
++                        const float b = bf(bf(bf(oo[j][2 * h + 1] * iv) * __high2float(w2)) * sigmoidf_(__high2float(z2)));
++                        if (h) p_hi += a + b; else p_lo += a + b;
++                        if (rr < n) *reinterpret_cast<__nv_bfloat162*>(out + (static_cast<size_t>(r0 + rr) * NV + hv) * DV + col) = __floats2bfloat162_rn(a, b);
++                    }
++                }
++                p_lo += __shfl_xor_sync(0xffffffffu, p_lo, 1); p_lo += __shfl_xor_sync(0xffffffffu, p_lo, 2);
++                p_hi += __shfl_xor_sync(0xffffffffu, p_hi, 1); p_hi += __shfl_xor_sync(0xffffffffu, p_hi, 2);
++                const int grp = (v0 + vn0) / 32;
++                if (t4 == 0 && r_lo < n) xs[(static_cast<size_t>(r0 + r_lo) * NV + hv) * 4 + grp] = p_lo;
++                if (t4 == 0 && r_hi < n) xs[(static_cast<size_t>(r0 + r_hi) * NV + hv) * 4 + grp] = p_hi;
++            } else {
++#pragma unroll
++                for (int j = 0; j < BV / 16; ++j) {
++                    const int col = v0 + vn0 + j * 8 + 2 * t4;
++                    if (r_lo < n) *reinterpret_cast<__nv_bfloat162*>(YS_out + (static_cast<size_t>(r0 + r_lo) * NV + hv) * DV + col) = __floats2bfloat162_rn(oo[j][0], oo[j][1]);
++                    if (r_hi < n) *reinterpret_cast<__nv_bfloat162*>(YS_out + (static_cast<size_t>(r0 + r_hi) * NV + hv) * DV + col) = __floats2bfloat162_rn(oo[j][2], oo[j][3]);
++                }
+             }
+         }
+         const float decay = expf(g_last);
+@@ -508,7 +544,7 @@ __device__ __forceinline__ void run_rec2(
+         const int v_m0 = h_wm * 16, k_n0 = h_wn * (NJ * 8);
+         for (int t0 = 0; t0 < BT; t0 += 16) {
+             uint32_t a[4];
+-            ldmatrix4t(a, &U_s[t0 + (lane & 7) + ((lane >> 4) & 1) * 8][v_m0 + ((lane >> 3) & 1) * 8]);
++            ldmatrix4t(a, &U2_s[t0 + (lane & 7) + ((lane >> 4) & 1) * 8][v_m0 + ((lane >> 3) & 1) * 8]);
+ #pragma unroll
+             for (int j = 0; j < NJ; j += 2) {
+                 uint32_t b[4];
+diff --git a/zig/src/core/contract/flashnext_wy_records.zig b/zig/src/core/contract/flashnext_wy_records.zig
+index fc4dd0537..7380884a7 100644
+--- a/zig/src/core/contract/flashnext_wy_records.zig
++++ b/zig/src/core/contract/flashnext_wy_records.zig
+@@ -4,9 +4,8 @@ const registry = @import("registry.zig");
+ 
+ pub const smem_fused: u32 = 4 * (64 * (128 + 8) * 2) + 64 * (64 + 8) * 2 + 64 * 128 * 2 + 4096;
+ pub const smem_split: u32 = 4 * (64 * (128 + 8) * 2) + 64 * (64 + 8) * 2 + 64 * (32 + 8) * 2 + 3072;
+-pub const smem_prep: u32 = 3 * (64 * (128 + 8) * 2) + 64 * (64 + 8) * 2 + 512;
+-pub const smem_loc: u32 = 5 * (64 * (128 + 8) * 2) + 64 * (64 + 8) * 2 + 512;
+-pub const smem_rec2: u32 = 3 * (64 * (128 + 8) * 2) + 64 * (64 + 8) * 2 + 64 * (32 + 8) * 2 + 32 * (128 + 8) * 2;
++pub const smem_pl3: u32 = 5 * (64 * (128 + 8) * 2) + 64 * (64 + 8) * 2 + 512;
++pub const smem_rec3: u32 = 3 * (64 * (128 + 8) * 2) + 64 * (64 + 8) * 2 + 2 * 64 * (64 + 8) * 2 + 64 * (128 + 8) * 2 + 256 + 1024;
+ 
+ pub const records = [_]registry.CudaRecord{
+     .{ .launch = .{ .name = "flashnext_gdn_wy fn_gdn_wy", .symbol = "fn_gdn_wy", .image = "flashnext_gdn_wy", .threads = 256, .dynamic = smem_fused, .opt_in = true }, .usage = .{
+@@ -51,26 +50,26 @@ pub const records = [_]registry.CudaRecord{
+         .{ .regs = 33, .static = 0, .bound = 256 },
+         .{ .regs = 33, .static = 0, .bound = 256 },
+     }, .later_pending = true },
+-    .{ .launch = .{ .name = "flashnext_gdn_wy fn_gdn_wy_prep", .symbol = "fn_gdn_wy_prep", .image = "flashnext_gdn_wy", .threads = 256, .dynamic = smem_prep, .opt_in = true }, .usage = .{
+-        .{ .regs = 40, .static = 0, .bound = 256 },
+-        .{ .regs = 40, .static = 0, .bound = 256 },
+-        .{ .regs = 40, .static = 0, .bound = 256 },
+-        .{ .regs = 44, .static = 0, .bound = 256 },
+-        .{ .regs = 44, .static = 0, .bound = 256 },
++    .{ .launch = .{ .name = "flashnext_gdn_wy fn_gdn_wy_front", .symbol = "fn_gdn_wy_front", .image = "flashnext_gdn_wy", .threads = 256 }, .usage = .{
++        .{ .regs = 44, .static = 32768, .bound = 256 },
++        .{ .regs = 45, .static = 32768, .bound = 256 },
++        .{ .regs = 45, .static = 32768, .bound = 256 },
++        .{ .regs = 45, .static = 32768, .bound = 256 },
++        .{ .regs = 45, .static = 32768, .bound = 256 },
+     }, .later_pending = true },
+-    .{ .launch = .{ .name = "flashnext_gdn_wy fn_gdn_wy_loc", .symbol = "fn_gdn_wy_loc", .image = "flashnext_gdn_wy", .threads = 256, .dynamic = smem_loc, .opt_in = true }, .usage = .{
+-        .{ .regs = 62, .static = 0, .bound = 256 },
+-        .{ .regs = 60, .static = 0, .bound = 256 },
+-        .{ .regs = 60, .static = 0, .bound = 256 },
+-        .{ .regs = 58, .static = 0, .bound = 256 },
+-        .{ .regs = 58, .static = 0, .bound = 256 },
++    .{ .launch = .{ .name = "flashnext_gdn_wy fn_gdn_wy_pl3", .symbol = "fn_gdn_wy_pl3", .image = "flashnext_gdn_wy", .threads = 256, .dynamic = smem_pl3, .opt_in = true }, .usage = .{
++        .{ .regs = 164, .static = 0, .bound = 256 },
++        .{ .regs = 128, .static = 0, .bound = 256 },
++        .{ .regs = 128, .static = 0, .bound = 256 },
++        .{ .regs = 98, .static = 0, .bound = 256 },
++        .{ .regs = 98, .static = 0, .bound = 256 },
+     }, .later_pending = true },
+-    .{ .launch = .{ .name = "flashnext_gdn_wy fn_gdn_wy_rec2", .symbol = "fn_gdn_wy_rec2", .image = "flashnext_gdn_wy", .threads = 256, .dynamic = smem_rec2, .opt_in = true }, .usage = .{
+-        .{ .regs = 121, .static = 0, .bound = 256 },
+-        .{ .regs = 121, .static = 0, .bound = 256 },
+-        .{ .regs = 121, .static = 0, .bound = 256 },
+-        .{ .regs = 73, .static = 0, .bound = 256 },
+-        .{ .regs = 73, .static = 0, .bound = 256 },
++    .{ .launch = .{ .name = "flashnext_gdn_wy fn_gdn_wy_rec3", .symbol = "fn_gdn_wy_rec3", .image = "flashnext_gdn_wy", .threads = 256, .dynamic = smem_rec3, .opt_in = true }, .usage = .{
++        .{ .regs = 122, .static = 0, .bound = 256 },
++        .{ .regs = 122, .static = 0, .bound = 256 },
++        .{ .regs = 122, .static = 0, .bound = 256 },
++        .{ .regs = 116, .static = 0, .bound = 256 },
++        .{ .regs = 116, .static = 0, .bound = 256 },
+     }, .later_pending = true },
+ };
+ 
+diff --git a/zig/src/families/flashnext/cuda_batch_kernels.zig b/zig/src/families/flashnext/cuda_batch_kernels.zig
+index 9da453506..63c52ac03 100644
+--- a/zig/src/families/flashnext/cuda_batch_kernels.zig
++++ b/zig/src/families/flashnext/cuda_batch_kernels.zig
+@@ -74,18 +74,17 @@ pub const WyGdn = struct {
+     }
+ };
+ 
+-/// Wide parts' WY DeltaNet on full heads: prep (T, decays, betas), loc (state-free tiles), rec2 (the state products).
++/// Wide parts' WY DeltaNet on full heads: front (bf16), pl3 (T and the state-free tiles a key head), rec3 (the state).
+ pub const WyWide = struct {
+-    prep: cuda.Function,
+-    loc: cuda.Function,
+-    rec2: cuda.Function,
++    front: cuda.Function,
++    pl3: cuda.Function,
++    rec3: cuda.Function,
+ 
+     pub fn load(m: cuda.Module) !WyWide {
+-        const w: WyWide = .{ .prep = try m.function("fn_gdn_wy_prep"), .loc = try m.function("fn_gdn_wy_loc"), .rec2 = try m.function("fn_gdn_wy_rec2") };
++        const w: WyWide = .{ .front = try m.function("fn_gdn_wy_front"), .pl3 = try m.function("fn_gdn_wy_pl3"), .rec3 = try m.function("fn_gdn_wy_rec3") };
+         const z = @import("cuda_gdn_wide.zig");
+-        try w.prep.allowDynamicShared(z.prep_smem);
+-        try w.loc.allowDynamicShared(z.loc_smem);
+-        try w.rec2.allowDynamicShared(z.rec2_smem);
++        try w.pl3.allowDynamicShared(z.pl3_smem);
++        try w.rec3.allowDynamicShared(z.rec3_smem);
+         return w;
+     }
+ };
+diff --git a/zig/src/families/flashnext/cuda_gdn_fused.zig b/zig/src/families/flashnext/cuda_gdn_fused.zig
+index 8a176cfb4..67dd9509e 100644
+--- a/zig/src/families/flashnext/cuda_gdn_fused.zig
++++ b/zig/src/families/flashnext/cuda_gdn_fused.zig
+@@ -115,12 +115,12 @@ pub fn launchWy(w: *const WyGdn, forms: anytype, stream: cuda.Stream, in: In, ro
+     return cuda.launch.launch(w.fused, .{ .grid = .{ .x = in.heads.nv }, .block = .{ .x = wy_threads }, .shared = wy_smem }, stream, &a);
+ }
+ 
+-/// The prompt GDN block: with TF_FLASHNEXT_GDN_WY fused WY on narrow parts, v2 on wide ones, else `launchForm`.
++/// The prompt GDN block: with TF_FLASHNEXT_GDN_WY fused WY on narrow parts, v3 on wide ones, else `launchForm`.
+ pub fn launchPick(g: *const Gdn, k: anytype, stream: cuda.Stream, in: In, rows: usize, r: Rows, out: u64, xs: u64) !void {
+     const on_wide = wySplitOn(k.forms.sms, in.heads);
+     if (k.forms.gdn_wy) if (k.wySet(in.heads)) |wy| {
+         if (!on_wide) return launchWy(wy, k.forms, stream, in, rows, r.ys, out, xs);
+-        if (wy.wide) |w| if (wide.fits(rows, r.work_bytes)) return wide.launch(g, w, wy.norm_bf16, stream, in, rows, r, out, xs);
++        if (wy.wide) |w| if (wide.fits(rows, r.work_bytes)) return wide.launch(w, stream, in, rows, r, out, xs);
+     };
+     return launchForm(g, k.forms, stream, in, rows, r, out, xs);
+ }
+diff --git a/zig/src/families/flashnext/cuda_gdn_wide.zig b/zig/src/families/flashnext/cuda_gdn_wide.zig
+index f4430b5ca..5ed27326e 100644
+--- a/zig/src/families/flashnext/cuda_gdn_wide.zig
++++ b/zig/src/families/flashnext/cuda_gdn_wide.zig
+@@ -1,30 +1,31 @@
+-//! TF_FLASHNEXT_GDN_WY v2 on wide parts: front, prep, loc, rec2 and the bf16 norm, tiles in the free MoE slots.
++//! TF_FLASHNEXT_GDN_WY v3 on wide parts: bf16 front, pl3 and rec3 (gated norm fused), tiles in the free MoE slots.
+ const std = @import("std");
+ const cuda = @import("cuda");
+ const gdn = @import("cuda_gdn.zig");
+ const eps = @import("cuda_prompt_wt.zig").eps;
+ 
+ const threads: u32 = 256;
+-const bv: u32 = 32;
+-pub const prep_smem: u32 = 3 * (64 * (128 + 8) * 2) + 64 * (64 + 8) * 2 + 512;
+-pub const loc_smem: u32 = 5 * (64 * (128 + 8) * 2) + 64 * (64 + 8) * 2 + 512;
+-pub const rec2_smem: u32 = 3 * (64 * (128 + 8) * 2) + 64 * (64 + 8) * 2 + 64 * (bv + 8) * 2 + bv * (128 + 8) * 2;
++const bv: u32 = 64;
++pub const pl3_smem: u32 = 5 * (64 * (128 + 8) * 2) + 64 * (64 + 8) * 2 + 512;
++pub const rec3_smem: u32 = 3 * (64 * (128 + 8) * 2) + 64 * (64 + 8) * 2 + 2 * 64 * (bv + 8) * 2 + bv * (128 + 8) * 2 + 256 + 1024;
+ 
+ const bt: usize = 64;
+ const dk: usize = 128;
+-/// fn_gdn_wy_prep's T (64 x 64 bf16) and decays then betas (2 x 64 fp32), a chunk and value head.
+-const prep_bytes: usize = bt * bt * 2 + 2 * bt * 4;
+-/// fn_gdn_wy_loc's W, q, k, U (64 x 128 bf16 each) and P (64 x 64 bf16), a chunk and value head.
+-const loc_bytes: usize = (4 * bt * dk + bt * bt) * 2;
++/// fn_gdn_wy_pl3's raw k and q (64 x 128 bf16 each), a chunk and key head.
++const kq_bytes: usize = 2 * bt * dk * 2;
++/// fn_gdn_wy_pl3's W, U (64 x 128 bf16 each) and P (64 x 64 bf16), a chunk and value head.
++const l_bytes: usize = (2 * bt * dk + bt * bt) * 2;
++/// The cumulative decays (64 fp32), a chunk and value head.
++const g_bytes: usize = bt * 4;
+ 
+ /// A pass's chunks: 64-row steps, plus one for each cache mark that may cut a step short.
+ pub fn chunks(rows: usize) usize {
+     return (rows + bt - 1) / bt + 2;
+ }
+ 
+-/// The workspace bytes a pass of `rows` rows takes: T and gates, then the loc tiles.
++/// The workspace bytes a pass of `rows` rows takes: k and q, then the tiles, then the decays.
+ pub fn bytes(rows: usize) usize {
+-    return chunks(rows) * gdn.nv * (prep_bytes + loc_bytes);
++    return chunks(rows) * (gdn.nk * kq_bytes + gdn.nv * (l_bytes + g_bytes));
+ }
+ 
+ /// Whether a pass of `rows` rows fits a workspace of `have` bytes (0: none given, the other forms run).
+@@ -32,49 +33,42 @@ pub fn fits(rows: usize, have: usize) bool {
+     return have != 0 and bytes(rows) <= have;
+ }
+ 
+-/// One pass: g carries fn_gdn_front, w the three v2 kernels; in and r as cuda_gdn_fused's In and Rows.
+-pub fn launch(g: anytype, w: anytype, norm_bf16: cuda.Function, stream: cuda.Stream, in: anytype, rows: usize, r: anytype, out: u64, xs: u64) !void {
++/// One pass: w carries the three v3 kernels; in and r as cuda_gdn_fused's In and Rows (q, k and v as bf16).
++pub fn launch(w: anytype, stream: cuda.Stream, in: anytype, rows: usize, r: anytype, out: u64, xs: u64) !void {
+     const h = in.heads;
+-    std.debug.assert(h.nv == gdn.nv);
++    std.debug.assert(h.nv == gdn.nv and h.nk == gdn.nk);
+     const nch = chunks(rows);
+-    const tg = r.work;
+-    const gb = tg + nch * h.nv * bt * bt * 2;
+-    const lw = gb + nch * h.nv * 2 * bt * 4;
+-    const cut = [2]c_int{ @intCast(in.cuts[0].row), @intCast(in.cuts[1].row) };
++    const kq = r.work;
++    const lw = kq + nch * h.nk * kq_bytes;
++    const g3 = lw + nch * h.nv * l_bytes;
+     var fr: cuda.Args = .{};
+-    for ([_]u64{ in.proj, in.conv, in.cw, in.a_log, in.dt, r.q, r.k, r.v, r.gb }) |v| fr.add(v);
+-    try cuda.launch.launch(g.front, .{ .grid = .{ .x = @intCast(rows), .y = h.nk + h.nv }, .block = .{ .x = 256 } }, stream, &fr);
++    for ([_]u64{ in.proj, in.conv, in.cw }) |v| fr.add(v);
++    fr.add(@as(c_int, @intCast(rows)));
++    for ([_]u64{ r.q, r.k, r.v }) |v| fr.add(v);
++    const grid_f: cuda.launch.Dim3 = .{ .x = @intCast((rows + 31) / 32), .y = h.nk + h.nv / 2 };
++    try cuda.launch.launch(w.front, .{ .grid = grid_f, .block = .{ .x = threads } }, stream, &fr);
+     var p: cuda.Args = .{};
+-    for ([_]u64{ in.proj, in.a_log, in.dt, r.k }) |v| p.add(v);
++    for ([_]u64{ in.proj, in.a_log, in.dt, r.q, r.k, r.v }) |v| p.add(v);
+     p.add(@as(c_int, @intCast(rows)));
+-    p.add(cut[0]);
+-    p.add(cut[1]);
+-    p.add(tg);
+-    p.add(gb);
+-    const grid_c: cuda.launch.Dim3 = .{ .x = @intCast(nch), .y = h.nv };
+-    try cuda.launch.launch(w.prep, .{ .grid = grid_c, .block = .{ .x = threads }, .shared = prep_smem }, stream, &p);
+-    var l: cuda.Args = .{};
+-    for ([_]u64{ r.q, r.k, r.v, tg, gb }) |v| l.add(v);
+-    l.add(@as(c_int, @intCast(rows)));
+-    l.add(cut[0]);
+-    l.add(cut[1]);
+-    l.add(lw);
+-    try cuda.launch.launch(w.loc, .{ .grid = grid_c, .block = .{ .x = threads }, .shared = loc_smem }, stream, &l);
++    p.add(@as(c_int, @intCast(in.cuts[0].row)));
++    p.add(@as(c_int, @intCast(in.cuts[1].row)));
++    for ([_]u64{ kq, lw, g3 }) |v| p.add(v);
++    const grid_p: cuda.launch.Dim3 = .{ .x = @intCast(nch), .y = h.nk };
++    try cuda.launch.launch(w.pl3, .{ .grid = grid_p, .block = .{ .x = threads }, .shared = pl3_smem }, stream, &p);
+     var a: cuda.Args = .{};
+-    for ([_]u64{ lw, gb, in.state, in.state_out }) |v| a.add(v);
++    for ([_]u64{ kq, lw, g3, in.state, in.state_out }) |v| a.add(v);
+     a.add(@as(c_int, @intCast(rows)));
+-    a.add(r.ys);
+     for (in.cuts) |c| {
+         a.add(@as(c_int, @intCast(c.row)));
+         a.add(c.state);
+     }
+-    const grid_r: cuda.launch.Dim3 = .{ .x = h.nv, .y = @as(u32, @intCast(gdn.dv)) / bv };
+-    try cuda.launch.launch(w.rec2, .{ .grid = grid_r, .block = .{ .x = threads }, .shared = rec2_smem }, stream, &a);
+-    var b: cuda.Args = .{};
+-    for ([_]u64{ r.ys, in.proj, in.norm }) |v| b.add(v);
+-    b.add(eps);
+-    for ([_]u64{ out, xs }) |v| b.add(v);
+-    try cuda.launch.launch(norm_bf16, .{ .grid = .{ .x = @intCast(rows), .y = h.nv / 8 }, .block = .{ .x = threads } }, stream, &b);
++    for ([_]u64{ in.proj, in.norm }) |v| a.add(v);
++    a.add(eps);
++    for ([_]u64{ out, xs }) |v| a.add(v);
++    const halves = @as(u32, @intCast(gdn.dv)) / bv;
++    const grid_r: cuda.launch.Dim3 = .{ .x = h.nv, .y = halves };
++    const cfg: cuda.launch.Config = .{ .grid = grid_r, .block = .{ .x = threads }, .shared = rec3_smem, .cluster = .{ .x = 1, .y = halves } };
++    try cuda.launch.launch(w.rec3, cfg, stream, &a);
+ }
+ 
+ test "the wide WY workspace fits in the MoE slots a pass leaves free, and none given means the other forms" {
+diff --git a/zig/tests/cuda/contract_flashnext_wy.zig b/zig/tests/cuda/contract_flashnext_wy.zig
+index 7454cd8c8..782807843 100644
+--- a/zig/tests/cuda/contract_flashnext_wy.zig
++++ b/zig/tests/cuda/contract_flashnext_wy.zig
+@@ -1,4 +1,4 @@
+-//! WY DeltaNet (flashnext_gdn_wy.cu): fn_gdn_wy and v2 within rel L2 0.03 of fn_gdn_fused; split forms bit-equal.
++//! WY DeltaNet (flashnext_gdn_wy.cu): fn_gdn_wy and the wide form within rel L2 0.03 of fn_gdn_fused; splits bit-equal.
+ const std = @import("std");
+ const cuda = @import("cuda");
+ const core = @import("core");
+@@ -20,7 +20,7 @@ pub const Kind = enum {
+     full,
+     split,
+     split_h8,
+-    v2,
++    wide,
+ 
+     fn heads(k: Kind) Heads {
+         return if (k == .split_h8) .half else .full;
+@@ -75,8 +75,8 @@ pub fn spec(kind: Kind) c.Spec {
+             .in_place = true,
+             .served = &half_served,
+         },
+-        .v2 => .{
+-            .name = "cuda flashnext WY DeltaNet v2 fn_gdn_wy_prep + loc + rec2 + fn_gdn_norm_bf16 (wide parts)",
++        .wide => .{
++            .name = "cuda flashnext WY DeltaNet v3 fn_gdn_wy_front + pl3 + rec3, norm fused (wide parts)",
+             .accum = .none,
+             .depth = noSums,
+             .out = .raw,
+@@ -90,7 +90,6 @@ pub fn spec(kind: Kind) c.Spec {
+ 
+ pub const Fns = struct {
+     fused_ref: cuda.Function,
+-    front: cuda.Function,
+     wy: wy_mod.WyGdn,
+     wy_h8: wy_mod.WyGdn,
+ };
+@@ -100,7 +99,6 @@ pub fn load(batch: cuda.Module, wy_m: cuda.Module) !Fns {
+     try ref.allowDynamicShared(parts.gdn_fused_smem);
+     return .{
+         .fused_ref = ref,
+-        .front = try batch.function("fn_gdn_front"),
+         .wy = try wy_mod.WyGdn.load(wy_m, ""),
+         .wy_h8 = try wy_mod.WyGdn.load(wy_m, "_h8"),
+     };
+@@ -117,7 +115,7 @@ pub const Wy = struct {
+     lens: [5]usize = @splat(0),
+     nout: usize = 0,
+     ys_bf16: u64 = 0,
+-    rows_v2: [5]u64 = @splat(0),
++    rows_wide: [5]u64 = @splat(0),
+     base: u64 = 0,
+     state: u64 = 0,
+     fresh: ?[]u8 = null,
+@@ -209,9 +207,9 @@ pub const Wy = struct {
+             self.nout = 3;
+         }
+         self.ys_bf16 = try self.rig.scratch(m * h.nv * dv * 2);
+-        if (self.kind == .v2) {
++        if (self.kind == .wide) {
+             const lens = [5]usize{ m * h.nk * dk * 4, m * h.nk * dk * 4, m * h.nv * dv * 4, m * h.nv * 8, wy_mod.wide.bytes(m) };
+-            for (&self.rows_v2, lens) |*p, l| p.* = try self.rig.scratch(l);
++            for (&self.rows_wide, lens) |*p, l| p.* = try self.rig.scratch(l);
+         }
+         var total: usize = 0;
+         for (self.lens[0..self.nout]) |l| total += l;
+@@ -270,7 +268,7 @@ pub const Wy = struct {
+         try wy_mod.launchWy(w, .{ .sms = @as(u32, 256) }, self.rig.s, in, self.rows, self.ys_bf16, o[0], o[1]);
+     }
+ 
+-    fn runV2(self: *Wy, o: []const u64) !void {
++    fn runWide(self: *Wy, o: []const u64) !void {
+         const in: wy_mod.In = .{
+             .proj = self.ins[0],
+             .conv = self.ins[1],
+@@ -283,10 +281,9 @@ pub const Wy = struct {
+             .heads = .full,
+             .cuts = self.cuts(o),
+         };
+-        const v = self.rows_v2;
++        const v = self.rows_wide;
+         const r: wy_mod.Rows = .{ .q = v[0], .k = v[1], .v = v[2], .gb = v[3], .ys = self.ys_bf16, .work = v[4], .work_bytes = wy_mod.wide.bytes(self.rows) };
+-        const g_: struct { front: cuda.Function } = .{ .front = self.f.front };
+-        try wy_mod.wide.launch(&g_, self.f.wy.wide.?, self.f.wy.norm_bf16, self.rig.s, in, self.rows, r, o[0], o[1]);
++        try wy_mod.wide.launch(self.f.wy.wide.?, self.rig.s, in, self.rows, r, o[0], o[1]);
+     }
+ 
+     fn runRefFused(self: *Wy, o: []const u64) !void {
+@@ -310,7 +307,7 @@ pub const Wy = struct {
+         switch (self.kind) {
+             .full => try self.runFusedWy(self.outs[0..self.nout]),
+             .split, .split_h8 => try self.runSplitWy(self.outs[0..self.nout]),
+-            .v2 => try self.runV2(self.outs[0..self.nout]),
++            .wide => try self.runWide(self.outs[0..self.nout]),
+         }
+         try self.rig.s.synchronize();
+     }
+@@ -331,7 +328,7 @@ pub const Wy = struct {
+         try b.upload(0, ff);
+         try self.restore(o[2]);
+         switch (self.kind) {
+-            .full, .v2 => try self.runRefFused(o[0..self.nout]),
++            .full, .wide => try self.runRefFused(o[0..self.nout]),
+             .split, .split_h8 => try self.runFusedWy(o[0..self.nout]),
+         }
+         try self.rig.s.synchronize();
+-- 
+2.43.0
+

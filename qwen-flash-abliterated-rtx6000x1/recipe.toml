@@ -17,7 +17,7 @@ port = 8090
 rev = "af19cdc4f6d3d5adb718dd9c53508722a575e597"
 testkit = ">=0.1,<1"
 
-# Upstream main plus fourteen series, applied in order: patches/loader reads the shipped pack's ModelOpt config
+# Upstream main plus fifteen series, applied in order: patches/loader reads the shipped pack's ModelOpt config
 # and fused BF16 MTP experts; patches/tp1 (to 0011) the one-GPU lanes, each series switch off by default
 # except TF_FLASHNEXT_KEPT; patches/re-pin reconciles the two series' own re-pin patches, which were each
 # written against its series alone and do not stack: it carries their union, every row the hash of this
@@ -44,11 +44,13 @@ testkit = ">=0.1,<1"
 # patches/gdn-v2 gives TF_FLASHNEXT_GDN_WY a wide-part form: on a part with an SM for every two value heads (a
 # 188-SM 6000), full heads take prep, loc (every state-free tile a chunk) and rec2 (the state products) in the free
 # MoE slots, in place of the split chain; narrow parts (a GB10) keep fused WY, bit for bit.
+# patches/gdn-v3 replaces that form with three kernels: a bf16 front 32 rows a block, pl3 (one key head's T, W, U and P
+# for its three value heads) and rec3 (the state products, with the gated norm fused over a 2-CTA cluster).
 [engine.cuda]
 repo = "https://github.com/ashhart/TensorFold.git"
 rev = "1a3a10d9194c58decd228ce3084f1ccae885a26a"  # upstream main, 2026-11-26
-tree = "4246e4add1865a723199c19250be53a5f66e9c04"
-series = ["patches/loader", "patches/tp1:0011", "patches/re-pin", "patches/disk", "patches/dynkv", "patches/precision", "patches/moe-rt4", "patches/hc-slot16", "patches/gdn-wy", "patches/moe-fp4", "patches/qsa-tc", "patches/dense-tma", "patches/attn-splitkv", "patches/gdn-v2"]
+tree = "dc4d0a02cad0d798efec429c8a869b97be66bcdc"
+series = ["patches/loader", "patches/tp1:0011", "patches/re-pin", "patches/disk", "patches/dynkv", "patches/precision", "patches/moe-rt4", "patches/hc-slot16", "patches/gdn-wy", "patches/moe-fp4", "patches/qsa-tc", "patches/dense-tma", "patches/attn-splitkv", "patches/gdn-v2", "patches/gdn-v3"]
 
 # vars are defaults that the environment overrides (NVCC=... GPU=... recipe prepare).
 # GPU is the -Dgpu target: sm_80, sm_86, sm_89, sm_110, sm_120, sm_121 or spark. CPU is the -Dcpu target: native
@@ -239,7 +241,7 @@ hardware = ["rtx6000x1"]
 [[switch]]
 name = "TF_FLASHNEXT_GDN_WY"
 kind = "product"
-reason = "a prompt pass's DeltaNet layers as a chunked WY recurrence on bf16 Tensor-Core tiles (patches/gdn-wy, the fast profile): on one GB10 cold 8K +3.3% and 32K +2.5% over fast without it, other long-prompt tokens with MMLU 85.0, HumanEval 82.5 and 0/50 refusals as default; the 12 decode hashes unchanged. On a 188-SM 6000 (patches/gdn-v2) it runs the v2 form: moe-fp4 +11.0% at cold 8K and +10.9% at 32K over the same build without it (fast +9.6% and +9.4%), ahead of vLLM 0.34 by 8.7% and 9.3%; MMLU 83.0 and HumanEval 82.5 against default's 85.0 and 82.5"
+reason = "a prompt pass's DeltaNet layers as a chunked WY recurrence on bf16 Tensor-Core tiles (patches/gdn-wy, the fast profile): on one GB10 cold 8K +3.3% and 32K +2.5% over fast without it, other long-prompt tokens with MMLU 85.0, HumanEval 82.5 and 0/50 refusals as default; the 12 decode hashes unchanged. On a 188-SM 6000 (patches/gdn-v2) it runs the v2 form: moe-fp4 +11.0% at cold 8K and +10.9% at 32K over the same build without it (fast +9.6% and +9.4%), ahead of vLLM 0.34 by 8.7% and 9.3%; its v3 form (patches/gdn-v3) moe-fp4 +3.2% and +2.7% more, 11.2% and 12.3% ahead of vLLM, MMLU 83.5 and HumanEval 80.0"
 doc = "README.md#the-fast-profile"
 hardware = ["rtx6000x1"]
 
