@@ -55,7 +55,7 @@ lever alone.
 | `TF_FLASHNEXT_READOUT_DECODE` | `optimised` | small decode gain elsewhere | no |
 | `TF_FLASHNEXT_MOE_RT4` | `optimised` | **measured** on one GB10 (`patches/moe-rt4`): the same tokens, 12 decode hashes and the cold 8K and 32K rows; cold 8K +1.4%, 32K +1.4% between two `optimised` arms within 0.1% | on a GB10; not on a 6000 |
 | `TF_FLASHNEXT_HC_SLOT16` | `fast` | **measured** on one GB10 (`patches/hc-slot16`): cold 8K +4.6%, 32K +4.1% over `optimised`; on one 6000 +1.8%, +1.7%; other long-prompt tokens, default's eval ([below](#the-fast-profile)) | on a GB10 and a 6000 |
-| `TF_FLASHNEXT_GDN_WY` | `fast` | **measured** on one GB10 (`patches/gdn-wy`): cold 8K +3.3%, 32K +2.5% over `fast` without it; on one 6000 its v2 form (`patches/gdn-v2`): `moe-fp4` +11.0% and +10.9%, and v3 (`patches/gdn-v3`) +3.2% and +2.7% more; other long-prompt tokens, eval within the gate ([below](#gdn-v2-on-wide-parts)) | on a GB10 and a 6000 |
+| `TF_FLASHNEXT_GDN_WY` | `fast` | **measured** on one GB10 (`patches/gdn-wy`): cold 8K +3.3%, 32K +2.5% over `fast` without it; on one 6000 its v2 form (`patches/gdn-v2`): `moe-fp4` +11.0% and +10.9%, v3 (`patches/gdn-v3`) +3.2% and +2.7% more, and v3.1 (`patches/gdn-v31`) +3.1% and +2.8% more; other long-prompt tokens, eval within the gate ([below](#gdn-v2-on-wide-parts)) | on a GB10 and a 6000 |
 | `TF_FLASHNEXT_QSA_TC` | `fast`, `moe-fp4` | **measured** on one GB10 (`patches/qsa-tc`): cold 8K +1.4%, 32K +2.0% over `fast` without it; on one 6000 +0.5%, +1.6%; other long-prompt tokens, default's eval ([below](#the-fast-profile)) | on a GB10 and a 6000 |
 | `TF_FLASHNEXT_MOE_FP4` | `moe-fp4` | **measured** on one GB10 (`patches/moe-fp4`): bit-exact with `w4a4` in fp32 mode; stacked with `fast`, cold 8K +9.3%, 32K +8.5% over `fast` ([below](#the-moe-fp4-profile)) | on a GB10; not on a 6000 |
 | `TF_FLASHNEXT_KV_PAGES=256`, `_KV_PAGES_ALL=1` | `agent` | **measured** on one GB10: the same tokens as fixed windows, ABBA within 0.3% at the 3% bar, and on one 6000 within 1% ([CAPACITY](docs/CAPACITY.md#one-shared-kv-pool-agent)) | |
@@ -386,6 +386,40 @@ The soak's two cold 8K probes at a third of their speed ran beside prompt passes
 chat and a dropped one, `client-left` after 8.8 s): the soak waited for its clients, not for the server. On the 6000,
 cold 8K alone, beside a short chat and beside a dropped client gives 13,199, 13,099 and 13,276 tok/s. testkit 0.4.4's
 probes wait until the server's `/v1/load` is idle.
+
+## GDN v3.1 on wide parts
+
+`patches/gdn-v31` reworks the v3 form, on top of `patches/parity`:
+
+- `fn_gdn_wy_front` takes 64 rows a block in 8-row steps (8 KB of shared memory).
+- `fn_gdn_wy_pl3` stores W, U and P straight from registers, at two blocks an SM.
+- The gated norm leaves `fn_gdn_wy_rec3` again: the fused 2-CTA form doubled rec3 on the 6000. rec3 runs its
+  recurrence blocks, and on a part with 16 SMs to spare, norm blocks follow it chunk by chunk through ready counts
+  that pl3 zeroes; with fewer spare SMs `fn_gdn_norm_bf16` runs after it.
+
+A GB10 keeps fused WY, bit for bit: cold rows, the 12 decode hashes and the speed are the same as without it.
+
+Measured on one RTX PRO 6000 (Server Edition, 600 W, a host on its own, served `--context 65536 --parallel 4`,
+O N N O, a fresh server a cell, cold prompts, tok/s), main (with `patches/parity`) against main with
+`patches/gdn-v31`:
+
+| arm | cold 8K | cold 32K |
+| --- | --- | --- |
+| `moe-fp4` | 13,340.0 and 13,367.5 | 13,311.7 and 13,292.8 |
+| `moe-fp4` + v3.1 | 13,785.5 and 13,738.5: **+3.1%** | 13,654.7 and 13,687.8: **+2.8%** |
+| `fast` | 11,306.8 and 11,352.6 | 11,270.8 and 11,268.7 |
+| `fast` + v3.1 | 11,672.3 and 11,661.3: **+3.0%** | 11,582.0 and 11,589.1: **+2.8%** |
+
+This host runs about 8% under the Colab one on every build, so compare rows within this table. nsys of one cold 8K
+pass: GDN 70.9 ms with v3 and 52.6 ms with v3.1 (rec3 37.0 to 25.2, pl3 20.6 to 17.3, front 13.3 to 10.0); the kernel
+sum is 520.3 and 501.0 ms. Unset, `optimised` gives the same cold rows on both builds (8K `16307318fc93`, 32K
+`15ff5ab0b668`). With v3.1 the levered tokens change, so `fast` and `moe-fp4` take new decode rows in
+`gates/hashes.json`; each is the same with the prompt cache off and on, and 16 copies of one prompt give one output.
+A resumed prompt still gives the fresh prompt's tokens (42/42 chats, `bench_cache --require-cold` qualified). The WY
+contract passes on sm_120 (5 kernels). Eval gate on the 6000 against `default`: `moe-fp4` MMLU 83.5 (-1.5),
+HumanEval 82.5 (+0.0); `fast` MMLU 85.5 (+0.5), HumanEval 82.5 (+0.0). On a GB10 (`moe-fp4` cold 8K 3,094.6 and
+3,097.4 without, 3,094.6 and 3,106.1 with; 32K 3,029.5 and 3,047.8 without, 3,041.2 and 3,009.2 with) the tokens
+are unchanged and the eval gate passes (MMLU 83.5, HumanEval 82.5).
 
 ## The `moe-fp4` profile
 
