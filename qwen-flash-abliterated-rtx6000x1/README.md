@@ -1,4 +1,4 @@
-# Qwen3.8 Flash Next, abliterated NVFP4, on one RTX PRO 6000 with TensorFold
+# Qwen3.8 Flash Next, abliterated NVFP4, on 1x RTX PRO 6000 or 1x DGX Spark with TensorFold
 
 One `recipe.toml` plus what is the model's own: its weights' checksums, its gate tables, its profiles and the
 arms that measure its levers. The kit this repository hosts runs the rest (`recipe fetch`, `prepare`, `serve`,

@@ -108,9 +108,9 @@ tokens as r3's, so it stays published for those cells' comparability.
 
 ```sh
 W=$HOME/rental; mkdir -p "$W" && cd "$W"
-gh release download engine-776a50508dca-sm120-r3 -R jayleaton/qwen-flash-abliterated-rtx6000x1-tensorfold
+gh release download engine-776a50508dca-sm120-r3 -R jayleaton/qwen-flash-abliterated-tensorfold
 echo "511339d41fcff534918682aba53589edc37b261a1231002fe3dfddf7f17bbe55  qwen-flash-abliterated-rtx6000x1-776a50508dca.tar.gz" | sha256sum -c && tar xzf qwen-flash-abliterated-rtx6000x1-776a50508dca.tar.gz
-git clone https://github.com/jayleaton/qwen-flash-abliterated-rtx6000x1-tensorfold repo
+git clone https://github.com/jayleaton/qwen-flash-abliterated-tensorfold repo
 nohup bash repo/qwen-flash-abliterated-rtx6000x1/tools/rental.sh all > rental.log 2>&1 &
 ```
 
