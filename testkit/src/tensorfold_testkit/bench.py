@@ -4,7 +4,9 @@ Cells are ``decode.<set>.x<N>`` (set code or chat: upstream bench_openai's promp
 at N, with every concurrent reply checked against its alone and its undrafted run) and ``cold.<size>`` (bench_cache:
 one cold prompt of that many token ids, its prompt tokens a second). Each server runs exactly as its profile serves;
 a cold sample stays cold by a prefix no earlier request had (salted), not by a cache turned off, and bench_cache
-requires the server to report it cold and its repeated and concurrent replies to equal the first. Every other
+requires the server to report it cold and its repeated and concurrent replies to equal the first. After the timed
+clients each cold size also runs ``parity.<size>``: a fresh salt, two repeats and two streams on the server's own
+prompt cache, which must resume to the cold reply's tokens (bench_cache qualified). Every other
 reply's token hash is checked against the recipe's expected hashes, or else the first sample's; a salted reply's
 tokens differ from sample to sample, so its hash is recorded but not compared.
 
@@ -61,13 +63,13 @@ def parse_cells(cells: list[str]) -> list[str]:
     return list(cells)
 
 
-def salted(prompt: Path, salt: str, out: Path) -> Path:
+def salted(prompt: Path, salt: str, out: Path, name: str = "salted") -> Path:
     """PROMPT's token ids behind SALT_TOKENS of its own ids that SALT picks: a prefix no earlier request had, so a
     prompt cache misses (in memory or on disk, from an earlier server too), and every id is one the tokenizer gave."""
     ids = json.loads(Path(prompt).read_text())
     digest = hashlib.sha256(salt.encode()).digest()
     picks = [ids[int.from_bytes(digest[2 * i : 2 * i + 2], "big") % len(ids)] for i in range(SALT_TOKENS)]
-    path = out / f"{Path(prompt).stem}-salted.json"
+    path = out / f"{Path(prompt).stem}-{name}.json"
     path.write_text(json.dumps(picks + ids))
     return path
 
@@ -154,6 +156,11 @@ def measure(
                 1800,
             )
         )
+    for size in sizes:  # untimed: the profile's prompt cache resumes each repeat to the cold reply's tokens
+        prompt = salted(cold[size], f"{salt}/{size}/parity", out, "parity")
+        argv = ["bench_cache.py", url, model, "--tokens", "16", "--repeats", "2", "--streams", "2", "--require-cold"]
+        argv += ["--prompt-file", str(prompt), "--output", str(out / f"parity-{size}.json")]
+        runs.append((f"parity-{size}", argv, 900))
     failed, clients = [], 0.0
     for name, argv, timeout in runs:
         begin = time.perf_counter()
@@ -196,6 +203,9 @@ def read(cell: Path, cells: list[str], arm: str = "") -> Sample:
         if rows[0].get("ttft_s"):
             sample.metrics[f"cold.{size}"] = round(rows[0]["prompt_tokens"] / rows[0]["ttft_s"])  # whole tok/s
             sample.hashes[f"cold.{size}"] = rows[0].get("token_sha256") or rows[0].get("token_sha") or ""
+    for path in cell.glob("parity-*.json"):
+        if (_load(path) or {}).get("qualified") is not True:
+            sample.problems.append(f"parity.{path.stem.split('-', 1)[1]}: a resumed reply differs from the cold one")
     sample.metrics = {c: sample.metrics[c] for c in cells if c in sample.metrics}
     sample.hashes = {c: sample.hashes[c] for c in cells if c in sample.hashes}
     sample.problems += [f"{c} not measured" for c in cells if c not in sample.metrics]

@@ -26,6 +26,19 @@ class Salt(unittest.TestCase):
         self.assertEqual(runs[0], runs[2])
 
 
+class Parity(unittest.TestCase):
+    def test_a_resumed_reply_that_differs_from_the_cold_one_is_a_problem(self):
+        cold = {"rows": [{"prompt_tokens": 8208, "ttft_s": 2.0, "token_sha256": "ab" * 32}]}
+        got = {}
+        for qualified in (True, False):
+            with tempfile.TemporaryDirectory() as tmp:
+                (Path(tmp) / "cold-8192.json").write_text(json.dumps(cold))
+                (Path(tmp) / "parity-8192.json").write_text(json.dumps({"qualified": qualified, "rows": []}))
+                got[qualified] = bench.read(Path(tmp), ["cold.8192"], "B").problems
+        self.assertEqual(got[True], [])
+        self.assertEqual(got[False], ["parity.8192: a resumed reply differs from the cold one"])
+
+
 class Decide(unittest.TestCase):
     def test_each_verdict(self):
         cases = {
