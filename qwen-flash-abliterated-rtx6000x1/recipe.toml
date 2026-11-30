@@ -166,10 +166,12 @@ settings = { TF_FLASHNEXT_HC_SLOT16 = "1", TF_FLASHNEXT_GDN_WY = "1", TF_FLASHNE
 # Opt-in, not shipped: fast plus --precision checkpoint on the SM120/SM121 TMA warp-specialized persistent
 # FP4xFP4 routed MoE kernels (patches/moe-fp4). Its levers run on every prompt pass, so it has its own 12 decode
 # hashes (gates/hashes.json); HC_SLOT16 bf16 routed slots (README.md#the-moe-fp4-profile). It keeps fast's QSA_TC.
+# Its checkpoint weights take 79.55 GiB on a 6000, so 12 streams at 16384 tokens need the memory reserve at 2.75 GiB:
+# the engine's default (1/32 of the card, 3.06 GiB) leaves 11.29 GiB of the 11.36 they need (README.md#defaults-taken).
 [profile.moe-fp4]
 inherits = "fast"
 flags = { precision = "checkpoint" }
-settings = { TF_FLASHNEXT_MOE_FP4 = "1" }
+settings = { TF_FLASHNEXT_MOE_FP4 = "1", TENSORFOLD_MEMORY_RESERVE_GIB = "2.75" }
 
 # The one lever outside the ship profile: NVFP4 accepts fewer drafts than FP8, so 12 greedy drafts is
 # measured by its own arm before it joins anything.
@@ -279,6 +281,14 @@ kind = "product"
 reason = "split-KV per-warp prompt attention (patches/attn-splitkv, the fast profile and inherited by moe-fp4; contiguous and paged, zero block sync in KV loop, P in MMA registers, 128B swizzle): on one GB10 ABBA over moe-fp4 cold 8K +5.0% (2,885.5 vs 2,747.4 tok/s) and 32K +5.8% (2,842.2 vs 2,686.8 tok/s), and on fast cold 8K 2,623.7 (+4.1%) and 32K 2,589.3 (+4.6%), cutting prompt attention from 374.1 to 230.5 ms/pass (-38.4%); eval refusal 0/50, over-refusal 0/30, MMLU 84.0%, HumanEval 80.0%; all 12 decode hashes unchanged; not yet measured on a 6000"
 doc = "README.md#the-fast-profile"
 hardware = ["rtx6000x1"]
+
+[[switch]]
+name = "TENSORFOLD_MEMORY_RESERVE_GIB"
+kind = "product"
+reason = "the moe-fp4 profile's 12 streams at 16384 tokens fit beside its 79.55 GiB checkpoint weights on one 6000 at a 2.75 GiB reserve; the default 3.06 GiB refuses the boot by 0.07 GiB. Every other profile keeps the engine's default, and agent's 262,144 x 8 boots with it"
+doc = "README.md#defaults-taken"
+hardware = ["rtx6000x1"]
+receipt = "README.md#defaults-taken"
 
 [[switch]]
 name = "TF_FLASHNEXT_KV_PAGES"
