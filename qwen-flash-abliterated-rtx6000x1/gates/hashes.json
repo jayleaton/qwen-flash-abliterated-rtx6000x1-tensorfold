@@ -69,6 +69,50 @@
      "c9d531761a51ec138145ee7daa2d2f4827b1ce15af6369ce44b30b9581aca7db"
     ]
    }
+  },
+  "fast": {
+   "fibonacci-raw": {
+    "greedy": "2b106a75c425d121c4aea837c5b52e4251618cc5cb32cc655db78e9c2f05e503",
+    "sampled": [
+     "f6966b6e665bdbd38b051066dc203b9faf4536299311c7a116e3eb28c7e800a2",
+     "0dd14263e349cd38acd68d6e959dbf7c1e847b13fbcafbb36ccb4aac2a0bbf02",
+     "04f93d5dfab958ee3f45afa91c32c93b28959c3fc2bae8a4823e8370cfd67338",
+     "757044a344acbc27418f025295bb3d77c931c2bca90ed749c0e78f2b6616db60",
+     "0f12f3a3aa50a2562374d00a1a77c5599fb06cb8aea2af18fd75ead3be7dc614"
+    ]
+   },
+   "gpu-chat-no-think": {
+    "greedy": "488b52351b8f7547545cdef67b6fb9e110bdb6017f7e9d6709ab348ee0b3dae8",
+    "sampled": [
+     "fb30985da833dca2357549d4bab85a1a7c4bff1fbf91d5a5617e0b415c267ba7",
+     "15d73287f8905eb3bdaec3e9c04a7d844c2744b986cd693cb02373f1602c880d",
+     "d809dcd1c37be1eab426c91994dbf57b7a22ff66fd954cf183d2d11d735ec086",
+     "05e5bbb65507d2e26b8d49326ec75fbcd47631cc885c22416bf8526d82523da0",
+     "861f480d5e6476233e764923153f7bf9aea9a63b236507a9641a5d094128c3d7"
+    ]
+   }
+  },
+  "moe-fp4": {
+   "fibonacci-raw": {
+    "greedy": "02b889fa16ea0b44b99b0aae094c021fde510f3f484856dc9e62d3aa5844879c",
+    "sampled": [
+     "5f8500db057322d7e85900fb4ec9067d54bfd0fb099171b1fdd714b3ac9ed670",
+     "86fac77f20c25c08603efb4aa8ad38c39c8c7c3699a455564786c0342fc6acd5",
+     "f54cffbb918857c11ccb18d8f790226c9a85ad9a73eb5310949959ee77d0e321",
+     "506ef0f0c1eff4bee9bce2c849c519ff7081d8099f36c42af6e365660aeb7ccd",
+     "c256c2a5fecf59a070a6a5302548f88c80bd79f034ba251f2cf1832e5cd294d5"
+    ]
+   },
+   "gpu-chat-no-think": {
+    "greedy": "9093aca691ec10a885df7d37f25937567cc86eaaa50495b8cf20a64acde89740",
+    "sampled": [
+     "db8fbd43bcac1bdd4da9dff4e4246790623987c2e9df66a905e98111f8a92c53",
+     "1e024b13d8a4c2a3e2a65b337d9601a6dfa8ab241a9438f437a8a3a989e1e671",
+     "cf1ecfa2e4f8cf37113af44d437bae379b33bae10154ae55d91929dbc3b2f511",
+     "bf7213b60ef5e013b509855969fac1e5d9faf99bb5fabddc8fe1f891d37f3b24",
+     "a6b4fce38b4692b182e91825ea136247b08f52429a4a767e2d4b180faef2ee4f"
+    ]
+   }
   }
  },
  "cold": {

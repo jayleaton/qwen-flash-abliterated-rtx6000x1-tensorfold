@@ -1,0 +1,485 @@
+From c2419eb71681a88dfddd41125655deb961cc028b Mon Sep 17 00:00:00 2001
+From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 12:03:56 +0700
+Subject: [PATCH 1/3] flashnext cuda: a prompt row's bits under the bounded
+ levers no longer hang on its pass
+
+With the prompt cache on, resumed != fresh under the moe-fp4 profile: the levers that change bits (GDN_WY,
+MOE_FP4 with HC_SLOT16, DENSE_TMA, ATTN_SPLITKV, QSA_TC) ran only above a pass's row count (or, for WY, with a mark
+in the pass), so a short resumed tail or a mark-cut pass computed its rows on the base kernels while a fresh pass
+used the lever's. Each now runs on every prompt pass at any row count (hooks.prompt) and never on a decode or verify
+window, where the base kernels keep solo == concurrent. With TF_FLASHNEXT_GDN_WY the prompt cache plans its marks
+and resumes on a 64-row grid (planned rules, as the HIP Flash Next build), so every pass starts on WY's chunk grid.
+With the levers unset nothing changes.
+---
+ zig/src/cuda/dense_tma.zig                           | 11 +++++------
+ zig/src/families/flashnext/cuda_batch.zig            | 10 +++++-----
+ zig/src/families/flashnext/cuda_batch_hc.zig         |  4 ++--
+ zig/src/families/flashnext/cuda_batch_kernels.zig    |  6 +++---
+ zig/src/families/flashnext/cuda_batch_side.zig       | 12 ++++++------
+ zig/src/families/flashnext/cuda_ck_experts.zig       |  3 ++-
+ zig/src/families/flashnext/cuda_glue.zig             |  5 +++--
+ zig/src/families/flashnext/cuda_lanes.zig            |  1 +
+ zig/src/families/flashnext/cuda_lanes_snap.zig       |  5 +++++
+ zig/src/families/flashnext/cuda_launch.zig           | 12 +++++++++---
+ zig/src/families/flashnext/cuda_moe_slot16.zig       |  2 +-
+ zig/src/families/flashnext/cuda_mtp_prefill_test.zig |  5 ++++-
+ .../families/flashnext/cuda_paging_batch_test.zig    |  5 ++++-
+ .../families/flashnext/cuda_paging_launch_test.zig   |  2 +-
+ zig/src/families/flashnext/cuda_split_lane_test.zig  |  1 +
+ zig/src/families/flashnext/cuda_tiles.zig            |  6 +++---
+ zig/src/families/flashnext/cuda_zero_slice.zig       |  4 ++--
+ zig/src/native/cuda_snaps.zig                        |  4 ++++
+ zig/tests/cuda/contract_fn_attn_lanes.zig            |  2 +-
+ zig/tests/cuda/contract_fn_pages.zig                 |  2 +-
+ zig/tests/cuda/contract_fn_pages_sums.zig            |  2 +-
+ zig/tests/cuda/flashnext_attn_tests.zig              |  2 +-
+ zig/tests/cuda/flashnext_tp_heads_tests.zig          |  2 +-
+ 23 files changed, 66 insertions(+), 42 deletions(-)
+
+diff --git a/zig/src/cuda/dense_tma.zig b/zig/src/cuda/dense_tma.zig
+index 57cd9befa..b001de515 100644
+--- a/zig/src/cuda/dense_tma.zig
++++ b/zig/src/cuda/dense_tma.zig
+@@ -58,13 +58,12 @@ pub const DenseTma = struct {
+         self.mod.unload();
+     }
+ 
+-    pub fn eligible(self: *const DenseTma, m: usize, w: qmmf.Weight, x: u64, ldx: usize, ldy: usize) bool {
+-        if (m < prompt_rows or w.mode != .bf16 or w.n < 128 or w.k == 0 or w.k % 64 != 0) return false;
++    /// A prompt pass's rows (`prompt`) at any count, so a row's bits do not hang on the pass; never a decode window.
++    pub fn eligible(self: *const DenseTma, m: usize, w: qmmf.Weight, x: u64, ldx: usize, ldy: usize, prompt: bool) bool {
++        _ = self;
++        if (!prompt or m == 0 or w.mode != .bf16 or w.n < 128 or w.k == 0 or w.k % 64 != 0) return false;
+         if (w.npad < w.n or w.npad % 128 != 0) return false;
+-        if ((x & 15) != 0 or ldx < w.k or (ldx % 8) != 0 or ldy < w.n) return false;
+-        const bn: usize = if (w.n >= wide_n_min) 256 else 128;
+-        const blocks = ((m + 127) / 128) * ((w.n + bn - 1) / bn);
+-        return 2 * blocks > self.sms;
++        return (x & 15) == 0 and ldx >= w.k and (ldx % 8) == 0 and ldy >= w.n;
+     }
+ 
+     pub fn matmulStrided(
+diff --git a/zig/src/families/flashnext/cuda_batch.zig b/zig/src/families/flashnext/cuda_batch.zig
+index bb3d9c950..e1e66d51f 100644
+--- a/zig/src/families/flashnext/cuda_batch.zig
++++ b/zig/src/families/flashnext/cuda_batch.zig
+@@ -126,8 +126,8 @@ pub fn Pass(comptime Tri: type) type {
+ 
+         /// qmm.cu's arithmetic over m rows into out (bf16) or part (fp32 K slices); returns the slices (1 when folded).
+         pub fn lane(self: *Self, x: u64, xs: u64, w: Q4, out: u64, part: u64, m: usize, sk: usize) !usize {
+-            if (try zs.lane(self.k, self.stream, self.s, self.zero_slices, x, w, part, m, sk)) |one| return one;
+-            return tiles.matmul(self.k, self.stream, x, xs, w, out, part, self.s.native_part, m, sk);
++            if (try zs.lane(self.k, self.stream, self.s, self.zero_slices, x, w, part, m, sk, self.hooks.prompt)) |one| return one;
++            return tiles.matmul(self.k, self.stream, x, xs, w, out, part, self.s.native_part, m, sk, self.hooks.prompt);
+         }
+         pub fn sumSlices(self: *Self, part: u64, out: u64, bf16: bool, n: usize, sk: usize) !void {
+             return ops.sumSlices(self.k, self.stream, part, out, bf16, n, sk);
+@@ -255,7 +255,7 @@ pub fn Pass(comptime Tri: type) type {
+                 try self.copy(keep.hist, self.seq.conv[li].ptr, (gdn.taps - 1) * cd * 2);
+             }
+             // every row's conv, norms and gates, the recurrence, then the gated norm: the one-block chain's bits
+-            const fused = self.lanes.len == 0 and (n >= 64 or marks.inPass(self)) and self.k.forms.gdn_fused;
++            const fused = self.lanes.len == 0 and (n >= 64 or (self.k.forms.gdn_wy and self.hooks.prompt) or marks.inPass(self)) and self.k.forms.gdn_fused;
+             const cuts = try marks.cuts(self, li, fused);
+             if (fused and keep.log != 0) return error.UnexpectedTensor;
+             if (fused) {
+@@ -399,7 +399,7 @@ pub fn Pass(comptime Tri: type) type {
+             const pg = self.seq.pg;
+             const nb = scoreStride(self.seq.cap);
+             // prompt rows: selections for up to fused_rows rows, then one fused launch (chunks merged in the program)
+-            const fused = n > att_rows and self.tri.fusedAttentionOwned();
++            const fused = (n > att_rows or (self.hooks.prompt and self.tri.splitKv())) and self.tri.fusedAttentionOwned();
+             const group: usize = if (fused) parts.fused_rows else att_rows;
+             var g0: usize = 0;
+             while (g0 < n) : (g0 += group) {
+@@ -413,7 +413,7 @@ pub fn Pass(comptime Tri: type) type {
+                     const iq = at.iq + r0 * index_heads * index_dim * 2;
+                     const sel = r0 - g0; // this block's rows in the selection buffers
+                     // rows past `top` complete blocks score theirs; _scores leaves the rest, so skip it when none is
+-                    if (ends / ratio > top) try self.tri.qsaScores(iq, pooled, pos, self.seq.scores, nb, m, @min(nb, cdiv(ends, ratio)), pg);
++                    if (ends / ratio > top) try self.tri.qsaScores(iq, pooled, pos, self.seq.scores, nb, m, @min(nb, cdiv(ends, ratio)), pg, self.hooks.prompt);
+                     var a: cuda.Args = .{};
+                     a.add(self.seq.scores);
+                     a.add(pos);
+diff --git a/zig/src/families/flashnext/cuda_batch_hc.zig b/zig/src/families/flashnext/cuda_batch_hc.zig
+index 7bfcf93c9..a6815ee87 100644
+--- a/zig/src/families/flashnext/cuda_batch_hc.zig
++++ b/zig/src/families/flashnext/cuda_batch_hc.zig
+@@ -57,10 +57,10 @@ pub fn readoutNative(pass: anytype, hc_w: wt.HcW, r0: usize, n: usize) !void {
+     const down = hc_w.down.native orelse return error.UnexpectedTensor;
+     const up = hc_w.up.native orelse return error.UnexpectedTensor;
+     if (n * hc_w.n_down * 4 > s.hc_part_bytes) return error.UnexpectedTensor; // one slice within hc_part (hcPartRows)
+-    try pass.k.nativeMatmul(pass.stream, norm, wide, n, down, s.hc_part, s.native_part, .f32);
++    try pass.k.nativeMatmul(pass.stream, norm, wide, n, down, s.hc_part, s.native_part, .f32, pass.hooks.prompt);
+     const inj_ptr = if (hc_w.has_inj == 1) inj else act;
+     try pass.tri.hcReduceAct(s.hc_part, act, xs_act, inj_ptr, 1, n, streams, low, hc_w.n_down, hc_w.has_inj);
+-    try pass.k.nativeMatmul(pass.stream, act, low, n, up, s.hc_up, s.native_part, .bf16);
++    try pass.k.nativeMatmul(pass.stream, act, low, n, up, s.hc_up, s.native_part, .bf16, pass.hooks.prompt);
+     try pass.tri.hcDenseMix(s.hc_up, norm, s.mixed + r0 * dims * 2, s.xsm + r0 * (dims / 32) * 4, n, dims, streams);
+ }
+ 
+diff --git a/zig/src/families/flashnext/cuda_batch_kernels.zig b/zig/src/families/flashnext/cuda_batch_kernels.zig
+index 63c52ac03..f522af13f 100644
+--- a/zig/src/families/flashnext/cuda_batch_kernels.zig
++++ b/zig/src/families/flashnext/cuda_batch_kernels.zig
+@@ -265,9 +265,9 @@ pub const Kernels = struct {
+         return k;
+     }
+ 
+-    /// A native projection over m rows on the lane (its 128-row tile for BF16 from qmmf.prompt_rows rows).
+-    pub fn nativeMatmul(k: *const Kernels, s: cuda.Stream, x: u64, ldx: usize, m: usize, w: cuda.qmmf.Weight, y: u64, part: u64, out: cuda.qmmf.Out) !void {
+-        if (k.dense_tma) |*dt| if (dt.eligible(m, w, x, ldx, w.n)) return dt.matmulStrided(s, x, ldx, m, w, y, out, w.n);
++    /// A native projection over m rows on the lane; `prompt` rows take TF_FLASHNEXT_DENSE_TMA at any count.
++    pub fn nativeMatmul(k: *const Kernels, s: cuda.Stream, x: u64, ldx: usize, m: usize, w: cuda.qmmf.Weight, y: u64, part: u64, out: cuda.qmmf.Out, prompt: bool) !void {
++        if (k.dense_tma) |*dt| if (dt.eligible(m, w, x, ldx, w.n, prompt)) return dt.matmulStrided(s, x, ldx, m, w, y, out, w.n);
+         return k.native_lane.matmulOut(s, x, ldx, m, w, y, out, part);
+     }
+ 
+diff --git a/zig/src/families/flashnext/cuda_batch_side.zig b/zig/src/families/flashnext/cuda_batch_side.zig
+index 482dde252..a7b172778 100644
+--- a/zig/src/families/flashnext/cuda_batch_side.zig
++++ b/zig/src/families/flashnext/cuda_batch_side.zig
+@@ -36,8 +36,8 @@ pub const Side = struct {
+ pub fn run(pass: anytype, st: cuda.Stream, native: anytype, n: usize) !void {
+     const s = pass.s;
+     const glue = pass.tri.own orelse return error.NativeGlueRequired;
+-    try pass.k.nativeMatmul(st, s.mixed, dims, n, native.shared[0].native.?, s.shared_gate, s.native_part, .bf16);
+-    try pass.k.nativeMatmul(st, s.mixed, dims, n, native.shared[1].native.?, s.shared_up, s.native_part, .bf16);
++    try pass.k.nativeMatmul(st, s.mixed, dims, n, native.shared[0].native.?, s.shared_gate, s.native_part, .bf16, pass.hooks.prompt);
++    try pass.k.nativeMatmul(st, s.mixed, dims, n, native.shared[1].native.?, s.shared_up, s.native_part, .bf16, pass.hooks.prompt);
+     try glue.sharedSwiGLU(st, s.shared_gate, s.shared_up, s.shared_act, n, native.shared_width);
+     try down(pass, st, s.shared_act, native, n);
+ }
+@@ -49,18 +49,18 @@ pub fn down(pass: anytype, st: cuda.Stream, input: u64, native: anytype, n: usiz
+     const strided = w.n == dims and cuda.qmmf_shared.eligible(pass.k.native_lane, n, w, native.shared_width, s.slots * dims);
+     // TF_FLASHNEXT_HC_SLOT16: y holds the routed rows in bf16, the shared rows stay in shared_out [n, dims]
+     if (@import("cuda_moe_slot16.zig").on(pass)) {
+-        if (pass.k.dense_tma) |*dt| if (dt.eligible(n, w, input, native.shared_width, dims))
++        if (pass.k.dense_tma) |*dt| if (dt.eligible(n, w, input, native.shared_width, dims, pass.hooks.prompt))
+             return dt.matmulStrided(st, input, native.shared_width, n, w, s.shared_out, .f32, dims);
+         if (strided) return pass.k.native_lane.matmulF32Strided(st, input, native.shared_width, n, w, s.shared_out, dims);
+-        return pass.k.nativeMatmul(st, input, native.shared_width, n, w, s.shared_out, s.native_part, .f32);
++        return pass.k.nativeMatmul(st, input, native.shared_width, n, w, s.shared_out, s.native_part, .f32, pass.hooks.prompt);
+     }
+     if (strided) {
+-        if (pass.k.dense_tma) |*dt| if (dt.eligible(n, w, input, native.shared_width, s.slots * dims))
++        if (pass.k.dense_tma) |*dt| if (dt.eligible(n, w, input, native.shared_width, s.slots * dims, pass.hooks.prompt))
+             return dt.matmulStrided(st, input, native.shared_width, n, w, s.y + (s.slots - 1) * dims * 4, .f32, s.slots * dims);
+         return pass.k.native_lane.matmulF32Strided(st, input, native.shared_width, n, w, s.y + (s.slots - 1) * dims * 4, s.slots * dims);
+     }
+     const glue = pass.tri.own orelse return error.NativeGlueRequired;
+-    try pass.k.nativeMatmul(st, input, native.shared_width, n, w, s.shared_out, s.native_part, .f32);
++    try pass.k.nativeMatmul(st, input, native.shared_width, n, w, s.shared_out, s.native_part, .f32, pass.hooks.prompt);
+     try glue.sharedScatter(st, s.shared_out, s.y, n, dims, s.slots);
+ }
+ 
+diff --git a/zig/src/families/flashnext/cuda_ck_experts.zig b/zig/src/families/flashnext/cuda_ck_experts.zig
+index 05d790317..fbdf06da8 100644
+--- a/zig/src/families/flashnext/cuda_ck_experts.zig
++++ b/zig/src/families/flashnext/cuda_ck_experts.zig
+@@ -145,7 +145,8 @@ pub fn runOut(self: anytype, owned: *const routed.Owned, f: *const Factors, pick
+     const k = &(self.k.ck orelse return error.PrecisionNotBuilt);
+     const l = view(owned, f);
+     const prompt = n >= ck.prompt_tokens;
+-    if (prompt and self.k.moe_fp4 != null) {
++    // TF_FLASHNEXT_MOE_FP4's bits differ from the ck tiles', so a prompt pass takes it at any row count, decode never
++    if (self.hooks.prompt and self.k.moe_fp4 != null) {
+         const fp4 = &self.k.moe_fp4.?;
+         const items = cuda.grouped.maxItems(pairs, owned.count + 1, cuda.moe_fp4.tile_m);
+         const scratch = cuda.moe_fp4.Scratch.layout(items, owned.width, n, wt.dims, owned.count);
+diff --git a/zig/src/families/flashnext/cuda_glue.zig b/zig/src/families/flashnext/cuda_glue.zig
+index 643cb390c..7239d1dde 100644
+--- a/zig/src/families/flashnext/cuda_glue.zig
++++ b/zig/src/families/flashnext/cuda_glue.zig
+@@ -321,7 +321,8 @@ pub const Glue = struct {
+         try go(f, s, .{ rows / wt.index_ratio + 2, 1, 1 }, wt.index_dim, 0, &a);
+     }
+ 
+-    pub fn qsaScores(g: *const Glue, s: cuda.Stream, iq: u64, pooled: u64, pos: u64, sc: u64, nb: usize, rows: usize, blocks: usize, pg: Pg) !void {
++    /// TF_FLASHNEXT_QSA_TC's tiles on prompt rows only (`prompt`), so decode windows keep the lanes' scalar bits.
++    pub fn qsaScores(g: *const Glue, s: cuda.Stream, iq: u64, pooled: u64, pos: u64, sc: u64, nb: usize, rows: usize, blocks: usize, pg: Pg, prompt: bool) !void {
+         if (wt.index_dim != 128 or wt.index_heads > 8) return error.RowShape;
+         var a: cuda.Args = .{};
+         ptrs(&a, &.{ iq, pooled, pos, sc });
+@@ -329,7 +330,7 @@ pub const Glue = struct {
+             // 8 rows and 256 blocks a CTA, every head, fn_qsa_scores' sums in its order (its bits)
+             ints(&a, &.{ nb, wt.index_ratio, wt.index_top, rows });
+             if (pg.pt != 0) a.add(pg);
+-            if (if (pg.pt != 0) g.scores_tc_paged else g.scores_tc) |ftc| {
++            if (if (!prompt) null else if (pg.pt != 0) g.scores_tc_paged else g.scores_tc) |ftc| {
+                 return go(ftc, s, .{ cdiv(rows, 32), cdiv(blocks, 64), 1 }, 256, 0, &a);
+             }
+             const f = if (pg.pt != 0) g.f.scores_paged else g.f.scores_tile;
+diff --git a/zig/src/families/flashnext/cuda_lanes.zig b/zig/src/families/flashnext/cuda_lanes.zig
+index c5f92b0c0..4d5d8e3cf 100644
+--- a/zig/src/families/flashnext/cuda_lanes.zig
++++ b/zig/src/families/flashnext/cuda_lanes.zig
+@@ -34,6 +34,7 @@ pub fn Namespace(comptime Tri: type) type {
+         /// The prompt cache's copies of a stream's state (cuda_snap.zig), called with `Loaded.target`.
+         pub const snap_bytes = snaps.bytes;
+         pub const snap_repeat_min: u32 = 16;
++        pub const snapGrid = @import("cuda_lanes_snap.zig").grid;
+         pub const snap_intermediate = snap.ladder;
+         pub const snap_save = snaps.save;
+         pub const snap_restore = snaps.restore;
+diff --git a/zig/src/families/flashnext/cuda_lanes_snap.zig b/zig/src/families/flashnext/cuda_lanes_snap.zig
+index 1b5809926..b65468d74 100644
+--- a/zig/src/families/flashnext/cuda_lanes_snap.zig
++++ b/zig/src/families/flashnext/cuda_lanes_snap.zig
+@@ -10,6 +10,11 @@ pub fn keepInPass() bool {
+     return @import("sys").environment.read(bool, "TF_FLASHNEXT_KEEP_INPASS", true) catch true;
+ }
+ 
++/// TF_FLASHNEXT_GDN_WY's chunks start every 64 rows of a pass: marks and resumes on that grid keep each pass on it.
++pub fn grid() ?u32 {
++    return if (@import("sys").environment.read(bool, "TF_FLASHNEXT_GDN_WY", false) catch false) 64 else null;
++}
++
+ pub fn Snaps(comptime Cuda: type) type {
+     return struct {
+         /// The n-gram history (the last two tokens) at position `to` of a pass from `from` that began at `old`.
+diff --git a/zig/src/families/flashnext/cuda_launch.zig b/zig/src/families/flashnext/cuda_launch.zig
+index eaf982039..bac363c05 100644
+--- a/zig/src/families/flashnext/cuda_launch.zig
++++ b/zig/src/families/flashnext/cuda_launch.zig
+@@ -126,6 +126,12 @@ pub const Tri = struct {
+         return t.glue("_chunks") != null and t.glue("_merge") != null;
+     }
+ 
++    /// TF_FLASHNEXT_ATTN_SPLITKV loaded: attnFused runs fn_attn_splitkv.
++    pub fn splitKv(t: Tri) bool {
++        const g = t.own orelse return false;
++        return g.splitkv != null;
++    }
++
+     /// glue.embed: ids (R,) int32 into (R, copies * dims) bf16, MLX 4-bit group 32.
+     pub fn embed(t: Tri, ids: u64, weight: u64, scales: u64, biases: u64, out: u64, dims: usize, copies: usize, rows: usize) !void {
+         if (t.glue("_embed")) |g| return g.embed(t.s, ids, weight, scales, biases, out, dims, copies, rows);
+@@ -256,8 +262,8 @@ pub const Tri = struct {
+     }
+ 
+     /// attention._scores: rows' complete blocks scored; `nb` is the row stride (a multiple of 16), `blocks` the grid.
+-    pub fn qsaScores(t: Tri, iq: u64, pooled: u64, pos: u64, sc: u64, nb: usize, rows: usize, blocks: usize, pg: Pg) !void {
+-        if (t.glue("_scores")) |g| return g.qsaScores(t.s, iq, pooled, pos, sc, nb, rows, blocks, pg);
++    pub fn qsaScores(t: Tri, iq: u64, pooled: u64, pos: u64, sc: u64, nb: usize, rows: usize, blocks: usize, pg: Pg, prompt_rows: bool) !void {
++        if (t.glue("_scores")) |g| return g.qsaScores(t.s, iq, pooled, pos, sc, nb, rows, blocks, pg, prompt_rows);
+         if (pg.pt != 0) return error.PagedCapturedGlue;
+         try t.run("_scores", .{ u(rows), cdiv(blocks, 64), 1 }, &.{
+             p("IQ", "*bf16", iq),
+@@ -558,7 +564,7 @@ test "a paged launch never reaches a captured entry" {
+     const pg: Pg = .{ .pt = 64, .ps = 1, .ptok = 32 };
+     try std.testing.expectError(error.PagedCapturedGlue, t.attnPrep(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1e-6, 1, 0, .full, pg));
+     try std.testing.expectError(error.PagedCapturedGlue, t.qsaPool(0, 0, 0, 0, 0, 1e-6, 1, pg));
+-    try std.testing.expectError(error.PagedCapturedGlue, t.qsaScores(0, 0, 0, 0, 16, 1, 1, pg));
++    try std.testing.expectError(error.PagedCapturedGlue, t.qsaScores(0, 0, 0, 0, 16, 1, 1, pg, false));
+     try std.testing.expectError(error.PagedCapturedGlue, t.attnChunks(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, .full, 1, true, pg));
+     try std.testing.expectError(error.NoGlue, t.attnFused(0, 0, 0, 0, 0, 0, 0, 0, 1, .full, pg));
+ }
+diff --git a/zig/src/families/flashnext/cuda_moe_slot16.zig b/zig/src/families/flashnext/cuda_moe_slot16.zig
+index 4e7476c27..115556cbb 100644
+--- a/zig/src/families/flashnext/cuda_moe_slot16.zig
++++ b/zig/src/families/flashnext/cuda_moe_slot16.zig
+@@ -22,7 +22,7 @@ pub fn eligible(pass: anytype, native: anytype, n: usize) bool {
+     const owned = &native.experts;
+     if (owned.format != .nvfp4) return false;
+     if (owned.ck != null) {
+-        if (pass.k.moe_fp4 == null or n < cuda.ck.prompt_tokens) return false;
++        if (pass.k.moe_fp4 == null or !pass.hooks.prompt) return false; // the FP4 path's passes (cuda_ck_experts)
+         const pairs = n * pass.s.slots;
+         const items = cuda.grouped.maxItems(pairs, owned.count + 1, cuda.moe_fp4.tile_m);
+         const need = cuda.moe_fp4.Scratch.layout(items, owned.width, n, dims, owned.count).total_bytes;
+diff --git a/zig/src/families/flashnext/cuda_mtp_prefill_test.zig b/zig/src/families/flashnext/cuda_mtp_prefill_test.zig
+index 27f96f315..b38ffd6e9 100644
+--- a/zig/src/families/flashnext/cuda_mtp_prefill_test.zig
++++ b/zig/src/families/flashnext/cuda_mtp_prefill_test.zig
+@@ -22,6 +22,9 @@ const CacheTri = struct {
+     pub fn fusedAttentionOwned(_: @This()) bool {
+         return false;
+     }
++    pub fn splitKv(_: @This()) bool {
++        return false;
++    }
+ 
+     pub fn attnPrep(_: @This(), _: anytype, _: anytype, _: anytype, _: anytype, _: anytype, _: anytype, q: u64, kc: u64, vc: u64, iq: u64, ikc: u64, _: anytype, _: anytype, _: anytype, n: usize, _: anytype, _: anytype, _: anytype) !void {
+         fill(q, n * 4, 0x11);
+@@ -35,7 +38,7 @@ const CacheTri = struct {
+         fill(pooled, n * 8, 0x66);
+     }
+ 
+-    pub fn qsaScores(_: @This(), _: anytype, _: anytype, _: anytype, _: anytype, _: anytype, _: anytype, _: anytype, _: anytype) !void {}
++    pub fn qsaScores(_: @This(), _: anytype, _: anytype, _: anytype, _: anytype, _: anytype, _: anytype, _: anytype, _: anytype, _: bool) !void {}
+     pub fn attnChunks(_: @This(), _: anytype, _: anytype, _: anytype, _: anytype, _: anytype, _: anytype, _: anytype, _: anytype, _: anytype, _: anytype, _: anytype, _: anytype, _: anytype, _: anytype, _: anytype) !void {}
+ 
+     pub fn attnMerge(_: @This(), _: anytype, _: anytype, _: anytype, _: anytype, ao: u64, _: anytype, _: anytype, _: anytype, _: anytype, _: anytype) !void {
+diff --git a/zig/src/families/flashnext/cuda_paging_batch_test.zig b/zig/src/families/flashnext/cuda_paging_batch_test.zig
+index 50ecdf7b7..f2ef86c5b 100644
+--- a/zig/src/families/flashnext/cuda_paging_batch_test.zig
++++ b/zig/src/families/flashnext/cuda_paging_batch_test.zig
+@@ -45,13 +45,16 @@ const Fake = struct {
+     pub fn fusedAttentionOwned(_: @This()) bool {
+         return C.tri().fusedAttentionOwned();
+     }
++    pub fn splitKv(_: @This()) bool {
++        return C.tri().splitKv();
++    }
+     pub fn attnPrep(_: @This(), _: anytype, _: anytype, _: anytype, _: anytype, _: anytype, _: anytype, _: anytype, _: anytype, _: anytype, _: anytype, _: anytype, _: anytype, _: anytype, _: anytype, _: anytype, _: anytype, _: anytype, pg: flash.Pg) !void {
+         try std.testing.expectEqual(C.expected_pg, pg);
+     }
+     pub fn qsaPool(_: @This(), _: anytype, _: anytype, _: anytype, _: anytype, _: anytype, _: anytype, _: anytype, pg: flash.Pg) !void {
+         try std.testing.expectEqual(C.expected_pg, pg);
+     }
+-    pub fn qsaScores(_: @This(), _: anytype, _: anytype, _: anytype, _: anytype, _: anytype, _: anytype, _: anytype, pg: flash.Pg) !void {
++    pub fn qsaScores(_: @This(), _: anytype, _: anytype, _: anytype, _: anytype, _: anytype, _: anytype, _: anytype, pg: flash.Pg, _: bool) !void {
+         try std.testing.expectEqual(C.expected_pg, pg);
+     }
+     pub fn attnGate(_: @This(), _: anytype, _: anytype, _: anytype, _: anytype, _: anytype, _: anytype, _: anytype, _: anytype) !void {}
+diff --git a/zig/src/families/flashnext/cuda_paging_launch_test.zig b/zig/src/families/flashnext/cuda_paging_launch_test.zig
+index c9bc52bb9..9fef72a41 100644
+--- a/zig/src/families/flashnext/cuda_paging_launch_test.zig
++++ b/zig/src/families/flashnext/cuda_paging_launch_test.zig
+@@ -53,7 +53,7 @@ test "paged launches: prep, pool, tiled QSA, ahead, one-buffer and fused select
+         Capture.pages = @splat(.{});
+         try g.attnPrep(stream, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 1e-6, 1, .full, pg);
+         try g.qsaPool(stream, 1, 2, 3, 4, 5, 1e-6, 1, pg);
+-        try g.qsaScores(stream, 1, 2, 3, 4, 1024, 1, 600, pg);
++        try g.qsaScores(stream, 1, 2, 3, 4, 1024, 1, 600, pg, false);
+         try g.attnChunks(stream, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 16, .full, 5, true, pg);
+         try g.attnChunks(stream, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 17, .full, 5, true, pg);
+         try g.attnFused(stream, 1, 2, 3, 4, 5, 6, 7, 8, 300, .full, pg);
+diff --git a/zig/src/families/flashnext/cuda_split_lane_test.zig b/zig/src/families/flashnext/cuda_split_lane_test.zig
+index ceba659bf..5c879187c 100644
+--- a/zig/src/families/flashnext/cuda_split_lane_test.zig
++++ b/zig/src/families/flashnext/cuda_split_lane_test.zig
+@@ -273,6 +273,7 @@ test "shared expert composition keeps whole direct slots and split full-K output
+         m: parts.Model,
+         stream: cuda.Stream,
+         tri: struct { own: ?*SharedGlue },
++        hooks: struct { prompt: bool } = .{ .prompt = true },
+     };
+     // the lane's 128-row tile loaded (from qmmf.prompt_rows rows): the whole down still goes direct at 512 rows
+     r.k.native_lane.prompt = @splat(@splat(cuda.Function{ .d = &r.d, .handle = @ptrFromInt(prompt_id) }));
+diff --git a/zig/src/families/flashnext/cuda_tiles.zig b/zig/src/families/flashnext/cuda_tiles.zig
+index 3e2a14646..da611b0f1 100644
+--- a/zig/src/families/flashnext/cuda_tiles.zig
++++ b/zig/src/families/flashnext/cuda_tiles.zig
+@@ -35,14 +35,14 @@ fn sweepOf(m: usize, bm: usize, k: usize) usize {
+ }
+ 
+ /// x [m, k] times w: the native lane, the 16-row lane tile, or from 64 rows the prompt tile (folded with K slices).
+-pub fn matmul(k: *const Kernels, stream: cuda.Stream, x: u64, xs: u64, w: Q4, out: u64, part: u64, native_part: u64, m: usize, sk: usize) !usize {
++pub fn matmul(k: *const Kernels, stream: cuda.Stream, x: u64, xs: u64, w: Q4, out: u64, part: u64, native_part: u64, m: usize, sk: usize, prompt: bool) !usize {
+     if (w.native) |native| {
+         if (sk == 1) {
+-            try k.nativeMatmul(stream, x, w.k, m, native, out, native_part, .bf16);
++            try k.nativeMatmul(stream, x, w.k, m, native, out, native_part, .bf16, prompt);
+             return 1;
+         }
+         // the native lane has reduced its own slices: that slice and one zero slice give the old sums' bits (-0 to +0)
+-        try k.nativeMatmul(stream, x, w.k, m, native, part, native_part, .f32);
++        try k.nativeMatmul(stream, x, w.k, m, native, part, native_part, .f32, prompt);
+         const bytes = m * w.n * 4;
+         try stream.d.check(stream.d.api.cuMemsetD8Async(part + bytes, 0, bytes, stream.handle), "cuMemsetD8Async");
+         return 2;
+diff --git a/zig/src/families/flashnext/cuda_zero_slice.zig b/zig/src/families/flashnext/cuda_zero_slice.zig
+index 17e91dc66..128ffa470 100644
+--- a/zig/src/families/flashnext/cuda_zero_slice.zig
++++ b/zig/src/families/flashnext/cuda_zero_slice.zig
+@@ -11,12 +11,12 @@ pub fn spends(native: bool, sk: usize, m: usize, n: usize, cap: usize) bool {
+ }
+ 
+ /// Pass.lane into s.part: spends the zero slice as it must; `zero` and native: one slice, no clears (1), else null.
+-pub fn lane(k: *const parts.Kernels, stream: cuda.Stream, s: *parts.Scratch, zero: bool, x: u64, w: wt.Q4, part: u64, m: usize, sk: usize) !?usize {
++pub fn lane(k: *const parts.Kernels, stream: cuda.Stream, s: *parts.Scratch, zero: bool, x: u64, w: wt.Q4, part: u64, m: usize, sk: usize, prompt: bool) !?usize {
+     if (part != s.part) return null;
+     if (spends(w.native != null, sk, m, w.n, s.cap)) s.part_zero = false;
+     const native = w.native orelse return null;
+     if (!zero or sk == 1) return null;
+-    try k.nativeMatmul(stream, x, w.k, m, native, part, s.native_part, .f32);
++    try k.nativeMatmul(stream, x, w.k, m, native, part, s.native_part, .f32, prompt);
+     return 1;
+ }
+ 
+diff --git a/zig/src/native/cuda_snaps.zig b/zig/src/native/cuda_snaps.zig
+index 7e8382f68..ff66e85a5 100644
+--- a/zig/src/native/cuda_snaps.zig
++++ b/zig/src/native/cuda_snaps.zig
+@@ -18,6 +18,10 @@ pub fn cacheRules(comptime F: type) api.prompt_cache.Rules {
+         rules.planned = true;
+         rules.grid = F.snap_grid;
+     }
++    if (@hasDecl(F, "snapGrid")) if (F.snapGrid()) |g| { // a grid only some of the family's switches need
++        rules.planned = true;
++        rules.grid = g;
++    };
+     return rules;
+ }
+ 
+diff --git a/zig/tests/cuda/contract_fn_attn_lanes.zig b/zig/tests/cuda/contract_fn_attn_lanes.zig
+index 86f7761bf..fa306f39c 100644
+--- a/zig/tests/cuda/contract_fn_attn_lanes.zig
++++ b/zig/tests/cuda/contract_fn_attn_lanes.zig
+@@ -163,7 +163,7 @@ fn launch(gpu: check.Gpu, s: cuda.Stream, k: Fns, f: Fixture, way: Way, a: std.m
+             const ends = l.len + l.rows;
+             try k.g.attnPrep(s, proj + at, pos, qw, kw, iw, inv, qr, cs[0], cs[1], iqr, cs[2], eps, l.rows, .full, .{});
+             try k.g.qsaPool(s, cs[2], cs[3], pos, ikw, inv, eps, l.rows, .{});
+-            if (ends / ratio > top) try k.g.qsaScores(s, iqr, cs[3], pos, scr, nb, l.rows, @min(nb, cdiv(ends, ratio)), .{});
++            if (ends / ratio > top) try k.g.qsaScores(s, iqr, cs[3], pos, scr, nb, l.rows, @min(nb, cdiv(ends, ratio)), .{}, true);
+             var args: cuda.Args = .{};
+             inline for (.{ scr, pos, ids + row0 * idw * 4, nk + row0 * 4, spr + row0 * 4, cint(nb), cint(idw), cint(top), cint(ratio) }) |x| args.add(x);
+             try cuda.launch.launch(k.select, .{ .grid = .{ .x = @intCast(l.rows) }, .block = .{ .x = 1024 } }, s, &args);
+diff --git a/zig/tests/cuda/contract_fn_pages.zig b/zig/tests/cuda/contract_fn_pages.zig
+index d3056e417..0249542b1 100644
+--- a/zig/tests/cuda/contract_fn_pages.zig
++++ b/zig/tests/cuda/contract_fn_pages.zig
+@@ -245,7 +245,7 @@ fn pass(g: *const flash.Glue, s: cuda.Stream, select: cuda.Function, pos0: usize
+             const ends = pos0 + r0 + m;
+             const pos = b.pos + (r0 / att_rows) * 16;
+             const sel = r0 - g0;
+-            if (ends / ratio > top) try g.qsaScores(s, b.iq + r0 * index_heads * index_dim * 2, b.pooled, pos, b.sc, nb, m, @min(nb, cdiv(ends, ratio)), pg);
++            if (ends / ratio > top) try g.qsaScores(s, b.iq + r0 * index_heads * index_dim * 2, b.pooled, pos, b.sc, nb, m, @min(nb, cdiv(ends, ratio)), pg, true);
+             var a: cuda.Args = .{};
+             inline for (.{ b.sc, pos, b.ids + sel * idw * 4, b.nk + sel * 4, b.spr + sel * 4, cint(nb), cint(idw), cint(top), cint(ratio) }) |x| a.add(x);
+             try cuda.launch.launch(select, .{ .grid = .{ .x = @intCast(m) }, .block = .{ .x = 1024 } }, s, &a);
+diff --git a/zig/tests/cuda/contract_fn_pages_sums.zig b/zig/tests/cuda/contract_fn_pages_sums.zig
+index e7be09239..0b507ad61 100644
+--- a/zig/tests/cuda/contract_fn_pages_sums.zig
++++ b/zig/tests/cuda/contract_fn_pages_sums.zig
+@@ -234,7 +234,7 @@ const Runner = struct {
+         const ikc = kc + 2 * ptok * kh * hd * 2;
+         const pooled = ikc + ptok * di * 2;
+         if (self.mode == .scores) {
+-            try self.glue.qsaScores(self.rig.s, p[1], pooled, p[0], p[8], blocks, self.rows, blocks, self.pg);
++            try self.glue.qsaScores(self.rig.s, p[1], pooled, p[0], p[8], blocks, self.rows, blocks, self.pg, true);
+         } else if (self.isAttention()) {
+             if (self.mode == .fused) {
+                 try self.glue.attnFused(self.rig.s, p[1], kc, vc, p[0], p[8], p[2], p[3], p[4], self.rows, .full, self.pg);
+diff --git a/zig/tests/cuda/flashnext_attn_tests.zig b/zig/tests/cuda/flashnext_attn_tests.zig
+index c2f783ce4..d9b47c73b 100644
+--- a/zig/tests/cuda/flashnext_attn_tests.zig
++++ b/zig/tests/cuda/flashnext_attn_tests.zig
+@@ -171,7 +171,7 @@ fn indexer(r: *Rig, g: *const flash.Glue) !void {
+     var scs: [2]u64 = undefined;
+     for ([_]usize{ 1, rows }, 0..) |m, c| {
+         scs[c] = try r.out(m * nb * 4);
+-        try g.qsaScores(r.s, diq, dkeys, dpos, scs[c], nb, m, (pos0 + rows) / 4, .{});
++        try g.qsaScores(r.s, diq, dkeys, dpos, scs[c], nb, m, (pos0 + rows) / 4, .{}, true);
+     }
+     const sc = try r.back(f32, scs[1], rows * nb);
+     for (0..rows) |row| {
+diff --git a/zig/tests/cuda/flashnext_tp_heads_tests.zig b/zig/tests/cuda/flashnext_tp_heads_tests.zig
+index 6aefe0505..99614f1e2 100644
+--- a/zig/tests/cuda/flashnext_tp_heads_tests.zig
++++ b/zig/tests/cuda/flashnext_tp_heads_tests.zig
+@@ -45,7 +45,7 @@ const Ctx = struct {
+     /// One native call as the pass makes it (lane, or prompt tile from prompt_rows rows), bf16 or fp32, in 0xff bytes.
+     fn lane(c: *Ctx, comptime T: type, x: u64, m: usize, w: Weight) ![]T {
+         const dst = try c.r.out(m * w.n * @sizeOf(T));
+-        try c.k.nativeMatmul(c.r.s, x, w.k, m, w, dst, c.part.ptr, if (T == f32) .f32 else .bf16);
++        try c.k.nativeMatmul(c.r.s, x, w.k, m, w, dst, c.part.ptr, if (T == f32) .f32 else .bf16, false);
+         return c.r.back(T, dst, m * w.n);
+     }
+ 
+-- 
+2.43.0
+
