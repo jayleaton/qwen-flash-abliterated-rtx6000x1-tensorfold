@@ -52,7 +52,7 @@ testkit = ">=0.1,<1"
 [engine.cuda]
 repo = "https://github.com/ashhart/TensorFold.git"
 rev = "1a3a10d9194c58decd228ce3084f1ccae885a26a"  # upstream main, 2026-11-26
-tree = "dc4d0a02cad0d798efec429c8a869b97be66bcdc"
+tree = "2f4d682d075f9c9836fe72ba3b1b24e6373297af"
 series = ["patches/loader", "patches/tp1:0011", "patches/re-pin", "patches/disk", "patches/dynkv", "patches/precision", "patches/moe-rt4", "patches/hc-slot16", "patches/gdn-wy", "patches/moe-fp4", "patches/qsa-tc", "patches/dense-tma", "patches/attn-splitkv", "patches/gdn-v2", "patches/gdn-v3", "patches/parity"]
 
 # vars are defaults that the environment overrides (NVCC=... GPU=... recipe prepare).
