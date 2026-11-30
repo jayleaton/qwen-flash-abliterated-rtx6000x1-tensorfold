@@ -339,6 +339,54 @@ sm_120 (v3 within relative L2 0.03 of `fn_gdn_fused`, five runs byte-identical);
 records match nvcc on all five SMs. Eval gate on the 6000 against `default`: `moe-fp4` MMLU 83.5 (-1.5), HumanEval
 80.0 (-2.5); `fast` MMLU 85.0 (+0.0), HumanEval 82.5 (+0.0).
 
+## Prompt-cache parity
+
+A soak of `moe-fp4` with the 8 GiB prompt cache on found that a resumed prompt did not always give the fresh prompt's
+tokens. The bounded levers ran only above row thresholds (`DENSE_TMA` from 512 rows, `MOE_FP4` and `HC_SLOT16` from
+128, `ATTN_SPLITKV` above 256, `GDN_WY` from 64 or at a mark), so a resumed pass, which is shorter, cut the same rows
+onto other kernels. `patches/parity` makes a row's bits independent of the pass that holds it:
+
+- every bounded lever runs on every prompt pass at any row count and never in a decode or verify window;
+- with `GDN_WY` the prompt cache marks and resumes on a 64-row grid, the WY chunk grid, and a repeated prompt keeps
+  a state at that grid's last start (an 8K repeat resumes at 8128);
+- the hyper-connection read-out's down projection stays off `DENSE_TMA`: the read-out takes fused tiles from 768
+  rows and decode tiles for a few rows, which keep the native lane's bits, and `DENSE_TMA`'s do not.
+
+The check: 7 three-turn greedy chats (odd ones behind a 4.3K-token prefix) on a cache-off server, then twice on a
+cache-on server, plus `bench_cache --require-cold --repeats 2 --streams 2` with the cache on. On one RTX PRO 6000
+(600 W, `--precision checkpoint --context 65536 --parallel 4`), `moe-fp4`:
+
+| build | resumed chats equal to fresh | bench_cache with the cache on |
+| --- | --- | --- |
+| main | 25/42 | not qualified (an 8191-token resume gives other tokens) |
+| main + `patches/parity` | **42/42** | qualified (resumes at 8128) |
+
+A GB10 gives the same: 42/42 and qualified. Every ABBA cold cell now runs this `bench_cache` check on the arm's own
+prompt cache (testkit 0.4.3).
+
+Cost, measured on the same 6000 (A B B A, a fresh server a cell, cache off, tok/s), main against main + parity:
+
+| arm | cold 8K | cold 32K |
+| --- | --- | --- |
+| `moe-fp4` | 13,407.3 and 13,331.1 | 13,404.3 and 13,285.7 |
+| `moe-fp4` + parity | 13,330.8 and 13,345.9: -0.2% | 13,314.3 and 13,211.0: -0.6% |
+| `fast` | 11,414.3 and 11,403.6 | 11,365.4 and 11,279.2 |
+| `fast` + parity | 11,375.7 and 11,386.8: -0.2% | 11,249.2 and 11,272.4: -0.5% |
+| vLLM 0.34.0 | 11,873.6 | 11,120.1 |
+
+`moe-fp4` stays ahead of vLLM in the same session by 12.3% (8K) and 19.3% (32K). This card runs about 8% under the
+Colab 6000 the earlier sections measured, main included. On a GB10, `moe-fp4` cold 8K 3,111 and 32K 3,055 against
+main's 3,114 and 3,063 (-0.1%, -0.3%). Unset, `optimised` gives main's cold rows on both builds (8K `16307318fc93`,
+32K `15ff5ab0b668`). Since short prompts now take the levers too, `moe-fp4` no longer reproduces `w4a4`'s decode
+hashes, nor `fast` `default`'s: each has its own row in `gates/hashes.json`, the same with the cache off and on, and
+16 concurrent copies agree. Eval gate against `default`: on the 6000 `moe-fp4` MMLU 83.0 (-2.0), HumanEval 82.5 (+0.0), `fast` MMLU 85.0
+(+0.0), HumanEval 82.5 (+0.0); on a GB10 `moe-fp4` MMLU 83.5 (-1.5), HumanEval 82.5 (+0.0).
+
+The soak's two cold 8K probes at a third of their speed ran beside prompt passes their clients had left (a 9,389-token
+chat and a dropped one, `client-left` after 8.8 s): the soak waited for its clients, not for the server. On the 6000,
+cold 8K alone, beside a short chat and beside a dropped client gives 13,199, 13,099 and 13,276 tok/s. testkit 0.4.4's
+probes wait until the server's `/v1/load` is idle.
+
 ## The `moe-fp4` profile
 
 `TF_FLASHNEXT_MOE_FP4` (`patches/moe-fp4`) replaces the `--precision checkpoint` prompt routed experts with SM120/SM121
@@ -396,8 +444,8 @@ limits exact; all 6 `ck swiglu` kernels pass unchanged). Not yet measured on a 6
 
 ## Gates
 
-`gates/hashes.json` holds the shipped pack's token hashes on one 6000 and the cold 8K row the bench's `cold.*`
-cell needs; `gates/spark.hashes.json` holds the same prompts' hashes on a GB10 (equal), and
+`gates/hashes.json` holds the shipped pack's token hashes on one 6000 (`*`, and the `w4a4`, `fast` and `moe-fp4`
+rows) and the cold 8K row the bench's `cold.*` cell needs; `gates/spark.hashes.json` holds the same prompts' hashes on a GB10 (equal), and
 `gates/control.hashes.json` the earlier reference on the control pack, which this pin reproduces.
 `gates/conformance.json` is the conformance profile upstream's `tools/conformance.py` runs against the served
 window. The refusal and quality side has its own harness in [`eval/`](eval/README.md): deterministic suites scored

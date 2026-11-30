@@ -1,0 +1,119 @@
+From 67557f1dbef87b45ac9c906d7510924c0bf349c8 Mon Sep 17 00:00:00 2001
+From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 13:17:40 +0700
+Subject: [PATCH 2/3] prompt cache: a planned family keeps a repeated prompt at
+ its last chunk start
+
+A family that plans its grid (Flash Next under TF_FLASHNEXT_GDN_WY) kept no repeat mark, so a repeated
+raw prompt resumed at 0. The mark loop already snaps planned marks to a chunk start, so the repeat mark
+adds no cut there.
+---
+ zig/src/core/prompt_cache.zig             |  2 +-
+ zig/src/core/prompt_cache_repeat.zig      | 20 ++++++++++----------
+ zig/src/core/prompt_cache_repeat_test.zig | 19 +++++++++++++++++++
+ zig/src/server/cache_salt_test.zig        |  6 +++---
+ 4 files changed, 33 insertions(+), 14 deletions(-)
+
+diff --git a/zig/src/core/prompt_cache.zig b/zig/src/core/prompt_cache.zig
+index 51b8cc1b6..c25d27333 100644
+--- a/zig/src/core/prompt_cache.zig
++++ b/zig/src/core/prompt_cache.zig
+@@ -466,7 +466,7 @@ pub const Store = struct {
+         defer want.deinit(a);
+         // a warm pass (its history the whole prompt) keeps where a state can be keyed, its lookahead before the end
+         const warm_pass = s.rules.warm != .off and history_len == prompt.len and s.rules.lookahead > 0;
+-        const repeat_at = s.repeat_log.mark(s.rules.repeat_min, prompt, from, s.rules.lookahead, s.rules.planned);
++        const repeat_at = s.repeat_log.mark(s.rules.repeat_min, prompt, from, s.rules.lookahead);
+         const history: u32 = if (warm_pass) @intCast(prompt.len -| s.rules.lookahead) else if (history_len == 0) repeat_at else history_len;
+         try want.append(a, if (short) cuts.chunkEnd(s.rules.chunk, from, history, prompt.len, starts, spans) else history);
+         if (rewind > 0 and s.active_rewind_at == rewind) try want.append(a, rewind);
+diff --git a/zig/src/core/prompt_cache_repeat.zig b/zig/src/core/prompt_cache_repeat.zig
+index be524a688..557eced2b 100644
+--- a/zig/src/core/prompt_cache_repeat.zig
++++ b/zig/src/core/prompt_cache_repeat.zig
+@@ -16,26 +16,26 @@ pub const Log = struct {
+         if (l.keys.items.len == limit) _ = l.keys.orderedRemove(0);
+         l.keys.append(a, k) catch {};
+     }
+-    pub fn mark(l: *const Log, min: u32, tokens: []const u32, from: u32, lookahead: u32, planned: bool) u32 {
+-        if (min == 0 or planned or tokens.len < @max(min, 2) or lookahead >= tokens.len) return 0;
++    /// A planned family's caller snaps the mark to its chunk start, so it adds no cut there either.
++    pub fn mark(l: *const Log, min: u32, tokens: []const u32, from: u32, lookahead: u32) u32 {
++        if (min == 0 or tokens.len < @max(min, 2) or lookahead >= tokens.len) return 0;
+         const at = tokens.len - @max(lookahead, 1);
+         if (at <= from or std.mem.indexOfScalar(u64, l.keys.items, key(tokens)) == null) return 0;
+         return @intCast(at);
+     }
+ };
+ 
+-test "repeat cache log: bounded history is only a mark hint and planned families never add cuts" {
++test "repeat cache log: bounded history is only a mark hint" {
+     var log: Log = .{};
+     defer log.deinit(std.testing.allocator);
+     const prompt = [_]u32{ 1, 2, 3, 4 };
+-    try std.testing.expectEqual(@as(u32, 0), log.mark(4, &prompt, 0, 1, false));
++    try std.testing.expectEqual(@as(u32, 0), log.mark(4, &prompt, 0, 1));
+     log.note(std.testing.allocator, 4, &prompt);
+-    try std.testing.expectEqual(@as(u32, 3), log.mark(4, &prompt, 0, 1, false));
+-    try std.testing.expectEqual(@as(u32, 2), log.mark(4, &prompt, 0, 2, false));
+-    try std.testing.expectEqual(@as(u32, 0), log.mark(4, &prompt, 0, 1, true));
+-    try std.testing.expectEqual(@as(u32, 0), log.mark(4, &prompt, 3, 1, false));
+-    try std.testing.expectEqual(@as(u32, 0), log.mark(0, &prompt, 0, 1, false));
++    try std.testing.expectEqual(@as(u32, 3), log.mark(4, &prompt, 0, 1));
++    try std.testing.expectEqual(@as(u32, 2), log.mark(4, &prompt, 0, 2));
++    try std.testing.expectEqual(@as(u32, 0), log.mark(4, &prompt, 3, 1));
++    try std.testing.expectEqual(@as(u32, 0), log.mark(0, &prompt, 0, 1));
+     for (0..Log.limit + 1) |n| log.note(std.testing.allocator, 4, &.{ @intCast(n + 100), 2, 3, 4 });
+     try std.testing.expectEqual(@as(usize, Log.limit), log.keys.items.len);
+-    try std.testing.expectEqual(@as(u32, 0), log.mark(4, &prompt, 0, 1, false));
++    try std.testing.expectEqual(@as(u32, 0), log.mark(4, &prompt, 0, 1));
+ }
+diff --git a/zig/src/core/prompt_cache_repeat_test.zig b/zig/src/core/prompt_cache_repeat_test.zig
+index e595b8e9b..c4df85d12 100644
+--- a/zig/src/core/prompt_cache_repeat_test.zig
++++ b/zig/src/core/prompt_cache_repeat_test.zig
+@@ -35,3 +35,22 @@ test "repeat cache: first computes, second keeps, third resumes with identical s
+     const chat = try store.marks(arena.allocator(), &prompt, 0, 12, &.{}, &.{}, &.{});
+     try std.testing.expectEqualSlices(u32, &.{12}, chat);
+ }
++
++test "repeat cache: a planned family's repeat keeps at its grid start and resumes there" {
++    const a = std.testing.allocator;
++    var arena = std.heap.ArenaAllocator.init(a);
++    defer arena.deinit();
++    var f: fake.Fake = .{ .gpa = a };
++    var store = pc.Store.init(a, f.snapshots(), .{ .repeat_min = 16, .min_prompt = 0, .lookahead = 1, .planned = true, .grid = 8 }, 1024);
++    defer store.deinit();
++    var prompt: [20]u32 = undefined;
++    for (&prompt, 0..) |*token, i| token.* = @intCast(i + 1);
++    const want = f.pass(&store, &prompt, try store.begin(arena.allocator(), &prompt, 0, &.{}, &.{}, null, &.{}));
++    store.repeat_log.note(a, store.rules.repeat_min, &prompt);
++    const second = try store.begin(arena.allocator(), &prompt, 0, &.{}, &.{}, null, &.{});
++    try std.testing.expectEqualSlices(u32, &.{16}, second.marks);
++    try std.testing.expectEqual(want, f.pass(&store, &prompt, second));
++    const third = try store.begin(arena.allocator(), &prompt, 0, &.{}, &.{}, null, &.{});
++    try std.testing.expectEqual(@as(u32, 16), third.from);
++    try std.testing.expectEqual(want, f.pass(&store, &prompt, third));
++}
+diff --git a/zig/src/server/cache_salt_test.zig b/zig/src/server/cache_salt_test.zig
+index e80b2fdd8..5f5a0740d 100644
+--- a/zig/src/server/cache_salt_test.zig
++++ b/zig/src/server/cache_salt_test.zig
+@@ -224,11 +224,11 @@ test "a salted text prompt counts as a repeat under its own key, as a plain one
+     defer host.stop();
+     const key = try cache_salt.salted(gpa, &t1, salt_a);
+     defer gpa.free(key);
+-    try std.testing.expectEqual(@as(u32, 0), store.repeat_log.mark(4, key, 0, 0, false));
++    try std.testing.expectEqual(@as(u32, 0), store.repeat_log.mark(4, key, 0, 0));
+     var once = try run(host.engine(), 1, &t1, 0, 6, salt_a);
+     defer once.tokens.deinit(gpa);
+-    try std.testing.expect(store.repeat_log.mark(4, key, 0, 0, false) > 0); // its key, never its plain tokens
+-    try std.testing.expectEqual(@as(u32, 0), store.repeat_log.mark(4, &t1, 0, 0, false));
++    try std.testing.expect(store.repeat_log.mark(4, key, 0, 0) > 0); // its key, never its plain tokens
++    try std.testing.expectEqual(@as(u32, 0), store.repeat_log.mark(4, &t1, 0, 0));
+ }
+ 
+ /// Bytes as tokens; every prompt renders as "prompt".
+-- 
+2.43.0
+
