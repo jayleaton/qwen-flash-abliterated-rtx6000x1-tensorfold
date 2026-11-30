@@ -241,11 +241,14 @@ class Soak:
             self.stop.wait(self.o.poll_s)
 
     def quiet(self) -> None:
-        """Pauses the traffic and waits for the requests in flight to end."""
+        """Pauses the traffic, waits for the requests in flight, then for the server to finish what clients left."""
         self.pause.set()
         deadline = time.time() + self.o.timeout
         while self.busy and time.time() < deadline:
             time.sleep(0.05)
+        settle = min(deadline, time.time() + self.o.drain_s)
+        while (now := load(self.url)) and (now.get("running") or now.get("waiting")) and time.time() < settle:
+            time.sleep(0.2)  # a cancelled or dropped request's prompt pass runs on until the server sees it gone
 
     def run(self, probe) -> dict:
         """probe(i) takes the fixed probes with no traffic running; returns the record verdict() reads."""
