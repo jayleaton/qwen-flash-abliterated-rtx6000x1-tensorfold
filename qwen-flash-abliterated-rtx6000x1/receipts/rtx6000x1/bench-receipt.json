@@ -1,0 +1,248 @@
+{
+ "schema": 1,
+ "kind": "bench",
+ "testkit": "0.5.11",
+ "kit": "2a096abc6f9f4c3ea2c6859893a229110bff5b78",
+ "dev": false,
+ "recipe": "qwen-flash-abliterated-rtx6000x1",
+ "hardware": "rtx6000x1",
+ "machine": {
+  "gpu_sku": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
+  "gpu_count": 2,
+  "power_cap_w": 600.0,
+  "card_topology": "NODE",
+  "tp": 1,
+  "pp": 1,
+  "arch": "x86_64",
+  "nvme_read_gbps": 2.5
+ },
+ "engine": {
+  "name": "cuda",
+  "rev": "1a3a10d9194c58decd228ce3084f1ccae885a26a",
+  "tree": "465594e1c36057684be616e6ac97e39f3f28d3b2",
+  "series": 48
+ },
+ "written": "2026-12-01T12:47:14Z",
+ "mock": false,
+ "arms": {
+  "default": {
+   "target": "default",
+   "profile": "default",
+   "ranks": 1,
+   "tp": 1,
+   "pp": 1,
+   "args": [
+    "--context",
+    "262144",
+    "--parallel",
+    "8",
+    "--prompt-cache-disk",
+    "<redacted>",
+    "--prompt-cache-gib",
+    "32",
+    "--spill-gib",
+    "128",
+    "--learn-gib",
+    "128",
+    "--learn-min-free-gib",
+    "32",
+    "--learn-daily-gib",
+    "512",
+    "--precision",
+    "checkpoint",
+    "--vision"
+   ],
+   "env": {
+    "TF_FLASHNEXT_KEPT": "host",
+    "TF_FLASHNEXT_GDN_SPLIT": "1",
+    "TF_FLASHNEXT_CHUNK_SOLO": "8192",
+    "TF_FLASHNEXT_ATTN_LANES": "1",
+    "TF_FLASHNEXT_ROLL_BATCH": "1",
+    "TF_FLASHNEXT_ROUTE_FUSED": "1",
+    "TF_FLASHNEXT_READOUT_DECODE": "1",
+    "TF_FLASHNEXT_HC_SLOT16": "1",
+    "TF_FLASHNEXT_GDN_WY": "1",
+    "TF_FLASHNEXT_QSA_TC": "1",
+    "TF_FLASHNEXT_DENSE_TMA": "1",
+    "TF_FLASHNEXT_ATTN_SPLITKV": "1",
+    "TF_FLASHNEXT_MOE_FP4": "1",
+    "TF_FLASHNEXT_KV_PAGES": "256",
+    "TF_FLASHNEXT_KV_PAGES_ALL": "1"
+   },
+   "experiments": {},
+   "prompt_cache_gib": "32",
+   "binary": {
+    "md5": "7ad7181f939c2a063cdc8d475f1a5ed2",
+    "sha256": "9e1371e64256dab4c518f198f125e371106cc9733d01198b82e6099def12718e"
+   }
+  }
+ },
+ "order": [
+  "default",
+  "default",
+  "default",
+  "default"
+ ],
+ "cells": [
+  "decode.code.x1",
+  "decode.chat.x1",
+  "decode.code.x16",
+  "decode.chat.x16",
+  "cold.8192"
+ ],
+ "bar": 0.03,
+ "samples": [
+  {
+   "arm": "default",
+   "metrics": {
+    "decode.code.x1": 215.6526547343725,
+    "decode.chat.x1": 164.20686785536085,
+    "decode.code.x16": 960.7,
+    "decode.chat.x16": 737.1,
+    "cold.8192": 13706
+   },
+   "hashes": {
+    "decode.code.x1": "8718a0f54758",
+    "decode.chat.x1": "71ca0ada79b2",
+    "decode.code.x16": "8718a0f5475854f127cbb95c7f592ae536a023392685fe02931c4bc0d81e91c2",
+    "decode.chat.x16": "71ca0ada79b22633423a83106ed97c67a2658b5811d1bbb5242be45c066d91d0"
+   },
+   "unequal": 0,
+   "problems": [],
+   "boot_s": 120.10542315601197,
+   "bench_s": 30.556017917013378,
+   "clients_s": 30.550703172993963,
+   "cell_s": 151.67663265299052,
+   "cache": "kept",
+   "salt": "59a5bd2ee561-01"
+  },
+  {
+   "arm": "default",
+   "metrics": {
+    "decode.code.x1": 215.59494338764534,
+    "decode.chat.x1": 163.93504297435388,
+    "decode.code.x16": 964.0,
+    "decode.chat.x16": 737.9,
+    "cold.8192": 9051
+   },
+   "hashes": {
+    "decode.code.x1": "8718a0f54758",
+    "decode.chat.x1": "71ca0ada79b2",
+    "decode.code.x16": "8718a0f5475854f127cbb95c7f592ae536a023392685fe02931c4bc0d81e91c2",
+    "decode.chat.x16": "71ca0ada79b22633423a83106ed97c67a2658b5811d1bbb5242be45c066d91d0"
+   },
+   "unequal": 0,
+   "problems": [],
+   "boot_s": 120.08290017400577,
+   "bench_s": 30.856191825994756,
+   "clients_s": 30.85119622699858,
+   "cell_s": 151.9542782799981,
+   "cache": "kept",
+   "salt": "59a5bd2ee561-02"
+  },
+  {
+   "arm": "default",
+   "metrics": {
+    "decode.code.x1": 216.37266683957296,
+    "decode.chat.x1": 164.68575578464967,
+    "decode.code.x16": 963.8,
+    "decode.chat.x16": 732.4,
+    "cold.8192": 8917
+   },
+   "hashes": {
+    "decode.code.x1": "8718a0f54758",
+    "decode.chat.x1": "71ca0ada79b2",
+    "decode.code.x16": "8718a0f5475854f127cbb95c7f592ae536a023392685fe02931c4bc0d81e91c2",
+    "decode.chat.x16": "71ca0ada79b22633423a83106ed97c67a2658b5811d1bbb5242be45c066d91d0"
+   },
+   "unequal": 0,
+   "problems": [],
+   "boot_s": 114.0400734779978,
+   "bench_s": 31.052575281006284,
+   "clients_s": 31.047831159012276,
+   "cell_s": 146.10761864599772,
+   "cache": "kept",
+   "salt": "59a5bd2ee561-03"
+  },
+  {
+   "arm": "default",
+   "metrics": {
+    "decode.code.x1": 215.5422181900869,
+    "decode.chat.x1": 164.18772794158778,
+    "decode.code.x16": 969.6,
+    "decode.chat.x16": 736.3,
+    "cold.8192": 11521
+   },
+   "hashes": {
+    "decode.code.x1": "8718a0f54758",
+    "decode.chat.x1": "71ca0ada79b2",
+    "decode.code.x16": "8718a0f5475854f127cbb95c7f592ae536a023392685fe02931c4bc0d81e91c2",
+    "decode.chat.x16": "71ca0ada79b22633423a83106ed97c67a2658b5811d1bbb5242be45c066d91d0"
+   },
+   "unequal": 0,
+   "problems": [],
+   "boot_s": 114.05717253300827,
+   "bench_s": 30.65328699699603,
+   "clients_s": 30.648552017009933,
+   "cell_s": 145.67533690600249,
+   "cache": "kept",
+   "salt": "59a5bd2ee561-04"
+  }
+ ],
+ "verdict": {
+  "a": "default",
+  "b": "default",
+  "bar": 0.03,
+  "verdict": "no difference",
+  "quick": false,
+  "primary": "decode.code.x1",
+  "means": {
+   "default": {
+    "decode.code.x1": 215.79062078791944,
+    "decode.chat.x1": 164.25384863898805,
+    "decode.code.x16": 964.525,
+    "decode.chat.x16": 735.925,
+    "cold.8192": 10798.75
+   }
+  },
+  "change": {
+   "decode.code.x1": 0.0,
+   "decode.chat.x1": 0.0,
+   "decode.code.x16": 0.0,
+   "decode.chat.x16": 0.0,
+   "cold.8192": 0.0
+  },
+  "control": null,
+  "control_drift": {},
+  "problems": []
+ },
+ "seconds": 595.584,
+ "capabilities": {
+  "tensorfold-native": {
+   "schema": 1,
+   "version": "1.3.6"
+  }
+ },
+ "roofline": {
+  "source": "measured",
+  "receipt": "hardware/receipts/rtx6000x1-roofline.json",
+  "ceilings": {
+   "bf16_tflops": 396.0,
+   "dram_gbps": 1522.3,
+   "l2_gbps": 31104.9
+  },
+  "targets": {
+   "default": {
+    "prefill_cells": {
+     "cold.8192": 31.7
+    },
+    "prefill_pct_of_roof": 31.7,
+    "decode_x1_cells": {
+     "decode.code.x1": 146.0,
+     "decode.chat.x1": 111.1
+    },
+    "decode_x1_pct_of_roof": 128.6
+   }
+  }
+ }
+}
