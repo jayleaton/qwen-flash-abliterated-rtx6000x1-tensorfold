@@ -1,0 +1,81 @@
+From 4256867aae4d15225ea224a241e019c488945989 Mon Sep 17 00:00:00 2001
+From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
+Date: Tue, 1 Dec 2026 03:02:58 +0000
+Subject: [PATCH] flashnext cuda: TF_FLASHNEXT_HC_SLOT16 keeps the fp32 slots
+ in a verify window
+
+With TF_FLASHNEXT_MOE_RT4 (the fast profile), cuda_moe_slot16.eligible took the bf16 routed rows on any pass of
+fact_rows (64) rows or more, decode and verify windows included. A round's drafted windows share verify passes of up
+to round_rows (64) rows, so a stream's window took the bf16 rows only when its batchmates filled a pass to exactly 64
+rows, and its tokens hung on what else was open: 16 concurrent copies of one prompt gave 2 to 5 outputs a mode. Every
+pass now needs hooks.prompt, as the FP4 path's already did; prompt passes, single-stream bits and unset are unchanged.
+---
+ .../families/flashnext/cuda_moe_slot16.zig    | 31 +++++++++++++++++--
+ .../families/flashnext/cuda_nvfp4_tile.zig    |  1 +
+ 2 files changed, 29 insertions(+), 3 deletions(-)
+
+diff --git a/zig/src/families/flashnext/cuda_moe_slot16.zig b/zig/src/families/flashnext/cuda_moe_slot16.zig
+index 115556c..99a2936 100644
+--- a/zig/src/families/flashnext/cuda_moe_slot16.zig
++++ b/zig/src/families/flashnext/cuda_moe_slot16.zig
+@@ -14,15 +14,16 @@ pub fn wanted() bool {
+     return (rt4 or fp4) and (env.read(bool, "TF_FLASHNEXT_HC_SLOT16", false) catch false);
+ }
+ 
+-/// One GPU, NVFP4 experts on the RT4 down, prompt tiles, native glue, nothing adding to or keeping the MoE output.
++/// A prompt pass on one GPU, NVFP4 experts on the RT4 down, prompt tiles, native glue, nothing keeping the MoE output.
+ pub fn eligible(pass: anytype, native: anytype, n: usize) bool {
+     if (!pass.k.forms.hc_slot16 or pass.tri.own == null) return false;
+-    if (pass.hooks.moe_add != null or pass.m.pocket != null) return false;
++    // a decode or verify window keeps the fp32 slots, so a shared verify pass's rows never hang on its batchmates
++    if (pass.hooks.moe_add != null or pass.m.pocket != null or !pass.hooks.prompt) return false;
+     if (native.world != 1 or native.tfq3 != null or native.split_shared) return false;
+     const owned = &native.experts;
+     if (owned.format != .nvfp4) return false;
+     if (owned.ck != null) {
+-        if (pass.k.moe_fp4 == null or !pass.hooks.prompt) return false; // the FP4 path's passes (cuda_ck_experts)
++        if (pass.k.moe_fp4 == null) return false; // the FP4 path's passes (cuda_ck_experts)
+         const pairs = n * pass.s.slots;
+         const items = cuda.grouped.maxItems(pairs, owned.count + 1, cuda.moe_fp4.tile_m);
+         const need = cuda.moe_fp4.Scratch.layout(items, owned.width, n, dims, owned.count).total_bytes;
+@@ -77,3 +78,27 @@ pub fn copyRow(pass: anytype, r: usize) !void {
+     try pass.copy(s.y, s.y + r * s.slots * dims * 2, s.slots * dims * 2);
+     try pass.copy(s.shared_out, s.shared_out + r * dims * 4, dims * 4);
+ }
++
++test "slot16: a prompt pass from fact_rows takes the bf16 rows, a verify window of as many rows the fp32 slots" {
++    const t = @import("std").testing;
++    const Native = struct {
++        world: usize = 1,
++        tfq3: ?u8 = null,
++        split_shared: bool = false,
++        experts: struct { format: enum { nvfp4, fp8g } = .nvfp4, comptime ck: @TypeOf(null) = null } = .{},
++    };
++    const Pass = struct {
++        k: struct { forms: struct { hc_slot16: bool = true, fact_rows: usize = 64 } = .{}, moe_rt4: ?u8 = 0 } = .{},
++        tri: struct { own: ?u8 = 0 } = .{},
++        hooks: struct { moe_add: ?u8 = null, prompt: bool },
++        m: struct { pocket: ?u8 = null } = .{},
++    };
++    const native: Native = .{};
++    const fill: Pass = .{ .hooks = .{ .prompt = true } };
++    const verify: Pass = .{ .hooks = .{ .prompt = false } };
++    try t.expect(eligible(&fill, &native, 64));
++    try t.expect(eligible(&fill, &native, 8192));
++    try t.expect(!eligible(&fill, &native, 63));
++    try t.expect(!eligible(&verify, &native, 64)); // a shared verify pass of round_rows rows
++    try t.expect(!eligible(&verify, &native, 63));
++}
+diff --git a/zig/src/families/flashnext/cuda_nvfp4_tile.zig b/zig/src/families/flashnext/cuda_nvfp4_tile.zig
+index 24887c8..7425f62 100644
+--- a/zig/src/families/flashnext/cuda_nvfp4_tile.zig
++++ b/zig/src/families/flashnext/cuda_nvfp4_tile.zig
+@@ -53,4 +53,5 @@ fn rt4Down(rt4: anytype, f: cuda.Function, s: cuda.Stream, in: cuda.experts.Rows
+ 
+ test {
+     _ = @import("cuda_nvfp4_tile_test.zig");
++    _ = @import("cuda_moe_slot16.zig");
+ }
+-- 
+2.43.0
+
