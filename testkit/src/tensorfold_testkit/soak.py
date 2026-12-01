@@ -363,9 +363,11 @@ def canary(url: str, model: str) -> str:
         return f"ERROR {type(err).__name__}"
 
 
-def meter(unified: bool):
-    """Free memory (host MemAvailable on unified memory, else the emptiest device's free memory) and the hottest
-    GPU, read here on the node; None where this node does not say."""
+def meter(unified: bool, gpus: list[str] | None = None):
+    """Free memory (host MemAvailable on unified memory, else the fullest device's free memory) and the hottest
+    GPU, read here on the node; None where this node does not say. `gpus` (nvidia-smi indices) keeps the reading
+    to the devices the soaked server runs on, so another job's GPU on a shared host does not set the floor."""
+    select = ["-i", ",".join(gpus)] if gpus else []
 
     def read() -> dict:
         out: dict = {"free_gib": None, "temp_c": None, "power_limit_w": None}
@@ -373,6 +375,7 @@ def meter(unified: bool):
             rows = subprocess.run(
                 [
                     "nvidia-smi",
+                    *select,
                     "--query-gpu=memory.used,memory.total,temperature.gpu,power.limit",
                     "--format=csv,noheader,nounits",
                 ],
