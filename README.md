@@ -19,6 +19,7 @@ an eval harness and the receipts behind them.
 
 ## Results
 
+<!-- recipe:results:start -->
 ### Cold prefill vs vLLM 0.34.0
 
 Measured on the shipped weights with identical prompt fixtures (`--context 65536 --parallel 4`, cold prompts, prompt
@@ -48,6 +49,7 @@ session — and measuring 3,111 / 3,055 tok/s on a GB10; details in the
 For scale, the earlier one-GPU reference on NVIDIA's NVFP4 pack ran code x1 at 291 and cold 8K at 8,818 tok/s at
 600 W; different hosts and power caps are context, not a regression. The DGX Spark row is the ABBA mean from the
 same run as the 3,105 / 3,055 tok/s prefill numbers above (MTP drafting 4.34 tokens/round on code and 2.91 on chat).
+<!-- recipe:results:end -->
 
 ### Quality and abliteration
 
@@ -100,19 +102,19 @@ while read -r blob name; do [ "$(git hash-object "MODEL/$name")" = "$blob" ] || 
 # Fetch TensorFold at the pin, apply the patches, check the tree and build (CUDA and xgrammar included).
 bin/recipe prepare --kit-dev --recipe $R ENGINE
 
-# Serve the fast prefill stack (OpenAI API on port 8090, 16K context x 12 streams).
-bin/recipe serve --kit-dev --recipe $R moe-fp4 ENGINE MODEL
+# Serve (OpenAI API on port 8090): the model's whole 262K window x 8 streams, prompt cache in RAM and on disk.
+bin/recipe serve --kit-dev --recipe $R default ENGINE MODEL
 ```
 
-Append `-- --context 65536 --parallel 4` for a 64K window (matching the 32K prefill receipts above); `--dry-run`
-prints the exact command line and environment before starting. `--kit-dev` runs the kit from this checkout and
-stamps its receipts `dev:`.
+Add `--nvme-path /nvme/tf-prompts` before `default` to keep prompt states on an NVMe (default: `prompt-cache` where
+the server starts). Append `-- --context 65536 --parallel 4` for a 64K window x 4 (the prefill receipts above), or
+`-- --port 8080`; `--dry-run` prints the exact command line and environment before starting. `--kit-dev` runs the
+kit from this checkout and stamps its receipts `dev:`.
 
-To skip the build for the baseline `default` configuration, the
-[releases](https://github.com/jayleaton/qwen-flash-abliterated-tensorfold/releases) carry an earlier prebuilt
-`sm_120` bundle (`engine-776a50508dca-sm120-r3`, prior to the newer prefill series): unpack it and run
-`kit/bin/recipe serve --recipe recipe default engine MODEL` inside it. A simplified `default` and refreshed prebuilt
-bundles are coming next.
+The [releases](https://github.com/jayleaton/qwen-flash-abliterated-tensorfold/releases) carry an earlier prebuilt
+`sm_120` bundle (`engine-776a50508dca-sm120-r3`) that skips the build: it predates the prefill series, and its own
+`default` is the earlier 16K baseline (unpack it and run `kit/bin/recipe serve --recipe recipe default engine MODEL`
+inside it). A bundle of this `default` is coming next.
 
 ### One DGX Spark (GB10, 128 GB unified, `sm_121`)
 
@@ -120,17 +122,22 @@ bundles are coming next.
 # Fetch TensorFold at the pin, apply the patches, check the tree and build for GB10 (sm_121).
 bin/recipe prepare --recipe $R --hardware gb10x1 ENGINE
 
-# Serve the fast prefill stack on port 8090 (64K context x 4 streams; gb10x1 auto-selected on Spark).
-bin/recipe serve --recipe $R moe-fp4 ENGINE MODEL
+# Serve on port 8090 (OpenAI API) with default's levers at the GB10 receipts' 64K x 4 window.
+TF_FLASHNEXT_KEPT=host TF_FLASHNEXT_GDN_SPLIT=1 TF_FLASHNEXT_CHUNK_SOLO=8192 \
+TF_FLASHNEXT_ATTN_LANES=1 TF_FLASHNEXT_ROLL_BATCH=1 TF_FLASHNEXT_ROUTE_FUSED=1 \
+TF_FLASHNEXT_READOUT_DECODE=1 TF_FLASHNEXT_HC_SLOT16=1 \
+TF_FLASHNEXT_GDN_WY=1 TF_FLASHNEXT_QSA_TC=1 TF_FLASHNEXT_DENSE_TMA=1 \
+TF_FLASHNEXT_ATTN_SPLITKV=1 TF_FLASHNEXT_MOE_FP4=1 \
+ENGINE/zig-out/native/bin/tensorfold-native serve MODEL \
+  --name flash --precision checkpoint --context 65536 --parallel 4 --port 8090
 ```
 
-`recipe.toml` declares `[hardware] profiles = ["rtx6000x1", "gb10x1"]` with per-hardware overrides in
-`[profile.moe-fp4.on.gb10x1]` (65,536 context x 4 streams, without the 6000's 2.75 GiB memory reserve). On a DGX Spark,
-`bin/recipe prepare` and `bin/recipe serve` auto-detect `sm_121` and select `gb10x1` (or pass `--hardware gb10x1`
-explicitly).
+This is `default`'s lever stack at the 64K x 4 window the GB10 receipts used (`TF_FLASHNEXT_MOE_RT4`, which those
+runs also set, runs only under `--precision full`). `recipe.toml` also carries `default`'s GB10 override (262K x 8,
+a 16 GiB RAM prompt cache), but it has not passed its gates on a Spark yet; until it does, launch the binary as above.
 
-For 262K long-context coding sessions with NVMe prompt-state resume (`--prompt-cache-disk`), the full per-lever
-evidence and what is still open, see the [recipe README](qwen-flash-abliterated-rtx6000x1/README.md) and
+For the full per-lever evidence, the NVMe prompt-state numbers and what is still open, see the
+[recipe README](qwen-flash-abliterated-rtx6000x1/README.md) and
 [KNOWN-ISSUES](qwen-flash-abliterated-rtx6000x1/docs/KNOWN-ISSUES.md).
 
 ## More

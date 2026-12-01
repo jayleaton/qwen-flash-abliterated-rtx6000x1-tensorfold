@@ -13,6 +13,18 @@ from tensorfold_testkit.gates import hashes
 
 ROOT = Path(__file__).resolve().parents[1]
 OLD_TP1_ARGS = ["--context", "16384", "--parallel", "16"]
+# default's env on one card: every gated lever, host-kept prompt states, 8K solo passes and one shared page pool.
+LEVERS = ["GDN_SPLIT", "ATTN_LANES", "ROLL_BATCH", "ROUTE_FUSED", "READOUT_DECODE", "HC_SLOT16", "GDN_WY", "QSA_TC"]
+LEVERS += ["DENSE_TMA", "ATTN_SPLITKV", "MOE_FP4", "KV_PAGES_ALL"]
+DEFAULT_ENV = {f"TF_FLASHNEXT_{name}": "1" for name in LEVERS}
+DEFAULT_ENV |= {"TF_FLASHNEXT_KEPT": "host", "TF_FLASHNEXT_CHUNK_SOLO": "8192", "TF_FLASHNEXT_KV_PAGES": "256"}
+
+
+def default_args(ram_gib: int) -> list[str]:
+    """default's serve flags on one card whose RAM prompt cache is RAM_GIB."""
+    window = ["--context", "262144", "--parallel", "8", "--prompt-cache-disk", "prompt-cache"]
+    disk = ["--spill-gib", "128", "--learn-gib", "128", "--learn-min-free-gib", "32", "--learn-daily-gib", "512"]
+    return [*window, "--prompt-cache-gib", str(ram_gib), *disk, "--precision", "checkpoint", "--vision"]
 
 
 def plan() -> profiles.Plan:
@@ -48,123 +60,55 @@ class Weights(unittest.TestCase):
 
 
 class Profiles_(unittest.TestCase):
-    def test_the_default_profile_is_the_old_one_gpu_port(self):
-        rendered = profiles.render(plan(), "default", hardware.load("rtx6000x1").env)
-        self.assertEqual(rendered.args, OLD_TP1_ARGS)
-        self.assertEqual(rendered.ranks, 1)
-        self.assertEqual(rendered.env, {"TF_FLASHNEXT_KEPT": "device"})
-        self.assertEqual(rendered.experiments, {})
-
-    def test_the_agent_profile_serves_the_native_window_from_one_page_pool(self):
-        rendered = profiles.render(plan(), "agent", {})
-        self.assertEqual(rendered.args[:4], ["--context", "262144", "--parallel", "8"])
-        self.assertIn("--prompt-cache-gib", rendered.args)
-        self.assertEqual(rendered.args[rendered.args.index("--prompt-cache-disk") + 1], "prompt-cache")
-        optimised = dict(profiles.render(plan(), "optimised", {}).env)
-        del optimised["TF_FLASHNEXT_CHUNK_SOLO"]
-        optimised |= {"TF_FLASHNEXT_KV_PAGES": "256", "TF_FLASHNEXT_KV_PAGES_ALL": "1"}
-        self.assertEqual(rendered.env, optimised)
-
-    def test_the_ship_profile_sets_every_expected_lever(self):
-        rendered = profiles.render(plan(), "optimised", {})
-        self.assertEqual(rendered.args[:4], ["--context", "16384", "--parallel", "12"])
-        self.assertEqual(
-            rendered.env,
-            {
-                "TF_FLASHNEXT_ATTN_LANES": "1",
-                "TF_FLASHNEXT_CHUNK_SOLO": "8192",
-                "TF_FLASHNEXT_GDN_SPLIT": "1",
-                "TF_FLASHNEXT_KEPT": "host",
-                "TF_FLASHNEXT_MOE_RT4": "1",
-                "TF_FLASHNEXT_READOUT_DECODE": "1",
-                "TF_FLASHNEXT_ROLL_BATCH": "1",
-                "TF_FLASHNEXT_ROUTE_FUSED": "1",
-            },
-        )
-
-    def test_the_w4a4_profile_is_optimised_in_the_packs_own_math_with_its_own_hashes(self):
-        rendered = profiles.render(plan(), "w4a4", {})
-        self.assertEqual(rendered.args, ["--context", "16384", "--parallel", "12", "--precision", "checkpoint"])
-        self.assertEqual(rendered.env, profiles.render(plan(), "optimised", {}).env)
-        self.assertNotIn("w4a4", manifest.load(ROOT).ships)
-        table = hashes.load(ROOT / "gates" / "hashes.json")
-        for name, row in hashes.expected(table, "w4a4").items():
-            self.assertNotEqual(row["greedy"], table["expected"]["*"][name]["greedy"], name)
-
-    def test_the_fast_profile_is_optimised_plus_its_token_changing_prefill_levers(self):
-        rendered = profiles.render(plan(), "fast", {})
-        levers = {
-            "TF_FLASHNEXT_HC_SLOT16": "1",
-            "TF_FLASHNEXT_GDN_WY": "1",
-            "TF_FLASHNEXT_QSA_TC": "1",
-            "TF_FLASHNEXT_DENSE_TMA": "1",
-            "TF_FLASHNEXT_ATTN_SPLITKV": "1",
-            "TENSORFOLD_MEMORY_RESERVE_GIB": "2.75",
-        }
-        self.assertEqual(rendered.env, profiles.render(plan(), "optimised", {}).env | levers)
-        self.assertNotIn("fast", manifest.load(ROOT).ships)
-
-    def test_the_moe_fp4_profile_is_fast_in_checkpoint_math_with_tma_moe(self):
-        rendered = profiles.render(plan(), "moe-fp4", {})
-        self.assertEqual(rendered.args, ["--context", "16384", "--parallel", "12", "--precision", "checkpoint"])
-        fast = profiles.render(plan(), "fast", {}).env
-        self.assertEqual(rendered.env, fast | {"TF_FLASHNEXT_MOE_FP4": "1"})
-        self.assertEqual(fast["TENSORFOLD_MEMORY_RESERVE_GIB"], "2.75")
-        self.assertNotIn("moe-fp4", manifest.load(ROOT).ships)
-
-    def test_only_fast_and_moe_fp4_set_the_memory_reserve(self):
-        for name in ("default", "optimised", "agent"):
-            self.assertNotIn("TENSORFOLD_MEMORY_RESERVE_GIB", profiles.render(plan(), name, {}).env, name)
-
-    def test_moe_fp4_on_gb10x1_uses_64k_x4_without_6000_reserve(self):
-        recipe = manifest.load(ROOT)
+    def test_default_is_the_one_profile_and_ships_alone(self):
+        recipe, loaded = manifest.load(ROOT), plan()
+        self.assertEqual(recipe.schema, 2)
+        self.assertEqual(recipe.ships, ("default",))
+        self.assertEqual(set(loaded.profiles), {"default"})
+        self.assertEqual(loaded.arms, {})
         self.assertEqual(recipe.hardware_profiles, ("rtx6000x1", "gb10x1"))
-        rendered = profiles.render(plan(), "moe-fp4", hardware.load("gb10x1").env, hw_name="gb10x1")
-        self.assertEqual(rendered.args, ["--context", "65536", "--parallel", "4", "--precision", "checkpoint"])
-        self.assertNotIn("TENSORFOLD_MEMORY_RESERVE_GIB", rendered.env)
-        self.assertEqual(rendered.env["TF_FLASHNEXT_MOE_FP4"], "1")
 
-    def test_default_serves_vision_automatically_and_beta_unifies_256k_nvme_offload(self):
+    def test_default_on_rtx6000x1_serves_the_whole_window_with_every_lever(self):
+        recipe = manifest.load(ROOT)
+        rendered = profiles.render_for(recipe, plan(), "default", hardware.load("rtx6000x1"))
+        self.assertEqual(rendered.args, default_args(32))
+        self.assertEqual(rendered.env, DEFAULT_ENV)
+        self.assertEqual((rendered.ranks, rendered.experiments), (1, {}))
+        self.assertNotIn("TF_FLASHNEXT_MOE_RT4", rendered.env)  # runs only under --precision full
+        self.assertNotIn("TENSORFOLD_MEMORY_RESERVE_GIB", rendered.env)  # the engine's own reserve
+        nvme = profiles.render_for(recipe, plan(), "default", hardware.load("rtx6000x1"), nvme_path="/nvme/tf")
+        self.assertEqual(nvme.args[nvme.args.index("--prompt-cache-disk") + 1], "/nvme/tf")
+
+    def test_default_on_gb10x1_keeps_the_levers_with_a_16_gib_ram_cache(self):
+        recipe, hw = manifest.load(ROOT), hardware.load("gb10x1")
+        rendered = profiles.render_for(recipe, plan(), "default", hw)
+        self.assertEqual(rendered.args, default_args(16))
+        self.assertEqual(rendered.env, DEFAULT_ENV)
+        wide = profiles.render_for(recipe, plan(), "default", hw, parallel=12)  # the hardware alone would size 12
+        self.assertEqual(wide.args[:4], ["--context", "262144", "--parallel", "12"])
+        self.assertEqual(wide.args[wide.args.index("--prompt-cache-gib") + 1], "16")
+
+    def test_default_serves_vision_and_the_gate_table_is_defaults(self):
         recipe = manifest.load(ROOT)
         self.assertTrue(recipe.model_exacts.has_vision)
         self.assertEqual(recipe.model_exacts.max_context, 262144)
         self.assertEqual(recipe.model_exacts.rope_scaling, "default")
         self.assertEqual(recipe.model_exacts.long_context_probes, (262144,))
-        hw6000, hwgb10 = hardware.load("rtx6000x1"), hardware.load("gb10x1")
-        default_r = profiles.render_for(recipe, plan(), "default", hw6000)
-        self.assertIn("--vision", default_r.args)
-        moe_6000 = profiles.render_for(recipe, plan(), "moe-fp4", hw6000)
-        self.assertNotIn("--vision", moe_6000.args)
-        moe_gb10 = profiles.render_for(recipe, plan(), "moe-fp4", hwgb10)
-        self.assertIn("--vision", moe_gb10.args)
-
-        beta_6000 = profiles.render_for(recipe, plan(), "beta", hw6000)
-        self.assertEqual(beta_6000.args[:4], ["--context", "262144", "--parallel", "8"])
-        self.assertIn("--vision", beta_6000.args)
-        self.assertEqual(beta_6000.args[beta_6000.args.index("--prompt-cache-disk") + 1], "prompt-cache")
-        self.assertEqual(beta_6000.args[beta_6000.args.index("--prompt-cache-gib") + 1], "32")
-        self.assertEqual(beta_6000.env["TF_FLASHNEXT_KV_PAGES"], "256")
-        self.assertEqual(beta_6000.env["TF_FLASHNEXT_KV_PAGES_ALL"], "1")
-        self.assertEqual(beta_6000.env["TF_FLASHNEXT_KEPT"], "host")
-        self.assertEqual(beta_6000.env["TF_FLASHNEXT_CHUNK_SOLO"], "8192")  # patches/solo-pages
-        beta_nvme = profiles.render_for(recipe, plan(), "beta", hw6000, nvme_path="/nvme/tf")
-        self.assertEqual(beta_nvme.args[beta_nvme.args.index("--prompt-cache-disk") + 1], "/nvme/tf")
-
-        beta_gb10_p12 = profiles.render_for(recipe, plan(), "beta", hwgb10, parallel=12)
-        self.assertEqual(beta_gb10_p12.args[:4], ["--context", "262144", "--parallel", "12"])
-        self.assertIn("--vision", beta_gb10_p12.args)
-        self.assertEqual(beta_gb10_p12.args[beta_gb10_p12.args.index("--prompt-cache-gib") + 1], "16")
-        self.assertNotIn("beta", recipe.ships)
-
-    def test_the_one_experiment_is_measured_by_its_own_arm(self):
-        rendered = profiles.render(plan(), "drafts-greedy", {})
-        self.assertEqual(rendered.experiments, {"TF_FLASHNEXT_DRAFTS_GREEDY": "12"})
-        self.assertEqual(rendered.env, {**rendered.experiments, "TF_FLASHNEXT_KEPT": "device"})
+        table = hashes.load(ROOT / "gates" / "hashes.json")
+        self.assertEqual(set(table["expected"]), {"*"})
+        self.assertEqual(set(hashes.expected(table, "default")), set(table["prompts"]))
+        self.assertEqual(set(table["cold"]), {"8192"})
+        self.assertRegex(table["cold"]["8192"]["hash"], r"^4fbb686c[0-9a-f]{56}$")
 
     def test_every_switch_row_and_profile_passes_the_rules(self):
-        today = datetime.date(2026, 11, 27)
-        self.assertEqual(rules(plan(), set(), today), [])
+        recipe, today = manifest.load(ROOT), datetime.date(2026, 11, 27)
+        found = rules(
+            plan(), set(), today, hardware_profiles=set(recipe.hardware_profiles), ships=recipe.ships, schema=2
+        )
+        self.assertEqual(found, [])
 
+
+class Roofline(unittest.TestCase):
     def test_model_roofline_matches_measured_6000_family_roofs_and_readme_has_column(self):
         recipe = manifest.load(ROOT)
         self.assertIsNotNone(recipe.model_exacts.roofline)

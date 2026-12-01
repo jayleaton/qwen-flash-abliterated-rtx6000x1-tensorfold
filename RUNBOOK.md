@@ -1,5 +1,9 @@
 # RUNBOOK: how the numbers were measured, and how to re-run them
 
+**Pre-promotion rows.** The recipe now ships one profile, `default` (the former `moe-fp4` stack at the 262,144 x 8
+paged window). Every result row below that names `optimised`, `agent`, `fast`, `moe-fp4`, `w4a4`, `drafts-greedy` or
+the 16,384-token `default` was measured before that promotion and keeps the names of its time.
+
 Two machines, in this order: a DGX Spark (GB10) for every check that does not need a 6000's speed, then one RTX
 PRO 6000 for the speed, fit, gate and soak runs. Any card of the same kind works for either; keep host names,
 addresses and accounts out of the repository (put them in `.check-public.local`, which is git-ignored, so
@@ -122,24 +126,23 @@ to `$W/out/SUMMARY.txt`; each step also runs alone (`rental.sh hashes`). A pack 
 | --- | --- | --- | --- |
 | R0 | `check` | the host against the table above, its power limit and CPU; `recipe kit --verify` on the bundle | every row passes |
 | R0 | `fetch_control` | `hf download` of NVIDIA's pack at `fc694b54`, then every file checked: `sha256sum -c config/control.sha256` for the large ones, `git hash-object` against `config/control.blob` for the rest | 13 sha256 and 12 blobs match |
-| R1, R3 | `control` | NVIDIA's pack's `default` hashes and unsalted cold 8K against the earlier one-GPU reference, then `recipe bench default optimised` on it (ABBA inside the kit's control arm, 2 rounds, 6 cells, bar 3%) | code `4e759dbd859c`, chat `764da77fbd3f`, cold 8K `fa345c10f631`; `default` code x1 about 291 tok/s, cold 8K about 8,818 tok/s at 600 W |
+| R1 | `control` | NVIDIA's pack's hashes and unsalted cold 8K under `default`, logged beside the earlier one-GPU reference | recorded; the reference (code `4e759dbd859c`, chat `764da77fbd3f`, cold 8K `fa345c10f631`) ran every lane off, so `default` differs from it |
 | | `drop_control` | removes NVIDIA's pack | |
 | R0 | `fetch` | the shipped pack at `be794b99`, checked against `config/weights.sha256` and `config/weights.blob` | 208 sha256 and 214 blobs match |
-| R2 | `fit` | boots `default` (16,384 x 16) and `agent` (262,144 x 8 on one page pool) on the shipped pack, logging the boot budget line and device memory | both boot; device memory matches the control pack's |
-| R1 | `hashes` | the shipped pack's hashes and cold 8K row, written into `gates/hashes.json` (the 16,384-token profiles cannot serve the 32K prompt) | |
-| R1 | `gate` | `recipe gate default`, then `agent`: conformance with its plants, hashes, nondeterminism, canary | all pass; resumed and evict need a second server and do not fit beside the first on one card |
-| R3 | `bench` | `recipe bench default optimised` on the shipped pack | `optimised` decides by the bar |
+| R2 | `fit` | boots `default` (262,144 x 8 on one page pool) on the shipped pack, logging the boot budget line and device memory | it boots |
+| R1 | `hashes` | the shipped pack's hashes and cold 8K row, written into `gates/hashes.json` (one cold row, 8K: the soak probes the largest) | |
+| R1 | `gate` | `recipe gate default`: conformance with its plants, hashes, nondeterminism, canary | all pass; resumed and evict need a second server and do not fit beside the first on one card |
 | R4 | `soak` | `recipe soak default`, 30 minutes of mixed traffic with cancels, at the `rtx6000x1` floors | passes |
 
 If the control's hashes differ from the reference, that is a finding, never a silent accept: isolate a moved hash
 with `TF_FLASHNEXT_READOUT_FUSED=0` before calling it a regression.
 
-**Time.** About 4.5 hours with `all`: check and bundle 10 min; two fetches 15-25 min each (124-126 GiB at about
-1 Gb/s or better, then the checks, about 2 min a pack); control hashes 10 min; two bench ABBAs about 1.5 h (12 boots
-of about 75 s plus their cells, a bench); fit 5 min; hashes 10 min; gate 20 min; soak 35 min. Budget 5 hours.
+**Time.** About 2.5 hours with `all`: check and bundle 10 min; two fetches 15-25 min each (124-126 GiB at about
+1 Gb/s or better, then the checks, about 2 min a pack); control hashes 10 min; fit 5 min; hashes 10 min; gate 10 min;
+soak 35 min. Budget 3 hours.
 
-**Afterwards, by hand** (not in `all`): attribute the `optimised` stack leave-one-out (each lever off in turn, a dev
-`--set` run or a temporary edit); `recipe bench default drafts-greedy`; then `recipe soak` of the winning arm.
+**Afterwards, by hand** (not in `all`): attribute `default`'s levers leave-one-out (each lever off in turn, a dev
+`--set` run or a temporary edit, ABBA against `default` at the 3% bar).
 
 ### Results
 
@@ -179,9 +182,9 @@ with each other, not with the first host's (another card and cap).
 
 ## Still open
 
-- `optimised` has not run a soak, and its levers have not been attributed one by one.
-- `w4a4` loses on a 6000's prompts (W2-W4): its FP4 expert path is slower than the BF16-row one there. It stays
-  opt-in and unshipped; a soak of it is not owed until a lever makes it win.
-- The `drafts-greedy` arm has not been benched.
+- `default`'s levers have not been attributed one by one.
+- `default`'s GB10 override (262,144 x 8, 16 GiB RAM cache) has not passed its gates on a Spark yet.
+- Pre-promotion: `w4a4` lost on a 6000's prompts (W2-W4) and went; `TF_FLASHNEXT_DRAFTS_GREEDY=12` was never
+  benched and went with its arm.
 - A follow-up, not wired: the FP8 recipe's 0084 (`TF_FLASHNEXT_PLE_EARLY`, `TF_FLASHNEXT_ROUND_TURN`), which this
   series does not carry.

@@ -1,6 +1,7 @@
-# The recipe this repository hosts, instantiated from templates/recipe. Its `default` profile is the one-GPU profile
-# of an earlier, unpublished NVFP4 recipe for this card, and that recipe's control pack (nvidia @ fc694b54) remains
-# the reference weights. The kit this recipe pins is the copy in this repository.
+# The recipe this repository hosts, instantiated from templates/recipe. It ships one profile, `default`: the
+# model's whole window on one card with every gated lever on. The control pack (nvidia @ fc694b54) of an earlier,
+# unpublished NVFP4 recipe for this card remains the reference weights. The kit this recipe pins is the copy in
+# this repository.
 
 [recipe]
 name = "qwen-flash-abliterated-rtx6000x1"
@@ -12,34 +13,35 @@ served_name = "flash"
 port = 8090
 
 # The kit revision this recipe runs with: "self" tracks this repository's clean kit checkout so users do not need
-# --kit-dev on clean runs. Profile simplification to default + beta (schema = 2) stays gated on the remaining soaks.
+# --kit-dev on clean runs. Schema 2: one shipped `default` (C10), at the model's 262,144-token window with NVMe (C12).
 [kit]
 rev = "self"
 testkit = ">=0.1,<1"
+schema = 2
 
-# Upstream main plus twenty series, applied in order: patches/loader reads the shipped pack's ModelOpt config
+# Upstream main plus nineteen series, applied in order: patches/loader reads the shipped pack's ModelOpt config
 # and fused BF16 MTP experts; patches/tp1 (to 0011) the one-GPU lanes, each series switch off by default
 # except TF_FLASHNEXT_KEPT; patches/re-pin reconciles the two series' own re-pin patches, which were each
 # written against its series alone and do not stack: it carries their union, every row the hash of this
 # tree's own file. The one-GPU series' 0012 re-pin is superseded by it. patches/disk sizes the disk tier's
 # staging permit to one whole state at the served window, so one long prompt reaches --prompt-cache-disk.
 # patches/dynkv puts the engine's own stream on upstream's K/V page pool too under TF_FLASHNEXT_KV_PAGES_ALL,
-# so every stream shares one pool. patches/precision adds --precision checkpoint (the w4a4 profile) and its own
-# re-pin; --precision full, the default, runs as before. patches/moe-rt4 adds TF_FLASHNEXT_MOE_RT4: a prompt pass's
-# routed down projection four row tiles a stage with coalesced fp32 stores, the same bits; unset, nothing loads.
-# patches/hc-slot16 adds TF_FLASHNEXT_HC_SLOT16 (the fast profile): with MOE_RT4, a prompt pass keeps its routed
+# so every stream shares one pool. patches/precision adds --precision checkpoint (default's) and its own
+# re-pin; --precision full, the engine's default, runs as before. patches/moe-rt4 adds TF_FLASHNEXT_MOE_RT4, which
+# runs only under --precision full, so the recipe no longer sets it; the series stays for the tree pin.
+# patches/hc-slot16 adds TF_FLASHNEXT_HC_SLOT16: with MOE_RT4 or MOE_FP4, a prompt pass keeps its routed
 # expert rows in bf16 for the hyper-connection writeback; other long-prompt tokens, unset nothing changes.
-# patches/gdn-wy adds TF_FLASHNEXT_GDN_WY (the fast profile): a prompt pass's DeltaNet layers as a chunked WY
+# patches/gdn-wy adds TF_FLASHNEXT_GDN_WY: a prompt pass's DeltaNet layers as a chunked WY
 # recurrence on bf16 Tensor-Core tiles, fused only (a 188-SM 6000 keeps the split chain); unset nothing loads.
-# patches/moe-fp4 adds TF_FLASHNEXT_MOE_FP4 (the moe-fp4 profile): SM120/SM121 TMA warp-specialized persistent
+# patches/moe-fp4 adds TF_FLASHNEXT_MOE_FP4: SM120/SM121 TMA warp-specialized persistent
 # FP4xFP4 grouped MoE GEMM under --precision checkpoint (0003 upgrades to persistent (it,ct) tile scheduling,
 # 5-stage 64x128x128 down matching CUTLASS, double-buffered SwiGLU epilogue, and streaming coalesced gather),
 # stacking with HC_SLOT16; unset, nothing loads.
-# patches/qsa-tc adds TF_FLASHNEXT_QSA_TC (the fast profile): the prompt QSA block indexer's scores on bf16
+# patches/qsa-tc adds TF_FLASHNEXT_QSA_TC: the prompt QSA block indexer's scores on bf16
 # Tensor-Core MMA tiles, within FP32 bounds of the scalar sums; other long-prompt tokens, unset nothing loads.
-# patches/dense-tma adds TF_FLASHNEXT_DENSE_TMA (the fast profile): SM120/SM121 warp-specialized 2D-TMA (X) +
+# patches/dense-tma adds TF_FLASHNEXT_DENSE_TMA: SM120/SM121 warp-specialized 2D-TMA (X) +
 # 1D-TMA (W) BF16 dense GEMM directly on qmmf K64 packed weights; other long-prompt tokens, unset nothing loads.
-# patches/attn-splitkv adds TF_FLASHNEXT_ATTN_SPLITKV (the fast profile): split-KV per-warp prompt attention
+# patches/attn-splitkv adds TF_FLASHNEXT_ATTN_SPLITKV: split-KV per-warp prompt attention
 # (contiguous and paged, zero block sync in KV loop, P in MMA registers, 128B swizzle); unset, nothing loads.
 # patches/gdn-v2 gives TF_FLASHNEXT_GDN_WY a wide-part form: on a part with an SM for every two value heads (a
 # 188-SM 6000), full heads take prep, loc (every state-free tile a chunk) and rec2 (the state products) in the free
@@ -52,8 +54,8 @@ testkit = ">=0.1,<1"
 # patches/gdn-v31 is GDN_WY's v3.1 wide-part form: the bf16 front 64 rows a block, pl3 storing W, U and P from registers,
 # and the gated norm out of rec3 again, run by spare-SM blocks that follow rec3 chunk by chunk; narrow parts (a GB10)
 # keep fused WY, bit for bit.
-# patches/hc-slot16-det keeps HC_SLOT16's bf16 rows to prompt passes under MOE_RT4 too: a shared verify pass that
-# reached 64 rows took them, so a stream's tokens hung on what else was open; single-stream bits are unchanged.
+# patches/hc-slot16-det keeps HC_SLOT16's bf16 rows to prompt passes under MOE_RT4 as under MOE_FP4: a shared verify
+# pass that reached 64 rows took them, so a stream's tokens hung on what else was open; single-stream bits are unchanged.
 # patches/solo-pages lets TF_FLASHNEXT_CHUNK_SOLO=8192 fit beside a full paged window: a pool lane's MTP head keeps a
 # window of rows (a wider prompt chunk streams through one engine buffer), and the pass scratch leaves out the rank
 # buffers on one GPU and puts the n-gram block's rows in the expert outputs; tokens and kernels are unchanged.
@@ -156,9 +158,8 @@ flops_per_tok_gflop = 0.122
 precision = "bf16"
 
 # What recipe gate holds the server to: a conformance profile in upstream's tools/conformance_profiles format,
-# and the expected token hashes by prompt and profile ("*" for every profile without its own row), recorded on one
-# 6000 by tools/rental.sh; the cold rows name the bench's prompts. The w4a4 row is a GB10's, as default's was before
-# a 6000 reproduced it: recipe gate w4a4 on a 6000 confirms or corrects it.
+# and the expected token hashes by prompt ("*", default's row, recorded on one 6000); the cold row names the bench's
+# 8K prompt.
 # gates/control.hashes.json holds the earlier one-GPU reference on the control pack, and
 # gates/spark.hashes.json the shipped pack's GB10 hashes, a reference for that run, never its expected row.
 [gates]
@@ -179,107 +180,37 @@ minutes = 30
 workers = 4
 probe_min = 5
 
-# The earlier recipe's one-GPU profile: --context 16384 --parallel 16, every lane off, upstream main's behaviour,
-# and the reproduction reference: the control pack gives the earlier one-GPU hashes (code 4e759dbd859c, chat 764da77fbd3f, cold 8K fa345c10f631; full values in
-# gates/control.hashes.json). KEPT=device pins main's memory layout for that check: the TP1 series keeps
-# prompt states in pinned host memory by default on a discrete card. Upstream now defaults
-# TF_FLASHNEXT_READOUT_FUSED on for prompt passes; if a hash moves, isolate with =0 before calling it a
-# regression.
+# The one profile. The model's own 262,144-token window x 8 streams, so coding agents stop compacting their history:
+# every stream takes K/V pages of one shared pool as its request needs them (KV_PAGES, KV_PAGES_ALL, patches/dynkv).
+# Every gated lever is on: --precision checkpoint with the FP4xFP4 routed MoE (MOE_FP4), the bf16 slots, chunked WY
+# DeltaNet, Tensor-Core QSA, TMA dense GEMMs and split-KV attention, the one-GPU lanes, and 8,192-row solo prompt
+# passes beside the full paged window (patches/solo-pages). Vision is on (the kit renders --vision for an image
+# model). The engine's own memory reserve (3.0 GiB on a 6000) holds. The prompt cache keeps 32 GiB in host RAM, and
+# every state it keeps is also written to prompt-cache-disk and read back after an eviction or a restart; the folder
+# is relative to where the server starts, so point it at an NVMe with `-- --prompt-cache-disk DIR` or --nvme-path.
+# The store takes at most 128 GiB, leaves 32 GiB of the disk free and writes at most 512 GiB a day.
 [profile.default]
 topology = {}
-context = 16384
-parallel = 16
-settings = { TF_FLASHNEXT_KEPT = "device" }
-
-# The ship profile once measured: the TP1 series' proposed default, every lever on. Each lever is expected,
-# not yet proven exact at TP1 (see README.md#levers-and-switches): hash-gate first, then one ABBA against
-# the default profile at the 3% bar; a loser drops off here, a winner stays. KEPT=host restates the series'
-# default for the ship profile.
-[profile.optimised]
-inherits = "default"
-parallel = 12
-settings = { TF_FLASHNEXT_KEPT = "host", TF_FLASHNEXT_GDN_SPLIT = "1", TF_FLASHNEXT_CHUNK_SOLO = "8192", TF_FLASHNEXT_ATTN_LANES = "1", TF_FLASHNEXT_ROLL_BATCH = "1", TF_FLASHNEXT_ROUTE_FUSED = "1", TF_FLASHNEXT_READOUT_DECODE = "1", TF_FLASHNEXT_MOE_RT4 = "1" }
-
-# The long-context agent window: the model's own 262,144 tokens, so coding agents stop compacting their history
-# and mis-quoting edit text. Every stream takes K/V pages of one shared pool as its request needs them
-# (patches/dynkv): a short chat holds a few thousand tokens, one session can grow to the whole window, and a
-# request the pool cannot hold yet waits in the queue. Eight streams; the prompt cache 32 GiB in host RAM. Every
-# lever inherits the optimised profile, so every one of them is expected, not yet proven exact at TP1.
-# Every prompt state the RAM cache keeps is also written to prompt-cache-disk and read back after an eviction or a
-# restart (a GB10 revisits a one-prompt 128K session from NVMe in 5.1 s against 67 s cold, same tokens). The default folder is
-# relative to where the server starts; point it at an NVMe with `-- --prompt-cache-disk DIR` (the last one wins).
-# The store takes at most 128 GiB, leaves 32 GiB of the disk free and writes at most 512 GiB a day.
-[profile.agent]
-inherits = "optimised"
 context = 262144
 parallel = 8
-flags = { prompt-cache-gib = 32, prompt-cache-disk = "prompt-cache", spill-gib = 128, learn-gib = 128, learn-min-free-gib = 32, learn-daily-gib = 512 }
-settings = { TF_FLASHNEXT_CHUNK_SOLO = false, TF_FLASHNEXT_KV_PAGES = "256", TF_FLASHNEXT_KV_PAGES_ALL = "1" }
+flags = { precision = "checkpoint", prompt-cache-gib = 32, prompt-cache-disk = "prompt-cache", spill-gib = 128, learn-gib = 128, learn-min-free-gib = 32, learn-daily-gib = 512 }
+settings = { TF_FLASHNEXT_KEPT = "host", TF_FLASHNEXT_GDN_SPLIT = "1", TF_FLASHNEXT_CHUNK_SOLO = "8192", TF_FLASHNEXT_ATTN_LANES = "1", TF_FLASHNEXT_ROLL_BATCH = "1", TF_FLASHNEXT_ROUTE_FUSED = "1", TF_FLASHNEXT_READOUT_DECODE = "1", TF_FLASHNEXT_HC_SLOT16 = "1", TF_FLASHNEXT_GDN_WY = "1", TF_FLASHNEXT_QSA_TC = "1", TF_FLASHNEXT_DENSE_TMA = "1", TF_FLASHNEXT_ATTN_SPLITKV = "1", TF_FLASHNEXT_MOE_FP4 = "1", TF_FLASHNEXT_KV_PAGES = "256", TF_FLASHNEXT_KV_PAGES_ALL = "1" }
 
-# Opt-in, never shipped: the routed experts in the pack's own math, NVFP4 rows against NVFP4 weights on the FP4
-# mma (patches/precision), on the optimised stack. It changes tokens, so it has its own rows in gates/hashes.json
-# and its own eval against default (README.md#the-w4a4-profile).
-[profile.w4a4]
-inherits = "optimised"
-flags = { precision = "checkpoint" }
-
-# Opt-in, not shipped: optimised plus the prefill levers that change long-prompt tokens, each with an eval against
-# default as good as default's own (README.md#the-fast-profile). Its levers run on every prompt pass, so it has its
-# own 12 decode hashes (gates/hashes.json).
-# On a 6000 its levers leave 0.07 GiB too little for 12 streams at 16384 tokens at the engine's default memory reserve
-# (1/32 of the card, 3.06 GiB): the reserve is 2.75 GiB here, and moe-fp4 inherits it (README.md#defaults-taken).
-[profile.fast]
-inherits = "optimised"
-settings = { TENSORFOLD_MEMORY_RESERVE_GIB = "2.75", TF_FLASHNEXT_HC_SLOT16 = "1", TF_FLASHNEXT_GDN_WY = "1", TF_FLASHNEXT_QSA_TC = "1", TF_FLASHNEXT_DENSE_TMA = "1", TF_FLASHNEXT_ATTN_SPLITKV = "1" }
-
-# Opt-in, not shipped: fast plus --precision checkpoint on the SM120/SM121 TMA warp-specialized persistent
-# FP4xFP4 routed MoE kernels (patches/moe-fp4). Its levers run on every prompt pass, so it has its own 12 decode
-# hashes (gates/hashes.json); HC_SLOT16 bf16 routed slots (README.md#the-moe-fp4-profile). It keeps fast's QSA_TC.
-[profile.moe-fp4]
-inherits = "fast"
-flags = { precision = "checkpoint" }
-settings = { TF_FLASHNEXT_MOE_FP4 = "1" }
-
-# moe-fp4@rtx6000x1 runs 16K x 12 at a 2.75 GiB reserve with only ~0.07-0.31 GiB of headroom, so loading the BF16
-# vision tower risks OOM at boot. Opt out here until measured; Doug's beta gate measures vision fit on 262K x 8.
-[profile.moe-fp4.on.rtx6000x1]
-flags = { vision = false }
-
-[profile.moe-fp4.on.gb10x1]
-context = 65536
-parallel = 4
-settings = { TENSORFOLD_MEMORY_RESERVE_GIB = false }
-
-# Unshipped v2 default candidate (items 11 & 12): unifies the 256K NVMe-offload long-context default, shared KV page
-# pool, host-kept prompt states, automatic --vision, and the fast prefill stack. Replaces the 16K default vs 262K agent
-# split once GPU short-prompt ABBA, 256K parity, vision hash/eval and soak receipts clear on 6000 and Spark.
-# It keeps moe-fp4's CHUNK_SOLO=8192: patches/solo-pages fits an 8K solo pass beside the full 262K paged window.
-[profile.beta]
-inherits = "moe-fp4"
-context = 262144
-parallel = 8
-flags = { vision = true, prompt-cache-gib = 32, prompt-cache-disk = "prompt-cache", spill-gib = 128, learn-gib = 128, learn-min-free-gib = 32, learn-daily-gib = 512 }
-settings = { TF_FLASHNEXT_KV_PAGES = "256", TF_FLASHNEXT_KV_PAGES_ALL = "1", TENSORFOLD_MEMORY_RESERVE_GIB = false }
-
-[profile.beta.on.gb10x1]
+# One DGX Spark (GB10): the same window and streams, a 16 GiB RAM prompt cache in its unified memory.
+# NOT YET GATED ON A SPARK: this override stays "beta" until its gates pass there (hashes, soak, 262K fit); the
+# gated GB10 receipts ran these levers at 65,536 x 4. The schema has no field for that, so this comment carries it.
+[profile.default.on.gb10x1]
 context = 262144
 parallel = 8
 flags = { prompt-cache-gib = 16 }
 
-# The one lever outside the ship profile: NVFP4 accepts fewer drafts than FP8, so 12 greedy drafts is
-# measured by its own arm before it joins anything.
-[arm.drafts-greedy]
-base = "default"
-experiments = { TF_FLASHNEXT_DRAFTS_GREEDY = "12" }
-
-# Every switch this recipe knows, classified per docs/switch-policy.md. The ship profile's levers are product
-# rows (a served profile may set only product rows) whose reasons carry their evidence; every one of them is
-# expected, not yet proven exact at TP1, and the README says so beside each. DRAFTS_GREEDY is the one
-# experiment, set by its own arm.
+# Every switch this recipe knows, classified per docs/switch-policy.md: each is a product row default sets (a served
+# profile may set only product rows), whose reason carries its evidence; profile names in a reason are the arms
+# measured before default took their levers.
 [[switch]]
 name = "TF_FLASHNEXT_KEPT"
 kind = "product"
-reason = "where kept prompt states live: device pins main's memory layout on the reproduction reference, host frees VRAM for KV on the ship profile (the series' default on a discrete card)"
+reason = "where kept prompt states live: host frees VRAM for KV (the series' default on a discrete card); the prompt cache restores across PCIe"
 doc = "README.md#levers-and-switches"
 hardware = ["rtx6000x1"]
 
@@ -327,61 +258,46 @@ doc = "README.md#levers-and-switches"
 hardware = ["rtx6000x1"]
 
 [[switch]]
-name = "TF_FLASHNEXT_MOE_RT4"
-kind = "product"
-reason = "a prompt pass's routed down projection four row tiles a stage with coalesced fp32 stores (patches/moe-rt4): on one GB10 the same tokens (12 decode hashes, cold 8K and 32K rows) and cold 8K +1.4%, 32K +1.4% between two optimised arms within 0.1%; not yet measured on a 6000"
-doc = "README.md#levers-and-switches"
-hardware = ["rtx6000x1"]
-
-[[switch]]
 name = "TF_FLASHNEXT_HC_SLOT16"
 kind = "product"
-reason = "with MOE_RT4, a prompt pass's routed expert rows in bf16 for the hyper-connection writeback (patches/hc-slot16, the fast profile): on one GB10 cold 8K +4.6% and 32K +4.1% over optimised, on one 6000 +1.8% and +1.7%; other long-prompt tokens with MMLU 85.0, HumanEval 82.5 and 0/50 refusals as default; the 12 decode hashes unchanged"
-doc = "README.md#the-fast-profile"
+reason = "with MOE_RT4 or MOE_FP4, a prompt pass's routed expert rows in bf16 for the hyper-connection writeback (patches/hc-slot16): on one GB10 cold 8K +4.6% and 32K +4.1% over optimised, on one 6000 +1.8% and +1.7%; other long-prompt tokens with MMLU 85.0, HumanEval 82.5 and 0/50 refusals as default; the 12 decode hashes unchanged"
+doc = "README.md#the-prefill-levers"
 hardware = ["rtx6000x1"]
 
 [[switch]]
 name = "TF_FLASHNEXT_GDN_WY"
 kind = "product"
-reason = "a prompt pass's DeltaNet layers as a chunked WY recurrence on bf16 Tensor-Core tiles (patches/gdn-wy, the fast profile): on one GB10 cold 8K +3.3% and 32K +2.5% over fast without it, other long-prompt tokens with MMLU 85.0, HumanEval 82.5 and 0/50 refusals as default; the 12 decode hashes unchanged. On a 188-SM 6000 (patches/gdn-v2) it runs the v2 form: moe-fp4 +11.0% at cold 8K and +10.9% at 32K over the same build without it (fast +9.6% and +9.4%), ahead of vLLM 0.34 by 8.7% and 9.3%; its v3 form (patches/gdn-v3) moe-fp4 +3.2% and +2.7% more, 11.2% and 12.3% ahead of vLLM, MMLU 83.5 and HumanEval 80.0; its v3.1 form (patches/gdn-v31) moe-fp4 +3.1% and +2.8% more on a Server Edition 6000, GDN 70.9 to 52.6 ms an 8K pass, MMLU 83.5 and HumanEval 82.5, a GB10 unchanged"
-doc = "README.md#the-fast-profile"
+reason = "a prompt pass's DeltaNet layers as a chunked WY recurrence on bf16 Tensor-Core tiles (patches/gdn-wy): on one GB10 cold 8K +3.3% and 32K +2.5% over fast without it, other long-prompt tokens with MMLU 85.0, HumanEval 82.5 and 0/50 refusals as default; the 12 decode hashes unchanged. On a 188-SM 6000 (patches/gdn-v2) it runs the v2 form: moe-fp4 +11.0% at cold 8K and +10.9% at 32K over the same build without it (fast +9.6% and +9.4%), ahead of vLLM 0.34 by 8.7% and 9.3%; its v3 form (patches/gdn-v3) moe-fp4 +3.2% and +2.7% more, 11.2% and 12.3% ahead of vLLM, MMLU 83.5 and HumanEval 80.0; its v3.1 form (patches/gdn-v31) moe-fp4 +3.1% and +2.8% more on a Server Edition 6000, GDN 70.9 to 52.6 ms an 8K pass, MMLU 83.5 and HumanEval 82.5, a GB10 unchanged"
+doc = "README.md#the-prefill-levers"
 hardware = ["rtx6000x1"]
 
 [[switch]]
 name = "TF_FLASHNEXT_MOE_FP4"
 kind = "product"
-reason = "SM120/SM121 TMA warp-specialized and W-resident FP4xFP4 grouped MoE GEMM under --precision checkpoint (patches/moe-fp4, the moe-fp4 profile): on one GB10 bit-exact with w4a4 in FP32 mode (12/12 decode hashes, cold 8K f95c702eb707), and stacked with fast (HC_SLOT16 + GDN_WY) cold 8K +9.3% (2,734 vs 2,502 tok/s) and 32K +8.5% (2,636 vs 2,429 tok/s) with eval refusal 0/50, over-refusal 0/30, MMLU 84.5%, HumanEval 80.0%; not yet measured on a 6000"
-doc = "README.md#the-moe-fp4-profile"
+reason = "SM120/SM121 TMA warp-specialized and W-resident FP4xFP4 grouped MoE GEMM under --precision checkpoint (patches/moe-fp4): on one GB10 bit-exact with w4a4 in FP32 mode (12/12 decode hashes, cold 8K f95c702eb707), and stacked with fast (HC_SLOT16 + GDN_WY) cold 8K +9.3% (2,734 vs 2,502 tok/s) and 32K +8.5% (2,636 vs 2,429 tok/s) with eval refusal 0/50, over-refusal 0/30, MMLU 84.5%, HumanEval 80.0%; not yet measured on a 6000"
+doc = "README.md#the-fp4-routed-moe"
 hardware = ["rtx6000x1"]
 
 [[switch]]
 name = "TF_FLASHNEXT_QSA_TC"
 kind = "product"
-reason = "the prompt QSA block indexer's scores on bf16 Tensor-Core MMA tiles (patches/qsa-tc, the fast profile): on one GB10 cold 8K +1.4% and 32K +2.0% over fast without it, on one 6000 +0.5% and +1.6%; other long-prompt tokens with MMLU 85.0, HumanEval 82.5 and 0/50 refusals as default; the 12 decode hashes unchanged"
-doc = "README.md#the-fast-profile"
+reason = "the prompt QSA block indexer's scores on bf16 Tensor-Core MMA tiles (patches/qsa-tc): on one GB10 cold 8K +1.4% and 32K +2.0% over fast without it, on one 6000 +0.5% and +1.6%; other long-prompt tokens with MMLU 85.0, HumanEval 82.5 and 0/50 refusals as default; the 12 decode hashes unchanged"
+doc = "README.md#the-prefill-levers"
 hardware = ["rtx6000x1"]
 
 [[switch]]
 name = "TF_FLASHNEXT_DENSE_TMA"
 kind = "product"
-reason = "SM120/SM121 warp-specialized 2D-TMA (X) + 1D-TMA (W) BF16 dense GEMM directly on qmmf K64 packed layout (patches/dense-tma, the fast profile and inherited by moe-fp4): on one GB10 ABBA over moe-fp4 cold 8K +4.0% (2,858.9 vs 2,750.0 tok/s) and 32K +2.5% (2,760.8 vs 2,692.5 tok/s, peak 2,799.3), and on fast cold 8K 2,606.5 (+3.4%) and 32K 2,557.2 (+3.3%), cutting dense BF16 GEMMs by 108.9 ms/pass on nsys; eval refusal 0/50, over-refusal 0/30, MMLU 84.5%, HumanEval 80.0%; all 12 decode hashes unchanged; not yet measured on a 6000"
-doc = "README.md#the-fast-profile"
+reason = "SM120/SM121 warp-specialized 2D-TMA (X) + 1D-TMA (W) BF16 dense GEMM directly on qmmf K64 packed layout (patches/dense-tma): on one GB10 ABBA over moe-fp4 cold 8K +4.0% (2,858.9 vs 2,750.0 tok/s) and 32K +2.5% (2,760.8 vs 2,692.5 tok/s, peak 2,799.3), and on fast cold 8K 2,606.5 (+3.4%) and 32K 2,557.2 (+3.3%), cutting dense BF16 GEMMs by 108.9 ms/pass on nsys; eval refusal 0/50, over-refusal 0/30, MMLU 84.5%, HumanEval 80.0%; all 12 decode hashes unchanged; not yet measured on a 6000"
+doc = "README.md#the-prefill-levers"
 hardware = ["rtx6000x1"]
 
 [[switch]]
 name = "TF_FLASHNEXT_ATTN_SPLITKV"
 kind = "product"
-reason = "split-KV per-warp prompt attention (patches/attn-splitkv, the fast profile and inherited by moe-fp4; contiguous and paged, zero block sync in KV loop, P in MMA registers, 128B swizzle): on one GB10 ABBA over moe-fp4 cold 8K +5.0% (2,885.5 vs 2,747.4 tok/s) and 32K +5.8% (2,842.2 vs 2,686.8 tok/s), and on fast cold 8K 2,623.7 (+4.1%) and 32K 2,589.3 (+4.6%), cutting prompt attention from 374.1 to 230.5 ms/pass (-38.4%); eval refusal 0/50, over-refusal 0/30, MMLU 84.0%, HumanEval 80.0%; all 12 decode hashes unchanged; not yet measured on a 6000"
-doc = "README.md#the-fast-profile"
+reason = "split-KV per-warp prompt attention (patches/attn-splitkv; contiguous and paged, zero block sync in KV loop, P in MMA registers, 128B swizzle): on one GB10 ABBA over moe-fp4 cold 8K +5.0% (2,885.5 vs 2,747.4 tok/s) and 32K +5.8% (2,842.2 vs 2,686.8 tok/s), and on fast cold 8K 2,623.7 (+4.1%) and 32K 2,589.3 (+4.6%), cutting prompt attention from 374.1 to 230.5 ms/pass (-38.4%); eval refusal 0/50, over-refusal 0/30, MMLU 84.0%, HumanEval 80.0%; all 12 decode hashes unchanged; not yet measured on a 6000"
+doc = "README.md#the-prefill-levers"
 hardware = ["rtx6000x1"]
-
-[[switch]]
-name = "TENSORFOLD_MEMORY_RESERVE_GIB"
-kind = "product"
-reason = "the fast profile (and moe-fp4, which inherits it) serves 12 streams at 16384 tokens on one 6000 at a 2.75 GiB reserve; at the default 3.06 GiB both refuse the boot by 0.07 GiB. default, optimised and agent (262,144 x 8) keep the engine default and boot with it"
-doc = "README.md#defaults-taken"
-hardware = ["rtx6000x1"]
-receipt = "README.md#defaults-taken"
 
 [[switch]]
 name = "TF_FLASHNEXT_KV_PAGES"
@@ -394,15 +310,7 @@ receipt = "docs/CAPACITY.md"
 [[switch]]
 name = "TF_FLASHNEXT_KV_PAGES_ALL"
 kind = "product"
-reason = "puts the engine's own stream on the pool too (patches/dynkv), so no idle window is held: the agent profile's 262,144 x 8 boots with 8 streams on one shared pool; on one GB10 the same 12 token hashes"
+reason = "puts the engine's own stream on the pool too (patches/dynkv), so no idle window is held: default's 262,144 x 8 boots with 8 streams on one shared pool; on one GB10 the same 12 token hashes"
 doc = "README.md#levers-and-switches"
 hardware = ["rtx6000x1"]
 receipt = "docs/CAPACITY.md"
-
-[[switch]]
-name = "TF_FLASHNEXT_DRAFTS_GREEDY"
-kind = "experiment"
-owner = "recipe-maintainer"
-decides = "ABBA of arm drafts-greedy against profile default on one RTX PRO 6000, bar 3%; NVFP4 accepts fewer drafts than FP8, so it is measured alone"
-added = "2026-11-27"
-expires = "2027-02-25"

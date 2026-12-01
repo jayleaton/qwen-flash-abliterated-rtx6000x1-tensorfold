@@ -1,7 +1,8 @@
 # Known issues
 
 Rows marked *old pin* are ported from an earlier one-GPU recipe and were measured on its pin; the rest are this
-recipe's own.
+recipe's own. Sections that name `optimised`, `agent`, `w4a4` or the 16,384-token `default` are pre-promotion: the
+recipe now ships one `default`, the former `moe-fp4` stack at `agent`'s 262,144 x 8 paged window.
 
 ## The shipped weights load through the `patches/loader` series
 

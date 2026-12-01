@@ -1,7 +1,7 @@
 # Qwen3.8 Flash Next, abliterated NVFP4, on 1x RTX PRO 6000 or 1x DGX Spark with TensorFold
 
-One `recipe.toml` plus what is the model's own: its weights' checksums, its gate tables, its profiles and the
-arms that measure its levers. The kit this repository hosts runs the rest (`recipe fetch`, `prepare`, `serve`,
+One `recipe.toml` plus what is the model's own: its weights' checksums, its gate tables and its one profile,
+`default`. The kit this repository hosts runs the rest (`recipe fetch`, `prepare`, `serve`,
 `gate`, `bench`, `soak`); start from the repository [README](../README.md) for the results and the quick start.
 
 ## What it serves
@@ -19,69 +19,64 @@ arms that measure its levers. The kit this repository hosts runs the rest (`reci
 
 ## Where it came from
 
-The `default` profile is the one-GPU profile of an earlier, unpublished NVFP4 recipe for this card, rendered to
-the same serve arguments. That recipe's measured rows are kept in [docs/PERFORMANCE.md](docs/PERFORMANCE.md) and
-[docs/CAPACITY.md](docs/CAPACITY.md) with a *measured on the old pin* label; this recipe's own numbers are in the
-repository [README](../README.md) and [RUNBOOK](../RUNBOOK.md), and what is still open in
+This recipe started from the one-GPU profile of an earlier, unpublished NVFP4 recipe for this card (16,384 x 16,
+every lane off), which the control pack still reproduces (`gates/control.hashes.json`). That recipe's measured rows
+are kept in [docs/PERFORMANCE.md](docs/PERFORMANCE.md) and [docs/CAPACITY.md](docs/CAPACITY.md) with a *measured on
+the old pin* label; this recipe's own numbers are in the repository [README](../README.md) and [RUNBOOK](../RUNBOOK.md), and what is still open in
 [docs/KNOWN-ISSUES.md](docs/KNOWN-ISSUES.md).
 
-## Profiles
+## The profile
 
 | profile | serves | note |
 | --- | --- | --- |
-| `default` | one GPU, `--context 16384 --parallel 16`, `KEPT=device` | the shipped profile: every lane off, gated and soaked, and the reproduction reference; `KEPT=device` pins main's memory layout for that check |
-| `optimised` | `--parallel 12`: `GDN_SPLIT`, `CHUNK_SOLO` 8192, `ATTN_LANES`, `ROLL_BATCH`, `ROUTE_FUSED`, `READOUT_DECODE`, `MOE_RT4`, `KEPT=host` | every one-GPU lever: cold 8K +4.6%, x12 +8% code and +12% chat over `default`, one stream flat; not soaked yet |
-| `agent` | `optimised` less `CHUNK_SOLO` at `--context 262144 --parallel 8`, every stream on one shared K/V page pool, prompt cache 32 GiB in host RAM and on disk ([below](#prompt-states-on-nvme)) | the coding-agent window, where agents stop compacting and mis-quoting `edit` text: short chats cost little, one session can grow to 262,144 tokens; gated and soaked on a GB10 and on a 6000 (RUNBOOK G2-G9) |
-| `fast` | `optimised` plus `HC_SLOT16`, `GDN_WY`, `QSA_TC` | opt-in, not shipped: the prefill levers that change long-prompt tokens, each with default's eval; cold 8K about +7% over `optimised` on a GB10, +2.3% on a 6000 ([below](#the-fast-profile)) |
-| `moe-fp4` | `fast` plus `--precision checkpoint`, `MOE_FP4` | opt-in, not shipped: SM120/SM121 TMA warp-specialized and W-resident FP4xFP4 routed MoE stacked with `fast` (all its levers, `QSA_TC` included); cold 8K 2,760 tok/s on a GB10 ([below](#the-moe-fp4-profile)) |
-| `w4a4` | `optimised` plus `--precision checkpoint` | opt-in, not shipped: the routed experts in the pack's own NVFP4 x NVFP4 math; other tokens, its own hash rows; measured on a GB10 only ([below](#the-w4a4-profile)) |
+| `default` | one GPU, `--context 262144 --parallel 8`, `--precision checkpoint`, `--vision`, every lever below, every stream on one shared K/V page pool, prompt cache 32 GiB in host RAM and on disk ([below](#prompt-states-on-nvme)) | the shipped profile: the model's whole window, so coding agents stop compacting their history; short chats cost little and one session can grow to 262,144 tokens. On a GB10 (`on.gb10x1`) the same with a 16 GiB RAM cache, **not yet gated on a Spark** |
+
+Deployment choices are serve flags after `--`, not profiles: `-- --context 65536 --parallel 4`, `-- --port 8080`,
+or `--nvme-path /nvme/tf-prompts` for the disk tier's folder.
 
 ## Levers and switches
 
-The `optimised` stack as a whole is measured on one 6000 against `default` (the RUNBOOK's R3 row), with the same
-tokens: the bench holds every cell to the recorded token hash, and `agent`, which carries every lever but
-`CHUNK_SOLO`, passes the hash gate. Each lever's own share is not measured: the numbers below come from earlier
-recipes' sessions on other pins and cards. The [switch policy](../docs/switch-policy.md) lets a served profile set
-only product rows, so each carries its evidence in its reason; a leave-one-out ABBA at the 3% bar would decide each
-lever alone.
+`default` carries every lever that passed its gates. Each lever's own share comes from the A B B A rows in the
+sections below or from earlier recipes' sessions on other pins and cards. The [switch policy](../docs/switch-policy.md)
+lets a served profile set only product rows, so each carries its evidence in its reason.
 
-| switch | on | expected from | measured alone at TP1? |
-| --- | --- | --- | --- |
-| `TF_FLASHNEXT_GDN_SPLIT` | `optimised` | **measured** +9.7% cold 32K on one 6000 on the old pin, exact ([PERFORMANCE](docs/PERFORMANCE.md)) | not on this pin |
-| `TF_FLASHNEXT_CHUNK_SOLO=8192` | `optimised` | +15-23% solo prefill on a 6000-class card | no |
-| `TF_FLASHNEXT_ATTN_LANES` | `optimised` | +2.5% one card elsewhere, +1.3-1.6% at x8/x16 | no |
-| `TF_FLASHNEXT_ROLL_BATCH` | `optimised` | part of a measured +4.3% decode stack, alone within noise | no |
-| `TF_FLASHNEXT_ROUTE_FUSED` | `optimised` | the NVFP4 plan path never ran on a GPU | no |
-| `TF_FLASHNEXT_READOUT_DECODE` | `optimised` | small decode gain elsewhere | no |
-| `TF_FLASHNEXT_MOE_RT4` | `optimised` | **measured** on one GB10 (`patches/moe-rt4`): the same tokens, 12 decode hashes and the cold 8K and 32K rows; cold 8K +1.4%, 32K +1.4% between two `optimised` arms within 0.1% | on a GB10; not on a 6000 |
-| `TF_FLASHNEXT_HC_SLOT16` | `fast` | **measured** on one GB10 (`patches/hc-slot16`): cold 8K +4.6%, 32K +4.1% over `optimised`; on one 6000 +1.8%, +1.7%; other long-prompt tokens, default's eval ([below](#the-fast-profile)) | on a GB10 and a 6000 |
-| `TF_FLASHNEXT_GDN_WY` | `fast` | **measured** on one GB10 (`patches/gdn-wy`): cold 8K +3.3%, 32K +2.5% over `fast` without it; on one 6000 its v2 form (`patches/gdn-v2`): `moe-fp4` +11.0% and +10.9%, v3 (`patches/gdn-v3`) +3.2% and +2.7% more, and v3.1 (`patches/gdn-v31`) +3.1% and +2.8% more; other long-prompt tokens, eval within the gate ([below](#gdn-v2-on-wide-parts)) | on a GB10 and a 6000 |
-| `TF_FLASHNEXT_QSA_TC` | `fast`, `moe-fp4` | **measured** on one GB10 (`patches/qsa-tc`): cold 8K +1.4%, 32K +2.0% over `fast` without it; on one 6000 +0.5%, +1.6%; other long-prompt tokens, default's eval ([below](#the-fast-profile)) | on a GB10 and a 6000 |
-| `TF_FLASHNEXT_MOE_FP4` | `moe-fp4` | **measured** on one GB10 (`patches/moe-fp4`): bit-exact with `w4a4` in fp32 mode; stacked with `fast`, cold 8K +9.3%, 32K +8.5% over `fast` ([below](#the-moe-fp4-profile)) | on a GB10; not on a 6000 |
-| `TF_FLASHNEXT_KV_PAGES=256`, `_KV_PAGES_ALL=1` | `agent` | **measured** on one GB10: the same tokens as fixed windows, ABBA within 0.3% at the 3% bar, and on one 6000 within 1% ([CAPACITY](docs/CAPACITY.md#one-shared-kv-pool-agent)) | |
-| `TF_FLASHNEXT_KEPT=host` | `optimised`, `agent` | frees VRAM for KV, restores cross PCIe; tokens should not depend on it | no |
-| `TF_FLASHNEXT_KEPT=device` | `default` | main's memory layout, for the reproduction check | n/a (a placement, not a lever) |
-| `TF_FLASHNEXT_DRAFTS_GREEDY=12` | the `drafts-greedy` arm | +5% greedy decode elsewhere; NVFP4 accepts fewer drafts, so it is measured alone | no |
+| switch | expected from | measured alone at TP1? |
+| --- | --- | --- |
+| `TF_FLASHNEXT_GDN_SPLIT` | **measured** +9.7% cold 32K on one 6000 on the old pin, exact ([PERFORMANCE](docs/PERFORMANCE.md)) | not on this pin |
+| `TF_FLASHNEXT_CHUNK_SOLO=8192` | +15-23% solo prefill on a 6000-class card; fits beside the paged window with `patches/solo-pages` ([below](#solo-prompt-passes-beside-a-paged-window)) | no |
+| `TF_FLASHNEXT_ATTN_LANES` | +2.5% one card elsewhere, +1.3-1.6% at x8/x16 | no |
+| `TF_FLASHNEXT_ROLL_BATCH` | part of a measured +4.3% decode stack, alone within noise | no |
+| `TF_FLASHNEXT_ROUTE_FUSED` | the NVFP4 plan path never ran on a GPU | no |
+| `TF_FLASHNEXT_READOUT_DECODE` | small decode gain elsewhere | no |
+| `TF_FLASHNEXT_HC_SLOT16` | **measured** (`patches/hc-slot16`): cold 8K +4.6%, 32K +4.1% on one GB10; +1.8%, +1.7% on one 6000 ([below](#the-prefill-levers)) | on a GB10 and a 6000 |
+| `TF_FLASHNEXT_GDN_WY` | **measured** (`patches/gdn-wy`): cold 8K +3.3%, 32K +2.5% on one GB10; on one 6000 the v2, v3 and v3.1 forms +11.0%, +3.2% and +3.1% more at 8K ([below](#gdn-v2-on-wide-parts)) | on a GB10 and a 6000 |
+| `TF_FLASHNEXT_QSA_TC` | **measured** (`patches/qsa-tc`): cold 8K +1.4%, 32K +2.0% on one GB10; +0.5%, +1.6% on one 6000 ([below](#the-prefill-levers)) | on a GB10 and a 6000 |
+| `TF_FLASHNEXT_DENSE_TMA` | **measured** (`patches/dense-tma`): cold 8K +4.0%, 32K +2.5% on one GB10 ([below](#the-prefill-levers)) | on a GB10 |
+| `TF_FLASHNEXT_ATTN_SPLITKV` | **measured** (`patches/attn-splitkv`): cold 8K +5.0%, 32K +5.8% on one GB10 ([below](#the-prefill-levers)) | on a GB10 |
+| `TF_FLASHNEXT_MOE_FP4` | **measured** (`patches/moe-fp4`, under `--precision checkpoint`): cold 8K +12.6%, 32K +12.1% on one GB10 ([below](#the-fp4-routed-moe)) | on a GB10 |
+| `TF_FLASHNEXT_KV_PAGES=256`, `_KV_PAGES_ALL=1` | **measured** on one GB10: the same tokens as fixed windows, ABBA within 0.3% at the 3% bar, and on one 6000 within 1% ([CAPACITY](docs/CAPACITY.md#one-shared-kv-pool-agent)) | |
+| `TF_FLASHNEXT_KEPT=host` | frees VRAM for KV, restores cross PCIe; tokens should not depend on it | no |
 
 Two pin caveats for every hash check: upstream now defaults `TF_FLASHNEXT_READOUT_FUSED` on for prompt
 passes (if a hash moves, isolate with `=0` before calling it a regression), and the series keeps prompt
 states in pinned host memory by default (`KEPT=host`).
 
-**Left out on purpose:** `TF_FLASHNEXT_HIDDEN_SUM` (changes tokens; banned outright), the two-GPU lanes
-(`--pp 2`, `OWNER_SLOTS`, `PEER_SLOTS`, `SPLIT_ROWS`: inert or refused at one rank), `KV_HOST` (measured
-5.6-5.9x slower), fp8 KV on NVFP4 (KL 0.0328 fails the 0.02 gate), deeper drafts (14/16 -3%), and
-`DRAFT_HEAD=affine4` (already this pin's default). **A follow-up, not wired:** the FP8 recipe's 0084
-(`TF_FLASHNEXT_PLE_EARLY`, `TF_FLASHNEXT_ROUND_TURN`), which this series does not carry.
+**Left out on purpose:** `TF_FLASHNEXT_MOE_RT4` (`patches/moe-rt4` runs only under `--precision full`; the series
+stays in the tree pin), `TF_FLASHNEXT_DRAFTS_GREEDY` (never measured), `TF_FLASHNEXT_HIDDEN_SUM` (changes tokens;
+banned outright), the two-GPU lanes (`--pp 2`, `OWNER_SLOTS`, `PEER_SLOTS`, `SPLIT_ROWS`: inert or refused at one
+rank), `KV_HOST` (measured 5.6-5.9x slower), fp8 KV on NVFP4 (KL 0.0328 fails the 0.02 gate), deeper drafts
+(14/16 -3%), and `DRAFT_HEAD=affine4` (already this pin's default). **A follow-up, not wired:** the FP8 recipe's
+0084 (`TF_FLASHNEXT_PLE_EARLY`, `TF_FLASHNEXT_ROUND_TURN`), which this series does not carry.
 
 ## Prompt states on NVMe
 
-`agent` sets upstream's disk tier: every prompt state the RAM cache keeps is also written to a folder and read back
+`default` sets upstream's disk tier: every prompt state the RAM cache keeps is also written to a folder and read back
 after an eviction from RAM or a server restart, so a long agent session is not prefilled again from its first token.
-These are serve flags in `[profile.agent]`, product settings under the [switch policy](../docs/switch-policy.md):
+These are serve flags in `[profile.default]`, product settings under the [switch policy](../docs/switch-policy.md):
 
 | flag | value | what it does |
 | --- | --- | --- |
-| `prompt-cache-disk` | `prompt-cache` | the folder, relative to where the server starts; **point it at an NVMe**: `recipe serve ... agent ENGINE MODEL -- --prompt-cache-disk /nvme/tf-prompts` (the last value wins) |
+| `prompt-cache-disk` | `prompt-cache` | the folder, relative to where the server starts; **point it at an NVMe**: `recipe serve ... --nvme-path /nvme/tf-prompts default ENGINE MODEL` |
 | `spill-gib` | 128 | a state the RAM cache evicts finishes its disk write first |
 | `learn-gib` | 128 | the most the store takes on disk (a 128K-token state is 3.8 GiB) |
 | `learn-min-free-gib` | 32 | past this free space, states stay in RAM only |
@@ -112,15 +107,18 @@ Hardware: the table is a GB10's (unified memory). On one 6000, where a state als
 cache (`KEPT=host`), the same sessions give the same tokens and take, cold / RAM / NVMe after eviction / NVMe after
 restart: 32K 6.18 / 1.23 / 4.37 / 1.61 s, 64K 10.14 / 1.40 / 2.59 / 2.11 s, 128K 17.17 / 1.89 / 5.63 / 3.09 s; a
 restore runs at about 1.85 GiB/s (RUNBOOK G6-G8, [KNOWN-ISSUES](docs/KNOWN-ISSUES.md)).
-`default` and `optimised` leave the tier off: a 16K prompt prefills in about 2 s on a 6000, about what reading
-its state back takes. Salted requests (`cache_salt`) stay in RAM.
+Salted requests (`cache_salt`) stay in RAM.
 
-## The `w4a4` profile
+**The sections from here to [Defaults taken](#defaults-taken) are pre-promotion:** they were measured when the levers
+were split over profiles (`optimised`, `agent`, `fast`, `moe-fp4`, `w4a4`). `default` is now the `moe-fp4` stack at
+`agent`'s window; `w4a4` and `MOE_RT4` went.
+
+## Checkpoint precision without the FP4 MoE (pre-promotion)
 
 The pack states an input scale beside every routed expert projection's weight scales: its quantizer calibrated NVFP4
 activations (W4A4), and the default path runs bf16 rows against the FP4 weights instead (W4A16). `patches/precision`
 adds `--precision checkpoint`, which takes the pack's own math on Blackwell's FP4 tensor cores; `w4a4` is `optimised`
-with that flag. It **changes tokens**, so it is opt-in, has its own rows in `gates/hashes.json`, and is not in
+with that flag. It **changes tokens**, so it was opt-in, had its own rows in `gates/hashes.json`, and was not in
 `ships`. `--precision full`, the default, runs as before: the patched GB10 binary gives all 12 recorded decode hashes
 and the cold 8K hash.
 
@@ -153,7 +151,7 @@ the kernel contract on sm_120 (46 checks); but against `optimised` cold 8K is **
 code x1 +5.6%, chat x1 +9.4%, code x12 -4.9%, chat x12 -3.4%, and on `default`'s 3,072-row passes cold 8K is -38.4%.
 nsys puts the FP4 experts at 326 ms of an 8K prompt against the BF16-row path's 195. Use it on a GB10 only.
 
-## The `fast` profile
+## The prefill levers
 
 `fast` is `optimised` plus the prefill levers whose long-prompt tokens differ from `default`'s. Each joins only after
 an eval against `default` as good as `default`'s own, gated before any timing run. Short prompts keep the 12 recorded
@@ -228,7 +226,7 @@ All 12 decode hashes match with the switch off and on, and the cold rows give on
 `04e454307ef7`, 32K `031b6c4ee24c`; 6000 8K `16307318fc93`, 32K `b3f8e73c2e55`). Both QSA TC kernels pass the
 kernel contract on sm_121 and sm_120 (gates 1 to 4, including exact FP32 sums at k 128 where fp16 sums would miss by
 about 7,000x). Eval with the `fast` flags against `default`: refusal 0/50, over-refusal 0/30, MMLU 85.0%, HumanEval
-82.5% on the GB10; MMLU 85.0, HumanEval 82.5 on the 6000. `moe-fp4` keeps it ([below](#the-moe-fp4-profile)).
+82.5% on the GB10; MMLU 85.0, HumanEval 82.5 on the 6000. `moe-fp4` keeps it ([below](#the-fp4-routed-moe)).
 
 `TF_FLASHNEXT_DENSE_TMA` (`patches/dense-tma`) runs SM120/SM121 warp-specialized 2D-TMA (`X`, 128B swizzle) + 1D-TMA
 (`W`) BF16 dense GEMMs directly on the `qmmf` K64 packed weight layout (`128x256x64` 2-stage for `N >= 4096`,
@@ -380,7 +378,7 @@ Cost, measured on the same 6000 (A B B A, a fresh server a cell, cache off, tok/
 Colab 6000 the earlier sections measured, main included. On a GB10, `moe-fp4` cold 8K 3,111 and 32K 3,055 against
 main's 3,114 and 3,063 (-0.1%, -0.3%). Unset, `optimised` gives main's cold rows on both builds (8K `16307318fc93`,
 32K `15ff5ab0b668`). Since short prompts now take the levers too, `moe-fp4` no longer reproduces `w4a4`'s decode
-hashes, nor `fast` `default`'s: each has its own row in `gates/hashes.json`, the same with the cache off and on, and
+hashes, nor `fast` `default`'s: each had its own row in `gates/hashes.json`, the same with the cache off and on, and
 16 concurrent copies agree. Eval gate against `default`: on the 6000 `moe-fp4` MMLU 83.0 (-2.0), HumanEval 82.5 (+0.0), `fast` MMLU 85.0
 (+0.0), HumanEval 82.5 (+0.0); on a GB10 `moe-fp4` MMLU 83.5 (-1.5), HumanEval 82.5 (+0.0).
 
@@ -473,7 +471,6 @@ Measured on one RTX PRO 6000 (GPU 0), engine tree `75187db1`, a fresh server a c
 - `default` and `moe-fp4` keep their 12/12 hashes and pass nondeterminism.
 - `moe-fp4` A B B A against tree `05f54cda`, two rounds: cold 8K 13,717, 13,623, 13,639 and 13,705, then 13,672,
   13,654, 13,673 and 13,477. The x1 suite's best tok/s is x1.001 (95% 0.999-1.002) and x1.002 (1.001-1.003).
-
 ## The n-gram stall at layer 1
 
 A prompt pass gathers its n-gram (PLE) rows on the host while layer 0 runs, and layer 1 waits for them: on a 6000,
@@ -499,7 +496,8 @@ eval as main (`moe-fp4` MMLU 83.5, HumanEval 82.5; `fast` 85.5, 82.5); a 30-minu
 requests, none failed). A GB10 gains +2.0% cold 8K and +2.1% 32K, tokens unchanged: its longer pass hides most of the
 gather. About 43 ms remain at layer 1: the gather's reads miss the page cache and its sort is serial.
 
-## The `moe-fp4` profile
+
+## The FP4 routed MoE
 
 `TF_FLASHNEXT_MOE_FP4` (`patches/moe-fp4`) replaces the `--precision checkpoint` prompt routed experts with SM120/SM121
 1D-TMA warp-specialized SwiGLU (`BM=64, BN=128, BK=256`, staging tiled inputs in `s.ple_part` with zero extra VRAM)
@@ -556,22 +554,17 @@ limits exact; all 6 `ck swiglu` kernels pass unchanged). Not yet measured on a 6
 
 ## Defaults taken
 
-- **`fast` and `moe-fp4` serve with `TENSORFOLD_MEMORY_RESERVE_GIB=2.75`** (`fast`'s settings, which `moe-fp4` inherits), not the engine's default
-  reserve of 1/32 of the card. On one RTX PRO 6000 (Server Edition, driver 580.178.04) its `--precision checkpoint`
-  weights take 79.55 GiB, and `--parallel 12` at 16384 tokens needs 11.36 GiB for its streams: the default 3.06 GiB
-  reserve leaves 11.29 GiB and the boot is refused, 2.9 GiB leaves 11.36 GiB and is still refused, 2.75 GiB boots
-  with 11.5 GiB (87,267 MiB in use). Three 30-minute soaks of `moe-fp4` with the prompt cache on ran at 2.75 GiB and
-  came back STABLE. The 16384 x 12 shape is unchanged. No other profile sets the reserve: `agent` (262,144 x 8)
-  boots on the same card with the default, 13.95 GiB of K/V pages after a 3.0 GiB reserve (83,711 MiB in use).
-  The recipe's hardware is `rtx6000x1`; a copy run on a unified-memory part should drop this setting.
-  `fast` (the same levers in the pack's own math) is refused the same way at the default: 11.36 GiB needed, 11.29
-  left. At 2.75 GiB it boots with 11.5 GiB for its streams. `default`, `optimised` and `agent` boot at the default
-  reserve (79,869 / 82,563 / 83,711 MiB in use).
+- **The engine's own memory reserve** (1/32 of the card, 3.0 GiB on a 6000): with `patches/solo-pages`, `default`'s
+  262,144 x 8 paged window boots beside `CHUNK_SOLO=8192` at it, 10.00 GiB of K/V pages
+  ([above](#solo-prompt-passes-beside-a-paged-window)). Pre-promotion, the 16,384 x 12 `fast` and `moe-fp4`
+  profiles needed `TENSORFOLD_MEMORY_RESERVE_GIB=2.75` on a 6000 (11.36 GiB needed for their streams, 11.29 left at
+  the default reserve); nothing sets it now.
 
 ## Gates
 
-`gates/hashes.json` holds the shipped pack's token hashes on one 6000 (`*`, and the `w4a4`, `fast` and `moe-fp4`
-rows) and the cold 8K row the bench's `cold.*` cell needs; `gates/spark.hashes.json` holds the same prompts' hashes on a GB10 (equal), and
+`gates/hashes.json` holds `default`'s token hashes on one 6000 (`*`: the two text prompts and `vision-red-square`)
+and the unsalted cold 8K row (`4fbb686c4b4c`) the bench's `cold.8192` cell needs; `gates/spark.hashes.json` holds
+the same prompts' hashes on a GB10 under the earlier baseline, a reference, never `default`'s expected row, and
 `gates/control.hashes.json` the earlier reference on the control pack, which this pin reproduces.
 `gates/conformance.json` is the conformance profile upstream's `tools/conformance.py` runs against the served
 window. The refusal and quality side has its own harness in [`eval/`](eval/README.md): deterministic suites scored
@@ -584,7 +577,7 @@ From the repository root (`recipe` is `bin/recipe`):
 
 ```sh
 recipe prepare --kit-dev --recipe qwen-flash-abliterated-rtx6000x1 ENGINE                # fetch the pin, apply the series, build
-recipe check --kit-dev qwen-flash-abliterated-rtx6000x1 --tree ENGINE                    # rules C1-C9 against the pin
+recipe check --kit-dev qwen-flash-abliterated-rtx6000x1 --tree ENGINE                    # rules C1-C13 against the pin
 recipe serve --kit-dev --recipe qwen-flash-abliterated-rtx6000x1 default ENGINE MODEL    # check, render, launch
 ```
 
