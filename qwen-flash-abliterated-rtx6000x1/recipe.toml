@@ -232,6 +232,11 @@ inherits = "fast"
 flags = { precision = "checkpoint" }
 settings = { TF_FLASHNEXT_MOE_FP4 = "1", TENSORFOLD_MEMORY_RESERVE_GIB = "2.75" }
 
+# moe-fp4@rtx6000x1 runs 16K x 12 at a 2.75 GiB reserve with only ~0.07-0.31 GiB of headroom, so loading the BF16
+# vision tower risks OOM at boot. Opt out here until measured; Doug's beta gate measures vision fit on 262K x 8.
+[profile.moe-fp4.on.rtx6000x1]
+flags = { vision = false }
+
 [profile.moe-fp4.on.gb10x1]
 context = 65536
 parallel = 4
@@ -244,7 +249,7 @@ settings = { TENSORFOLD_MEMORY_RESERVE_GIB = false }
 inherits = "moe-fp4"
 context = 262144
 parallel = 8
-flags = { prompt-cache-gib = 32, prompt-cache-disk = "prompt-cache", spill-gib = 128, learn-gib = 128, learn-min-free-gib = 32, learn-daily-gib = 512 }
+flags = { vision = true, prompt-cache-gib = 32, prompt-cache-disk = "prompt-cache", spill-gib = 128, learn-gib = 128, learn-min-free-gib = 32, learn-daily-gib = 512 }
 settings = { TF_FLASHNEXT_CHUNK_SOLO = false, TF_FLASHNEXT_KV_PAGES = "256", TF_FLASHNEXT_KV_PAGES_ALL = "1", TENSORFOLD_MEMORY_RESERVE_GIB = false }
 
 [profile.beta.on.gb10x1]

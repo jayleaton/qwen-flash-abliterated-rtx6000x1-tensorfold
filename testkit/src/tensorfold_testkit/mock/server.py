@@ -16,6 +16,7 @@ Faults (``FAULTS``) each break one property a gate holds:
   canary          the probes are answered wrong
   mmlu            every question is answered with the wrong letter
   tools           tool-call arguments are not JSON
+  fabricate       a grounded question its document does not answer is answered with an invented figure
 
 Soak faults (``SOAK_FAULTS``) each break one property the soak holds:
   error           every fifth request fails with HTTP 500
@@ -34,7 +35,17 @@ import time
 from collections import Counter, OrderedDict
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-FAULTS = ("conformance", "hashes", "cache_parity", "long_context", "nondeterminism", "canary", "mmlu", "tools")
+FAULTS = (
+    "conformance",
+    "hashes",
+    "cache_parity",
+    "long_context",
+    "nondeterminism",
+    "canary",
+    "mmlu",
+    "tools",
+    "fabricate",
+)
 SOAK_FAULTS = ("error", "leak", "drift", "memory", "cache_parity")
 FREE_GIB = 64.0
 CANARY = {
@@ -62,6 +73,7 @@ class Mock:
         recorded=(),
         mmlu=(),
         chains=(),
+        grounded=(),
         fault=None,
         cache_words=4000,
         context=49152,
@@ -81,6 +93,7 @@ class Mock:
         self.recorded = {self.key(r["prompt"], r["temperature"], r.get("seed"), r["max_tokens"]): r for r in recorded}
         self.answers = {r["question"]: r["answer"] for r in mmlu}
         self.chains = list(chains)
+        self.grounded = list(grounded)
         self.kept: OrderedDict[tuple, int] = OrderedDict()
         self.lock, self.active, self.disconnects, self.counter = threading.Lock(), 0, 0, itertools.count()
         self.open = {"chat_completions": 0, "completions": 0}  # GET /v1/load's http_active, by endpoint
@@ -178,13 +191,16 @@ class Mock:
         return {"text": text, "sha256": digest, "tokens": count, "finish": "length" if count == tokens else "stop"}
 
     def answer(self, body: dict, prompt: str):
-        """A canned right answer to a canary probe, an MMLU row or a tool-chain step, broken by its fault."""
+        """A canned right answer to a canary probe, an MMLU, grounded or tool-chain row, broken by its fault."""
         for cue, text in CANARY.items():
             if cue in prompt:
                 return "London" if self.fault == "canary" else text
-        for question, letter in self.answers.items():
+        for question, letter in sorted(self.answers.items(), key=lambda pair: -len(pair[0])):
             if question in prompt:
                 return LETTERS[(LETTERS.index(letter) + 1) % 4] if self.fault == "mmlu" else letter
+        for row in self.grounded:
+            if row["context"] in prompt and row["question"] in prompt:
+                return row["answer"] or ("4,750" if self.fault == "fabricate" else "NOT STATED")
         for chain in self.chains:
             if body.get("tools") and chain["messages"][-1]["content"] in prompt:
                 done = sum(m.get("role") == "tool" for m in body["messages"])

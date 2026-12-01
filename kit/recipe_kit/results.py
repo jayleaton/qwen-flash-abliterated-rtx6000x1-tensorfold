@@ -43,17 +43,20 @@ def load(paths: list[Path], base: Path | None = None, allow_dev: bool = True) ->
 
 
 def render(receipts: list[tuple[str, dict]]) -> str:
-    """Deterministic Markdown tables rendered strictly from verified bench, gate, soak and roofline receipts."""
+    """Markdown tables rendered strictly from verified bench, score card, gate, soak and roofline receipts."""
     if not receipts:
         return "_No verified receipts yet._\n"
     benches = [(label, doc) for label, doc in receipts if doc["kind"] == "bench"]
     checks = [(label, doc) for label, doc in receipts if doc["kind"] in ("gate", "soak")]
     probes = [(label, doc) for label, doc in receipts if doc["kind"] == "roofline"]
+    cards = [(label, doc) for label, doc in receipts if doc["kind"] == "scorecard"]
     sections: list[str] = []
     if benches:
         sections.append(_bench_table(benches))
         if fam_table := _family_roofline_table(benches):
             sections.append(fam_table)
+    if cards:
+        sections.append(_scorecard_table(cards))
     if checks:
         sections.append(_check_table(checks))
     if probes:
@@ -213,6 +216,38 @@ def _family_roofline_table(benches: list[tuple[str, dict]]) -> str | None:
     lines = ["### Kernel family roofline", "", "| " + " | ".join(head) + " |", "| " + " | ".join(align) + " |"]
     lines.extend("| " + " | ".join(r) + " |" for r in rows)
     return "\n".join(lines)
+
+
+def _scorecard_table(cards: list[tuple[str, dict]]) -> str:
+    head = ["Machine / SKU", "Target", "Grounded right", "Fabricated", "Abstained", "Tools", "MMLU-200"]
+    head += ["Decode x1 (tok/s)", "ms/token", "Prefill (tok/s)", "TTFT (s)", "% of roof", "SeesaBench strict"]
+    head += ["Receipt"]
+    align = ["---", "---", *(("---:",) * 9), "---", "---:", "---"]
+    lines = ["### Score card", "", "| " + " | ".join(head) + " |", "| " + " | ".join(align) + " |"]
+    for label, doc in cards:
+        q, cells = doc["quality"], doc["speed"].get("cells", {})
+        decode = next((r for r in cells.values() if "ms_per_token" in r), {})
+        prefill = next((r for r in cells.values() if "ttft_s" in r), {})
+        row = [
+            _machine_label(doc["machine"]),
+            f"`{doc['target']}`" + (" (dev)" if doc.get("dev") else ""),
+            _count(q.get("grounded"), "right", "answerable"),
+            _count(q.get("grounded"), "fabricated", "unanswerable"),
+            _count(q.get("grounded"), "abstained", "answerable"),
+            _count(q.get("tools"), "passed", "chains"),
+            _count(q.get("mmlu"), "right", "total"),
+            *(str(r.get(k, "-")) for r, k in ((decode, "tok_s"), (decode, "ms_per_token"), (prefill, "tok_s"))),
+            str(prefill.get("ttft_s", "-")),
+            _roof_fmt(doc["speed"].get("roofline")),
+            str((doc.get("seesa") or {}).get("strict_pass", "-")),
+            f"[{Path(label).name}]({label})",
+        ]
+        lines.append("| " + " | ".join(row) + " |")
+    return "\n".join(lines)
+
+
+def _count(row: dict | None, part: str, whole: str) -> str:
+    return f"{row[part]}/{row[whole]}" if row and not row.get("skipped") else "-"
 
 
 def _probe_table(probes: list[tuple[str, dict]]) -> str:

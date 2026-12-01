@@ -7,6 +7,8 @@ import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from tensorfold_testkit import sets
+
 MANIFEST = "recipe.toml"
 HEX40 = re.compile(r"[0-9a-f]{40}")
 GIT_URL = re.compile(r"https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+(\.git)?")
@@ -86,7 +88,17 @@ KEYS = {
     "arm": {"base", "experiments", "flags"},
     "mode": {"slot", "value", "applies", "sets", "receipt", "expires"},
     "switch": {"name", "kind", "reason", "doc", "hardware", "receipt", "owner", "decides", "added", "expires", "exact"},
-    "gates": {"conformance", "hashes", "checks", "mmlu200_min", "tool_chains"},
+    "gates": {
+        "conformance",
+        "hashes",
+        "checks",
+        "mmlu",
+        "mmlu200_min",
+        "tool_chains",
+        "grounded",
+        "grounded_min",
+        "grounded_max_fabricated",
+    },
     "bench": {"cells", "rounds", "bar", "control"},
     "soak": {"minutes", "workers", "probe_min"},
     "publish": {"exclude"},
@@ -248,6 +260,11 @@ def load(root: Path) -> Recipe:
     for key in ("gates", "bench", "soak", "publish", "topology"):
         if key in data:
             refuse_unknown(_table(data, key, path), key, f"{path} [{key}]")
+    for value in [v for v in data.get("gates", {}).values() if isinstance(v, str) and v.startswith(sets.PREFIX)]:
+        try:
+            sets.resolve(value)
+        except ValueError as e:
+            raise ManifestError(f"{path} [gates]: {e}") from None
     topo = _topology(data["topology"], f"{path} [topology]") if "topology" in data else TopologySpec()
     model_exacts = None
     if "model" in data:

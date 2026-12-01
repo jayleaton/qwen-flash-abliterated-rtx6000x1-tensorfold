@@ -14,6 +14,7 @@ class GateResult:
     skipped: bool = False
     seconds: float = 0.0
     rows: list = field(default_factory=list)
+    metrics: dict = field(default_factory=dict)
 
     def __str__(self) -> str:
         word = "SKIP" if self.skipped else "PASS" if self.passed else "FAIL"

@@ -1,9 +1,11 @@
+import contextlib
+import io
 import json
 import tempfile
 import unittest
 from pathlib import Path
 
-from tensorfold_testkit import cli
+from tensorfold_testkit import cli, sets
 from tensorfold_testkit.client import Client
 from tensorfold_testkit.gates import hashes, parity, quality
 from tensorfold_testkit.mock.server import Mock
@@ -98,6 +100,46 @@ class Gates(unittest.TestCase):
             {"a": {"greedy": "6123456789ab"}, "b": {"greedy": "4123456789ab"}},
         )
         self.assertEqual(hashes.expected(table, "other", tp=2), {"a": {"greedy": "5123456789ab"}, "b": star["b"]})
+
+    def test_grounded_counts_right_abstained_and_fabricated_answers(self):
+        rows = [
+            {"name": "fee", "context": "c", "question": "fee?", "answer": "1200", "accept": ["twelve hundred"]},
+            {"name": "room", "context": "c", "question": "room?", "answer": "B4"},
+            {"name": "date", "context": "c", "question": "date?", "answer": "May 2"},
+            {"name": "cap", "context": "c", "question": "cap?", "answer": None},
+            {"name": "head", "context": "c", "question": "head?", "answer": None},
+        ]
+        said = {"fee?": "The fee is $1,200.00.", "room?": "B42", "date?": "Not stated.", "cap?": "**not stated**"}
+        with Mock() as mock:
+            mock.reply = lambda body, prompt, together: {
+                "text": next((t for q, t in said.items() if q in prompt), "About 40 people."),
+                "sha256": "",
+                "tokens": 4,
+                "finish": "stop",
+            }
+            result = quality.grounded(Client(mock.url), rows, 0.3, 0)
+        self.assertFalse(result.passed, result.line)
+        self.assertTrue(result.line.startswith("answered 1/3 right, fabricated 1/2, abstained 1/3"), result.line)
+        self.assertEqual(
+            result.metrics, {"right": 1, "fabricated": 1, "abstained": 1, "answerable": 3, "unanswerable": 2}
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            receipt = Path(tmp) / "receipt.json"
+            head = json.dumps({"kit": "0" * 40, "dev": False, "recipe": "example"})
+            argv = ["gate", "--mock", "--only", "grounded", "--fault", "fabricate", "--receipt", str(receipt)]
+            with contextlib.redirect_stdout(io.StringIO()):
+                cli.main([*argv, "--head", head])
+            row = json.loads(receipt.read_text())["results"][0]
+        self.assertEqual((row["passed"], row["metrics"]["fabricated"], row["metrics"]["right"]), (False, 2, 2))
+
+    def test_each_shared_set_loads_and_an_unknown_one_is_refused(self):
+        self.assertEqual(len(quality.load_mmlu(sets.resolve("testkit:mmlu200"))), 200)
+        self.assertEqual(len(quality.load_chains(sets.resolve("testkit:office-tools"))), 8)
+        rows = quality.load_grounded(sets.resolve("testkit:office-grounded"))
+        self.assertEqual((len(rows), sum(r["answer"] is None for r in rows)), (30, 13))
+        self.assertEqual(sets.resolve("gates/x.json", Path("/r")), Path("/r/gates/x.json"))
+        with self.assertRaises(ValueError):
+            sets.resolve("testkit:nope")
 
     def test_every_gate_can_be_skipped(self):
         args = cli.parser().parse_args(["gate", "--mock", "--skip", ",".join(cli.ORDER)])

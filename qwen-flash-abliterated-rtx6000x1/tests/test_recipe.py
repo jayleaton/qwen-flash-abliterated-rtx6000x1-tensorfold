@@ -131,6 +131,10 @@ class Profiles_(unittest.TestCase):
         hw6000, hwgb10 = hardware.load("rtx6000x1"), hardware.load("gb10x1")
         default_r = profiles.render_for(recipe, plan(), "default", hw6000)
         self.assertIn("--vision", default_r.args)
+        moe_6000 = profiles.render_for(recipe, plan(), "moe-fp4", hw6000)
+        self.assertNotIn("--vision", moe_6000.args)
+        moe_gb10 = profiles.render_for(recipe, plan(), "moe-fp4", hwgb10)
+        self.assertIn("--vision", moe_gb10.args)
 
         beta_6000 = profiles.render_for(recipe, plan(), "beta", hw6000)
         self.assertEqual(beta_6000.args[:4], ["--context", "262144", "--parallel", "8"])

@@ -6,6 +6,8 @@ import argparse
 import difflib
 import json
 import os
+import posixpath
+import re
 import subprocess
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -17,6 +19,7 @@ SYNC_FILES = ("Makefile", "pyproject.toml", "CONTRIBUTING.md")
 SYNC_DOCS_DIR = "docs"
 SYNC_RECORD = ".kit-sync.json"
 SKIP_PARTS = frozenset({"__pycache__", ".git", ".pytest_cache", ".mypy_cache", ".ruff_cache"})
+MD_LINK = re.compile(r"(\[[^\]]+\]\()([^)\s]+)(\))")
 
 
 @dataclass
@@ -89,12 +92,33 @@ def _expected_map(source: Path, dest: Path) -> dict[str, Path]:
     return dict(sorted(mapping.items()))
 
 
+def _rewrite_kit_doc_links(text: str) -> str:
+    """Adjust repo-root relative Markdown links in README.md when synced to docs/KIT.md."""
+
+    def repl(match: re.Match[str]) -> str:
+        prefix, target, suffix = match.groups()
+        if target.startswith(("http://", "https://", "mailto:", "#", "/", "../")):
+            return match.group(0)
+        path, sep, frag = target.partition("#")
+        adjusted = posixpath.relpath(path, SYNC_DOCS_DIR)
+        return f"{prefix}{adjusted}{sep}{frag}{suffix}"
+
+    return MD_LINK.sub(repl, text)
+
+
+def _expected_bytes(rel: str, src: Path) -> bytes:
+    raw = src.read_bytes()
+    if rel == f"{SYNC_DOCS_DIR}/KIT.md":
+        return _rewrite_kit_doc_links(raw.decode("utf-8")).encode("utf-8")
+    return raw
+
+
 def _is_executable(path: Path) -> bool:
     return bool(os.stat(path).st_mode & 0o111)
 
 
-def _same_file(src: Path, dst: Path) -> bool:
-    return src.read_bytes() == dst.read_bytes() and _is_executable(src) == _is_executable(dst)
+def _same_file(rel: str, src: Path, dst: Path) -> bool:
+    return _expected_bytes(rel, src) == dst.read_bytes() and _is_executable(src) == _is_executable(dst)
 
 
 def _previously_synced(dest: Path) -> list[str]:
@@ -130,7 +154,7 @@ def diff_template(source: Path, dest: Path, prune: bool = False) -> Diff:
         dst = dest / rel
         if not dst.is_file():
             added.append(rel)
-        elif not _same_file(src, dst):
+        elif not _same_file(rel, src, dst):
             modified.append(rel)
     stale = {rel for rel in _previously_synced(dest) if rel not in mapping and (dest / rel).is_file()}
     if prune:
@@ -147,7 +171,7 @@ def format_patch(diff: Diff) -> str:
         dst = diff.dest / rel
         src = diff.mapping.get(rel)
         old_bytes = dst.read_bytes() if dst.is_file() else b""
-        new_bytes = src.read_bytes() if src and src.is_file() else b""
+        new_bytes = _expected_bytes(rel, src) if src and src.is_file() else b""
         if b"\0" in old_bytes[:8192] or b"\0" in new_bytes[:8192]:
             chunks.append(f"Binary files a/{rel} and b/{rel} differ\n")
             continue
@@ -171,7 +195,7 @@ def apply_sync(source: Path, dest: Path, dry_run: bool = False, prune: bool = Fa
     for rel in diff.added + diff.modified:
         src, dst = diff.mapping[rel], dest / rel
         dst.parent.mkdir(parents=True, exist_ok=True)
-        dst.write_bytes(src.read_bytes())
+        dst.write_bytes(_expected_bytes(rel, src))
         dst.chmod(0o755 if _is_executable(src) else 0o644)
     for rel in diff.removed:
         target = dest / rel

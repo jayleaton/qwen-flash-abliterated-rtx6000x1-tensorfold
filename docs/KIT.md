@@ -7,9 +7,9 @@ fetches and patches the engine, builds it, and (in later steps) serves, gates, b
 | --- | --- |
 | `kit/` | the `recipe` command |
 | `testkit/` | the shared test framework, its own package and version: the served gates, ABBA, soak, receipts and a stand-in server |
-| `hardware/` | shared hardware profiles; [the format](hardware/README.md) |
-| `templates/recipe/` | [the starting recipe](templates/recipe/README.md) that `recipe new` writes, pinned to upstream TensorFold main |
-| `docs/` | [the manifest schema](docs/SCHEMA.md) and [the switch policy](docs/switch-policy.md) |
+| `hardware/` | shared hardware profiles; [the format](../hardware/README.md) |
+| `templates/recipe/` | [the starting recipe](../templates/recipe/README.md) that `recipe new` writes, pinned to upstream TensorFold main |
+| `docs/` | [the manifest schema](SCHEMA.md) and [the switch policy](switch-policy.md) |
 | `tests/fixtures/` | two synthetic recipes the tests run: `example-single` (two cards, modes, arms, recorded ABBA, soak and replies) and `example-multi` (five engines on four backends) |
 
 ## Commands
@@ -26,13 +26,14 @@ unless `--kit-dev` is passed, and the output is then stamped `dev:`.
 | `recipe update-engine DEST` | move the pin to upstream main's head (or `--rev`), apply the series, record the new tree |
 | `recipe check [DIR]` | rules C1 to C9 over modes, switches, profiles and arms; C8 against each engine's names that `recipe fetch` recorded, or `--tree DIR` |
 | `recipe serve TARGET ENGINE_DIR MODEL` | check, capabilities check, then start every rank of a profile or arm; `--dry-run` prints them |
-| `recipe gate [TARGET]` | the served gates against `--url` (default the recipe's port on this host): conformance with every plant, token hashes, nondeterminism, canary, MMLU and tool chains; `--quick` runs greedy hashes only, `--skip`/`--only` choose gates, `--mock` runs them against the stand-in |
+| `recipe gate [TARGET]` | the served gates against `--url` (default the recipe's port on this host): conformance with every plant, token hashes, nondeterminism, canary, MMLU, grounded answers and tool chains; `--quick` runs greedy hashes only, `--skip`/`--only` choose gates, `--mock` runs them against the stand-in |
 | `recipe bench A B ENGINE_DIR MODEL` | ABBA two profiles or arms on this host inside a control arm, below; `--quick` runs one A B pass, `--mock` runs every arm on the stand-in |
 | `recipe soak TARGET ENGINE_DIR MODEL` | mixed traffic with cancels on one fresh server for `[soak] minutes`, at the hardware profile's floors, below; `--mock` soaks the stand-in |
 | `recipe kit DEST ENGINE_DIR` | bundle the recipe's files, the built engine, the pinned tree's tools and this kit with `MANIFEST.txt` and `SHA256SUMS`, plus a `.tar.gz`; `--verify BUNDLE` checks one |
 | `recipe env FILE...` | print `export` lines for KEY=VALUE files; a variable already set wins |
 | `recipe publish DEST` | write the public recipe tree from this recipe's committed files (`--rev`, default HEAD): all but `[publish] exclude`, plus the pinned kit release with its sha256 and `kit/recipe`, which checks it before every run; any publish-check finding, in the tree or the release, writes nothing |
 | `recipe publish-check [ROOT]` | scan a repo, and with `--history` its commits, for private details and credentials |
+| `recipe scorecard [TARGET]` | the same score card for every recipe: the shared sets (`testkit:office-grounded`, `testkit:office-tools`, `testkit:mmlu200`) on the served `--url` (grounded right, fabricated and abstained; tool chains; MMLU-200), and from a `recipe bench` receipt (`--bench`) the target's tok/s a cell with ms a token (decode x1) or time to first token (cold); `--seesa-csv FILE` adds a SeesaBench per-check CSV's split (strict, hallucination checks, tool tasks, tool structured checks, knowledge work), and `--seesa-runner CMD` (default `$RECIPE_SEESA_RUNNER`) runs the SeesaBench runner with `{url}`, `{model}` and `{out}` filled in to make that CSV; `python -m tensorfold_testkit seesa CSV...` prints the split alone; `--receipt` writes a `scorecard` receipt that `recipe results` renders |
 | `recipe results PATHS...` | render README results tables strictly from verified receipts (with machine SKU, power cap, topology, `% of roof` and per-family roofline tables); `--write` updates markers, `--check` fails on drift or a missing `% of roof` column |
 | `recipe roofline-probe` | run the GPU roofline microbenchmark (FP4/FP8/BF16 Tensor Core TFLOP/s, DRAM GB/s, L2 GB/s; `--mock` with no GPU), write a verified `roofline` receipt, and with `--write hardware/NAME.toml` record measured ceilings |
 | `recipe template-diff [DEST]` | diff template-owned kit files in a recipe copy against this kit (or `--from KIT`); exits 1 on drift, `--patch` prints unified diffs |
@@ -83,7 +84,8 @@ gate whose input is missing is skipped and says why.
 | `cache_parity` | a fresh salted prompt and its immediate repeat resume from the shipped prompt cache (`cached_tokens > 0`) with identical token hashes (never `--prompt-cache-gib 0`) | a resumed reply returns different tokens |
 | `nondeterminism` | 8 copies of one greedy and 8 of one seeded request, sent at once and seen open together in `GET /v1/load`, return one output a mode | a request beside another returns one of two outputs |
 | `canary` | three nonced probes hold their answers and do not look broken | wrong answers |
-| `mmlu` | `--mmlu FILE` rows answered right reach `[gates] mmlu200_min` (default 0.7) | wrong letters |
+| `mmlu` | `[gates] mmlu` rows (or `--mmlu FILE`; `testkit:mmlu200` is the shared set) answered right reach `[gates] mmlu200_min` (default 0.7) | wrong letters |
+| `grounded` | each `[gates] grounded` row (or `--grounded FILE`) asks a question about a document, to be answered with the value or `NOT STATED`: at most `grounded_max_fabricated` (default 0) of the questions the document does not answer get a value, and the answerable ones answered right reach `grounded_min` (default 0.8); the receipt holds right, fabricated and abstained as separate counts | `fabricate`: an invented figure where the document says nothing |
 | `tools` | each `[gates] tool_chains` chain calls its functions with JSON arguments and ends on its answer | arguments that are not JSON |
 
 `python -m tensorfold_testkit selftest` runs every gate on the stand-in, green clean and red with its own fault,

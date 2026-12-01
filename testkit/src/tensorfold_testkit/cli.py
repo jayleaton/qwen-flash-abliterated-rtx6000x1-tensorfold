@@ -11,13 +11,25 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 
-from . import bench, receipt, soak
+from . import bench, receipt, seesa, soak
 from .client import Client
 from .gates import GateResult, conformance, hashes, parity, quality, skipped, timed
 from .mock.server import FAULTS, SOAK_FAULTS, Mock
+from .sets import resolve
 
-ORDER = ("conformance", "hashes", "cache_parity", "long_context", "nondeterminism", "canary", "mmlu", "tools")
+ORDER = (
+    "conformance",
+    "hashes",
+    "cache_parity",
+    "long_context",
+    "nondeterminism",
+    "canary",
+    "mmlu",
+    "grounded",
+    "tools",
+)
 QUICK = ("hashes",)
+FAULT = {"grounded": "fabricate"}  # a gate's planted fault, where it is not named for the gate
 SAMPLE_MMLU = [
     {
         "question": "Which planet is closest to the Sun?",
@@ -25,6 +37,13 @@ SAMPLE_MMLU = [
         "answer": "B",
     },
     {"question": "What is 7 times 8?", "choices": ["54", "56", "64", "48"], "answer": "B"},
+]
+MEMO = "Office move: staff move to the third floor on 14 March. The movers' quote is $4,200, paid by facilities."
+SAMPLE_GROUNDED = [
+    {"name": "floor", "context": MEMO, "question": "Which floor do staff move to?", "answer": "third", "accept": ["3"]},
+    {"name": "quote", "context": MEMO, "question": "What is the movers' quote?", "answer": "4200"},
+    {"name": "parking", "context": MEMO, "question": "How many parking spaces come with the floor?", "answer": None},
+    {"name": "budget", "context": MEMO, "question": "What is the furniture budget?", "answer": None},
 ]
 SAMPLE_CHAINS = [
     {
@@ -58,6 +77,9 @@ class Inputs:
     tp: int = 1
     pp: int = 1
     long_context: tuple[int, ...] = ()
+    grounded: list | None = None
+    grounded_min: float = 0.8
+    grounded_max_fabricated: int = 0
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -122,6 +144,7 @@ def parser() -> argparse.ArgumentParser:
     soak_.add_argument("--mock", action="store_true", help="soak the stand-in")
     soak_.add_argument("--fault", choices=SOAK_FAULTS, help="with --mock: plant this fault")
     soak_.add_argument("--replay", type=Path, metavar="DIR", help="the verdict of soak.sh's log directory")
+    seesa.add_parser(commands)
     check = commands.add_parser("receipt", help="Verify receipts: schema, fields and the public-identifier rule.")
     check.set_defaults(run=run_receipt)
     check.add_argument("files", type=Path, nargs="+")
@@ -138,15 +161,21 @@ def _inputs(sub: argparse.ArgumentParser) -> None:
     sub.add_argument("--conformance", type=Path, help="a conformance profile in upstream's format")
     sub.add_argument("--tree", type=Path, help="the pinned engine tree, for its tools/conformance.py")
     sub.add_argument("--repeats", type=int, default=8, help="copies a mode in the nondeterminism gate (default 8)")
-    sub.add_argument("--mmlu", type=Path, help="MMLU rows as JSONL (question, choices, answer)")
+    sub.add_argument("--mmlu", type=resolve, help="MMLU rows as JSONL (question, choices, answer)")
     sub.add_argument("--mmlu-min", type=float, default=0.7, help="the share the mmlu gate must answer right")
-    sub.add_argument("--tool-chains", type=Path, help="tool chains as JSON")
+    sub.add_argument("--tool-chains", type=resolve, help="tool chains as JSON")
     sub.add_argument("--long-context", default="", help="comma-separated long-context probe lengths (e.g. 262144)")
+    sub.add_argument(
+        "--grounded", type=resolve, help="grounded rows as JSONL (name, context, question, answer or null)"
+    )
+    sub.add_argument("--grounded-min", type=float, default=0.8, help="the share of answerable rows to get right")
+    sub.add_argument("--grounded-max-fabricated", type=int, default=0, help="unanswerable rows that may be answered")
 
 
 def inputs(args, samples: bool = False) -> Inputs:
-    """The gates' data from the flags; samples fills MMLU and tool chains for the stand-in when none are given."""
+    """The gates' data from the flags; samples fills the answer gates' rows for the stand-in when none are given."""
     mmlu = quality.load_mmlu(args.mmlu) if args.mmlu else SAMPLE_MMLU if samples else None
+    grounded = quality.load_grounded(args.grounded) if args.grounded else SAMPLE_GROUNDED if samples else None
     chains = quality.load_chains(args.tool_chains) if args.tool_chains else SAMPLE_CHAINS if samples else None
     table = hashes.load(args.hashes) if args.hashes else None
     model, quick = getattr(args, "model", None), getattr(args, "quick", False)
@@ -168,6 +197,9 @@ def inputs(args, samples: bool = False) -> Inputs:
         tp,
         pp,
         long_ctx,
+        grounded=grounded,
+        grounded_min=args.grounded_min,
+        grounded_max_fabricated=args.grounded_max_fabricated,
     )
 
 
@@ -202,6 +234,10 @@ def _gate(name: str, given: Inputs, client: Client, fresh_url: str | None) -> Ga
         return timed(quality.canary, client)
     if name == "mmlu":
         return timed(quality.mmlu, client, given.mmlu, given.mmlu_min) if given.mmlu else skipped(name, "needs --mmlu")
+    if name == "grounded":
+        if not given.grounded:
+            return skipped(name, "needs --grounded")
+        return timed(quality.grounded, client, given.grounded, given.grounded_min, given.grounded_max_fabricated)
     return timed(quality.tools, client, given.chains) if given.chains else skipped(name, "needs --tool-chains")
 
 
@@ -246,6 +282,7 @@ def stand_in(given: Inputs, fault=None, replies=None):
     """The stand-in with its prompt cache, and a second one without, for conformance's resumed and evict."""
     replies = recorded(given.table, given.profile, given.tp, given.pp) if replies is None else replies
     data = {"recorded": replies, "mmlu": given.mmlu or (), "chains": given.chains or (), "fault": fault}
+    data["grounded"] = given.grounded or ()
     with Mock(**data) as warm, Mock(**data, cache_words=0) as fresh:
         yield warm, fresh
 
@@ -282,7 +319,7 @@ def selftest(given: Inputs, replies=None):
     def run(job):
         kind, name = job
         alone = Inputs(**{**given.__dict__, "plants": False})
-        with stand_in(alone, name if kind == "fault" else None, replies) as (warm, fresh):
+        with stand_in(alone, FAULT.get(name, name) if kind == "fault" else None, replies) as (warm, fresh):
             if kind == "plant":
                 return conformance.run(given.tree, given.conformance, warm.url, fresh.url, [name], name)[0]
             return gates(alone, warm.url, fresh.url, [name], echo=False)[0]
@@ -376,6 +413,7 @@ def run_mock(args) -> int:
     given = inputs(args, samples=True)
     if args.port:
         data = {"recorded": recorded(given.table, given.profile), "mmlu": given.mmlu, "chains": given.chains}
+        data["grounded"] = given.grounded
         cache = {"cache_words": 0} if args.no_cache else {}
         mock = Mock(
             name=args.name,

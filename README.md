@@ -118,21 +118,16 @@ bundles are coming next.
 
 ```sh
 # Fetch TensorFold at the pin, apply the patches, check the tree and build for GB10 (sm_121).
-GPU=spark bin/recipe prepare --kit-dev --recipe $R ENGINE
+bin/recipe prepare --recipe $R --hardware gb10x1 ENGINE
 
-# Serve on port 8090 (OpenAI API) with the exact environment and flags the GB10 receipts used.
-TF_FLASHNEXT_KEPT=host TF_FLASHNEXT_GDN_SPLIT=1 TF_FLASHNEXT_CHUNK_SOLO=8192 \
-TF_FLASHNEXT_ATTN_LANES=1 TF_FLASHNEXT_ROLL_BATCH=1 TF_FLASHNEXT_ROUTE_FUSED=1 \
-TF_FLASHNEXT_READOUT_DECODE=1 TF_FLASHNEXT_MOE_RT4=1 TF_FLASHNEXT_HC_SLOT16=1 \
-TF_FLASHNEXT_GDN_WY=1 TF_FLASHNEXT_QSA_TC=1 TF_FLASHNEXT_DENSE_TMA=1 \
-TF_FLASHNEXT_ATTN_SPLITKV=1 TF_FLASHNEXT_MOE_FP4=1 \
-ENGINE/zig-out/native/bin/tensorfold-native serve MODEL \
-  --name flash --precision checkpoint --context 65536 --parallel 4 --port 8090
+# Serve the fast prefill stack on port 8090 (64K context x 4 streams; gb10x1 auto-selected on Spark).
+bin/recipe serve --recipe $R moe-fp4 ENGINE MODEL
 ```
 
-`recipe.toml` on `main` still pins `sm_120` hardware, so `bin/recipe serve` checks the binary's `sm_121` kernels
-against `sm_120` and refuses; launching the built binary directly works on `main` today, and a single `spark`
-default is coming next.
+`recipe.toml` declares `[hardware] profiles = ["rtx6000x1", "gb10x1"]` with per-hardware overrides in
+`[profile.moe-fp4.on.gb10x1]` (65,536 context x 4 streams, without the 6000's 2.75 GiB memory reserve). On a DGX Spark,
+`bin/recipe prepare` and `bin/recipe serve` auto-detect `sm_121` and select `gb10x1` (or pass `--hardware gb10x1`
+explicitly).
 
 For 262K long-context coding sessions with NVMe prompt-state resume (`--prompt-cache-disk`), the full per-lever
 evidence and what is still open, see the [recipe README](qwen-flash-abliterated-rtx6000x1/README.md) and

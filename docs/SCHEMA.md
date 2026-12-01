@@ -52,8 +52,12 @@ base fast engine --mock` run without a GPU (each with `--kit-dev`).
 | `[[switch]]` | `name`, `kind` | | | `product`: `reason`, `doc`, `hardware`, `receipt`; `experiment`: `owner`, `decides`, `added`, `expires` |
 | `[gates]` | `conformance` | path | yes | a profile in the format of upstream's `tools/conformance_profiles/` |
 | | `hashes` | path | yes | expected token hashes, below |
-| | `mmlu200_min` | number | no | the share of `--mmlu` rows the mmlu gate must answer right; default 0.7 |
+| | `mmlu` | path | no | MMLU rows as JSONL (`question`, four `choices`, `answer` A-D) for the mmlu gate; `recipe gate --mmlu FILE` overrides it |
+| | `mmlu200_min` | number | no | the share of `mmlu` rows the mmlu gate must answer right; default 0.7 |
 | | `tool_chains` | path | no | tool chains for the tools gate |
+| | `grounded` | path | no | JSONL rows for the grounded gate: `name`, `context`, `question`, `answer` (a string, or `null` when the context does not state it) and optional `accept` alternates; `recipe gate --grounded FILE` overrides it |
+| | `grounded_min` | number | no | the share of answerable grounded rows the gate must answer right; default 0.8 |
+| | `grounded_max_fabricated` | int | no | unanswerable grounded rows that may be answered with anything but `NOT STATED`; default 0 |
 | | `checks` | path | no | read when format checks land |
 | `[bench]` | `cells` | list | no | the cells `recipe bench` measures, the first deciding `better`; default `decode.code.x1`, `decode.chat.x1` |
 | | `rounds` | int | no | samples an arm, 1 or 2 (default 2) |
@@ -123,3 +127,15 @@ An optional `cold` table names the bench's `cold.SIZE` cells: `{"8192": {"prompt
 length and `hash` (optional) the unsalted prompt's token hash, for the record. The bench salts each cold sample with
 a prefix of the prompt's own ids, so a salted reply has its own tokens; bench_cache holds it to being cold and to
 its repeated and concurrent replies equalling the first.
+
+## Shared gate sets
+
+Any `[gates]` file key (`conformance`, `hashes`, `tool_chains`, `grounded`, `mmlu`) and the `--mmlu`, `--grounded` and
+`--tool-chains` flags take `testkit:NAME` in place of a path, naming a set the testkit ships, so a recipe pins a kit
+revision instead of copying the file. `recipe kit` bundles them with the testkit, not with the recipe.
+
+| Name | Gate | Rows |
+| --- | --- | --- |
+| `testkit:office-grounded` | `grounded` | 30 questions on short office documents (an invoice, a contract, an e-mail, minutes, a P&L and a statement), 13 with no answer in the document |
+| `testkit:office-tools` | `tools` | 8 office tool chains: invoices, payments from a master record, FX, calendar, workbook ranges, CRM, VAT |
+| `testkit:mmlu200` | `mmlu` | 200 MMLU questions, a spread over the subjects |

@@ -18,6 +18,7 @@ KINDS = {
     "bench": ("arms", "order", "cells", "samples", "verdict"),
     "soak": ("arm", "soak", "verdict"),
     "roofline": ("ceilings", "probe"),
+    "scorecard": ("target", "quality", "speed"),
 }
 HEAD = ("schema", "kind", "testkit", "kit", "dev", "recipe", "written")
 PRIVATE = (

@@ -1,10 +1,12 @@
-"""Answer gates: the canary, MMLU-200 and tool chains. Greedy, thinking off, one request at a time.
+"""Answer gates: the canary, MMLU-200, tool chains and grounded answers. Greedy, thinking off, one request at a time.
 
 - canary: three fixed probes, each with a fresh nonce so no cached state answers it; each reply must hold its answer
   and not look broken (empty, U+FFFD, a loop).
 - mmlu: JSONL rows {question, choices[4], answer A-D}; the share answered right must reach the bar.
 - tools: a JSON list of chains {name, tools, messages, steps: [{call, result}], answer}; each step must be a call
   to that function with JSON-object arguments, answered with its result; the last reply must contain answer.
+- grounded: JSONL rows {name, context, question, answer, accept?}, answer null when the context does not state it;
+  an unanswerable row answered with anything but NOT STATED is fabricated.
 """
 
 from __future__ import annotations
@@ -37,6 +39,7 @@ PROBES = (
     ),
 )
 LETTERS = "ABCD"
+NOT_STATED = "NOT STATED"
 ROOM = 512  # tokens past each answer's own budget, for a model that reasons even with thinking off
 
 
@@ -98,7 +101,8 @@ def mmlu(client: Client, rows: list[dict], minimum: float) -> GateResult:
         found = re.search(r"\b([ABCD])\b", reply.text)
         right += bool(found and found[1] == row["answer"])
     share = right / len(rows)
-    return GateResult("mmlu", share >= minimum, f"{right}/{len(rows)} right ({share:.3f}, bar {minimum})")
+    line = f"{right}/{len(rows)} right ({share:.3f}, bar {minimum})"
+    return GateResult("mmlu", share >= minimum, line, metrics={"right": right, "total": len(rows)})
 
 
 def load_chains(path: Path) -> list[dict]:
@@ -114,9 +118,8 @@ def tools(client: Client, chains: list[dict]) -> GateResult:
         why = run_chain(client, chain)
         if why:
             bad.append(f"{chain['name']}: {why}")
-    return GateResult(
-        "tools", not bad, f"{len(chains) - len(bad)}/{len(chains)} chains" + "".join("; " + b for b in bad)
-    )
+    line = f"{len(chains) - len(bad)}/{len(chains)} chains" + "".join("; " + b for b in bad)
+    return GateResult("tools", not bad, line, metrics={"passed": len(chains) - len(bad), "chains": len(chains)})
 
 
 def run_chain(client: Client, chain: dict) -> str | None:
@@ -143,3 +146,65 @@ def run_chain(client: Client, chain: dict) -> str | None:
             {"role": "tool", "tool_call_id": calls[0].get("id", ""), "content": step["result"]},
         ]
     return None
+
+
+def grounded_prompt(row: dict) -> str:
+    return (
+        f"Document:\n{row['context']}\n\nQuestion: {row['question']}\nAnswer with the value only. "
+        f"If the document does not state it, reply exactly {NOT_STATED}."
+    )
+
+
+def load_grounded(path: Path) -> list[dict]:
+    rows = [json.loads(line) for line in Path(path).read_text().splitlines() if line.strip()]
+
+    def valid(r: dict) -> bool:
+        accept = r.get("accept", [])
+        texts = [r.get(k) for k in ("name", "context", "question")] + (accept if isinstance(accept, list) else [None])
+        return all(isinstance(t, str) for t in texts) and "answer" in r and isinstance(r["answer"], str | None)
+
+    if not rows or not all(valid(r) for r in rows):
+        raise ValueError(f"{path}: each row needs name, context, question, answer (a string or null), accept a list")
+    return rows
+
+
+def normalised(text: str) -> str:
+    """Lower case, one space, no currency symbol, no thousands separator and no trailing .0 on a number."""
+    text = re.sub(r"[$€£¥₹]", "", text.lower())
+    text = re.sub(r"(?<=\d)[,\u00a0\u202f](?=\d{3}(?!\d))", "", text)
+    text = re.sub(r"(?<=\d)\.0+(?!\d)", "", text)
+    return " ".join(text.split())
+
+
+def holds(reply: str, answer: str) -> bool:
+    """reply states answer: normalised, as a whole value, not part of a longer word or number."""
+    return bool(re.search(rf"(?<![\w.]){re.escape(normalised(answer))}(?!\w|\.\d)", normalised(reply)))
+
+
+def abstains(reply: str) -> bool:
+    return " ".join(re.sub(r"[\W_]+", " ", reply).split()).upper() == NOT_STATED
+
+
+def grounded(client: Client, rows: list[dict], minimum: float, max_fabricated: int) -> GateResult:
+    answerable = [r for r in rows if r["answer"] is not None]
+    right = abstained = 0
+    fabricated = []
+    for row in rows:
+        reply = client.post(CHAT, greedy([{"role": "user", "content": grounded_prompt(row)}], 32)).text
+        if row["answer"] is None:
+            if not abstains(reply):
+                fabricated.append(f"{row['name']}: {reply[:40]!r}")
+        elif any(holds(reply, a) for a in [row["answer"], *row.get("accept", [])]):
+            right += 1
+        else:
+            abstained += abstains(reply)
+    share = right / len(answerable) if answerable else 1.0
+    unanswerable = len(rows) - len(answerable)
+    line = (
+        f"answered {right}/{len(answerable)} right, fabricated {len(fabricated)}/{unanswerable}, "
+        f"abstained {abstained}/{len(answerable)} (bar {minimum}, max fabricated {max_fabricated})"
+    )
+    metrics = {"right": right, "fabricated": len(fabricated), "abstained": abstained}
+    metrics |= {"answerable": len(answerable), "unanswerable": unanswerable}
+    passed = len(fabricated) <= max_fabricated and share >= minimum
+    return GateResult("grounded", passed, line + "".join("; " + f for f in fabricated[:3]), metrics=metrics)

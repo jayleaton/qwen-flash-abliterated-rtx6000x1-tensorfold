@@ -28,7 +28,13 @@ def _make_source(root: Path) -> Path:
         "CONTRIBUTING.md": ("# Contributing\n", False),
         "docs/SCHEMA.md": ("# Schema v2\n", False),
         "docs/switch-policy.md": ("# Policy\n", False),
-        "README.md": ("# TensorFold recipe kit\n", False),
+        "README.md": (
+            "# TensorFold recipe kit\n\n"
+            "[hw](hardware/README.md) [tpl](templates/recipe/README.md) "
+            "[schema](docs/SCHEMA.md#top) [policy](docs/switch-policy.md) "
+            "[ext](https://example.com/a)\n",
+            False,
+        ),
     }
     for rel, (text, executable) in files.items():
         path = src / rel
@@ -99,9 +105,14 @@ class TemplateSyncTest(unittest.TestCase):
     def test_sync_updates_template_preserves_recipe_and_prunes_stale(self):
         code, _ = _run_cli(["sync", "--from", str(self.src), "--prune", str(self.dst)])
         self.assertEqual(code, 0)
-        # Template files updated and mapped
+        # Template files updated and mapped (with README.md relative links rewritten for docs/KIT.md)
         self.assertEqual((self.dst / "docs" / "SCHEMA.md").read_text(), "# Schema v2\n")
-        self.assertEqual((self.dst / "docs" / "KIT.md").read_text(), "# TensorFold recipe kit\n")
+        kit_doc = (self.dst / "docs" / "KIT.md").read_text()
+        self.assertIn("[hw](../hardware/README.md)", kit_doc)
+        self.assertIn("[tpl](../templates/recipe/README.md)", kit_doc)
+        self.assertIn("[schema](SCHEMA.md#top)", kit_doc)
+        self.assertIn("[policy](switch-policy.md)", kit_doc)
+        self.assertIn("[ext](https://example.com/a)", kit_doc)
         self.assertTrue(os.stat(self.dst / "bin" / "recipe").st_mode & 0o111)
         # Stale file under kit/ pruned
         self.assertFalse((self.dst / "kit" / "recipe_kit" / "stale.py").exists())

@@ -110,6 +110,46 @@ class VisionDefaultTest(unittest.TestCase):
         rendered = profiles.render(profiles.load(recipe), "default", {}, modalities=recipe.model_exacts.modalities)
         self.assertNotIn("--vision", rendered.args)
 
+    def test_vision_false_opt_out_survives_inheritance_and_hw_overrides(self):
+        extra = """
+[profile.parent]
+inherits = "default"
+flags = { vision = false }
+
+[profile.child]
+inherits = "parent"
+parallel = 4
+
+[profile.hwbase]
+inherits = "default"
+
+[profile.hwbase.on.rtx6000x1]
+flags = { vision = false }
+
+[profile.hwchild]
+inherits = "hwbase"
+parallel = 4
+
+[profile.hwreenable]
+inherits = "hwbase"
+flags = { vision = true }
+"""
+        (self.root / "recipe.toml").write_text(BASE_TOML + extra)
+        recipe = manifest.load(self.root)
+        plan = profiles.load(recipe)
+        mods = recipe.model_exacts.modalities
+        # Parent sets vision = false -> child inherits the opt-out (does NOT re-add --vision).
+        child = profiles.render(plan, "child", {}, modalities=mods)
+        self.assertNotIn("--vision", child.args)
+        # Parent.on.rtx6000x1 sets vision = false -> hwchild inherits opt-out on rtx6000x1, keeps --vision elsewhere.
+        hwchild_6000 = profiles.render(plan, "hwchild", {}, hw_name="rtx6000x1", modalities=mods)
+        self.assertNotIn("--vision", hwchild_6000.args)
+        hwchild_gb10 = profiles.render(plan, "hwchild", {}, hw_name="gb10x1", modalities=mods)
+        self.assertIn("--vision", hwchild_gb10.args)
+        # Child explicitly setting vision = true re-enables --vision over parent.on.rtx6000x1.
+        reenable = profiles.render(plan, "hwreenable", {}, hw_name="rtx6000x1", modalities=mods)
+        self.assertIn("--vision", reenable.args)
+
     def test_c11_reports_missing_engine_vision_disabled_default_and_missing_image_prompt(self):
         recipe = manifest.load(self.root)
         plan = profiles.load(recipe)

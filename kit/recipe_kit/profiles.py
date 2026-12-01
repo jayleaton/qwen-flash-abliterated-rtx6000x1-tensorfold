@@ -145,12 +145,15 @@ def resolve(plan: Plan, name: str, hw_name: str | None = None) -> Profile:
         _apply_layer(merged, profile)
         for hw, over in profile.on.items():
             merged_on.setdefault(hw, []).append(over)
-    if hw_name and hw_name in merged_on:
-        for over in merged_on[hw_name]:
-            _apply_layer(merged, over)
-    for key in ("flags", "when_model_has", "mode", "settings"):
+        if hw_name and hw_name in profile.on:
+            _apply_layer(merged, profile.on[hw_name])
+    # Keep explicit False values in flags so inheritance preserves opt-outs (such as vision = false) for render().
+    merged["flags"] = dict(merged.get("flags", {}))
+    for key in ("when_model_has", "mode", "settings"):
         merged[key] = {k: v for k, v in merged.get(key, {}).items() if v is not False}
-    merged["when_model_has"] = {k: v for k, v in merged["when_model_has"].items() if k in merged["flags"]}
+    merged["when_model_has"] = {
+        k: v for k, v in merged["when_model_has"].items() if merged["flags"].get(k) not in (None, False)
+    }
     on_final = {hw: overs[-1] for hw, overs in merged_on.items()}
     return Profile(name, **merged, on=on_final)
 
@@ -233,12 +236,7 @@ def render(
         effective_flags.update({k: v for k, v in nvme_flags.items() if v is not False})
     effective_flags.update(profile.flags)
     if "image" in modalities and "vision" not in effective_flags:
-        raw_profile = plan.profiles[arm.base if arm else target]
-        disabled = raw_profile.flags.get("vision") is False or (
-            hw_name is not None and hw_name in raw_profile.on and raw_profile.on[hw_name].flags.get("vision") is False
-        )
-        if not disabled and not (arm and arm.flags.get("vision") is False):
-            effective_flags["vision"] = True
+        effective_flags["vision"] = True
     if arm and arm.flags:
         for flag, value in arm.flags.items():
             if value is False:
@@ -246,6 +244,8 @@ def render(
             else:
                 effective_flags[flag] = value
     for flag, value in effective_flags.items():
+        if value is False:
+            continue
         rendered = [f"--{flag}"] if value is True else [f"--{flag}", str(value)]
         if flag in profile.when_model_has and not (arm and flag in arm.flags):
             optional.setdefault(profile.when_model_has[flag], []).extend(rendered)

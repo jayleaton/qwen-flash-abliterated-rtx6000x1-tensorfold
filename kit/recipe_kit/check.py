@@ -103,11 +103,12 @@ def check(
         for problem in model_exacts.validate_topology(topology):
             add("C6", "[model]", problem)
     if model_exacts is not None and getattr(model_exacts, "has_vision", False):
-        if default := plan.profiles.get("default"):
-            if default.flags.get("vision") is False:
+        if "default" in plan.profiles:
+            default_res = resolve(plan, "default")
+            if default_res.flags.get("vision") is False:
                 add("C11", "[profile.default]", "model declares image modality; default must serve image input")
-            for hw_name, over in sorted(default.on.items()):
-                if over.flags.get("vision") is False:
+            for hw_name in sorted(default_res.on):
+                if resolve(plan, "default", hw_name=hw_name).flags.get("vision") is False:
                     add(
                         "C11",
                         f"[profile.default.on.{hw_name}]",
@@ -136,7 +137,7 @@ def check(
                     label,
                     f"context {prof.context} is below the model's {target_ctx}-token long-context default (>= 262144)",
                 )
-            has_nvme = "prompt-cache-disk" in prof.flags or (
+            has_nvme = prof.flags.get("prompt-cache-disk") not in (None, False) or (
                 nvme_hardware is not None and ((hw_key in nvme_hardware) if hw_key else bool(nvme_hardware))
             )
             if not has_nvme:

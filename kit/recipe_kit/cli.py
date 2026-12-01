@@ -9,6 +9,8 @@ import os
 import sys
 from pathlib import Path
 
+from tensorfold_testkit import sets
+
 from . import (
     __version__,
     bench,
@@ -26,6 +28,7 @@ from . import (
     revision,
     roofline,
     scaffold,
+    scorecard,
     scrub,
     serve,
     soak,
@@ -35,6 +38,13 @@ from .check import check as run_rules
 from .check import recipe_extras
 
 ERRORS = (manifest.ManifestError, engine.EngineError, build.BuildError, envfile.EnvFileError, ValueError, OSError)
+# The [gates] keys recipe gate passes on: files (a recipe path or testkit:NAME) by path, bars as they are.
+GATE_FILES = {k: "--" + k.replace("_", "-") for k in ("conformance", "hashes", "mmlu", "tool_chains", "grounded")}
+GATE_BARS = {
+    "mmlu200_min": "--mmlu-min",
+    "grounded_min": "--grounded-min",
+    "grounded_max_fabricated": "--grounded-max-fabricated",
+}
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -109,7 +119,9 @@ def parser() -> argparse.ArgumentParser:
     gate.add_argument("--quick", action="store_true", help="greedy hashes only: no plants, sampled pass or conformance")
     gate.add_argument("--skip", default="", help="comma-separated gates to skip")
     gate.add_argument("--only", default="", help="comma-separated gates to run, and nothing else")
-    gate.add_argument("--mmlu", type=Path, help="MMLU rows as JSONL, for the mmlu gate")
+    gate.add_argument("--mmlu", type=sets.resolve, help="MMLU rows as JSONL, for the mmlu gate")
+    gate.add_argument("--grounded", type=sets.resolve, help="grounded rows as JSONL (over [gates])")
+    gate.add_argument("--tool-chains", type=sets.resolve, help="tool chains as JSON (over [gates])")
     gate.add_argument("--mock", action="store_true", help="run against the stand-in server replaying the hashes")
     gate.add_argument("--fault", help="with --mock: the fault to plant in the stand-in")
     gate.add_argument("--output", type=Path, help="write the results as JSON")
@@ -183,6 +195,7 @@ def parser() -> argparse.ArgumentParser:
     check.add_argument("--history", action="store_true", help="also scan every blob, message and identity")
     check.add_argument("--range", dest="revs", help="limit --history to these commits, such as origin/main..HEAD")
     results.add_parser(commands)
+    scorecard.add_parser(commands, _recipe_args)
     roofline.add_parser(commands)
     sync.add_parser(commands)
     return top
@@ -342,6 +355,11 @@ def serve_target(args: argparse.Namespace) -> int:
 def gate_server(args: argparse.Namespace) -> int:
     from tensorfold_testkit import cli as testkit
 
+    return testkit.main(gate_argv(args))
+
+
+def gate_argv(args: argparse.Namespace) -> list[str]:
+    """The testkit gate's argv for recipe gate's arguments: the recipe's [gates], then the flags, which win."""
     recipe = _recipe(args)
     plan, gates = profiles.load(recipe), recipe.data.get("gates", {})
     target = args.target or recipe.ships[0]
@@ -350,26 +368,12 @@ def gate_server(args: argparse.Namespace) -> int:
     spec, hw = _target(recipe, plan, target, args.hardware)
     rendered = profiles.render_for(recipe, plan, target, hw, args.tp, args.pp)
     bench.require_prompt_cache(rendered, "gate")
-    argv = [
-        "gate",
-        "--profile",
-        target,
-        "--tp",
-        str(rendered.tp),
-        "--pp",
-        str(rendered.pp),
-        "--model",
-        recipe.served_name,
-        "--skip",
-        args.skip,
-        "--only",
-        args.only,
-    ]
-    for key, flag in (("conformance", "--conformance"), ("hashes", "--hashes"), ("tool_chains", "--tool-chains")):
-        if key in gates:
-            argv += [flag, str(recipe.root / gates[key])]
-    if "mmlu200_min" in gates:
-        argv += ["--mmlu-min", str(gates["mmlu200_min"])]
+    argv = ["gate", "--profile", target, "--tp", str(rendered.tp), "--pp", str(rendered.pp)]
+    argv += ["--model", recipe.served_name, "--skip", args.skip, "--only", args.only]
+    for key in [k for k in GATE_FILES if k in gates]:
+        argv += [GATE_FILES[key], str(sets.resolve(gates[key], recipe.root))]
+    for key in [k for k in GATE_BARS if k in gates]:
+        argv += [GATE_BARS[key], str(gates[key])]
     if not args.mock and recipe.model_exacts and recipe.model_exacts.long_context_probes:
         argv += ["--long-context", ",".join(map(str, recipe.model_exacts.long_context_probes))]
     pairs = (
@@ -377,23 +381,18 @@ def gate_server(args: argparse.Namespace) -> int:
         ("--fresh-url", args.fresh_url),
         ("--tree", args.tree),
         ("--mmlu", args.mmlu),
+        ("--grounded", args.grounded),
+        ("--tool-chains", args.tool_chains),
         ("--fault", args.fault),
         ("--output", args.output),
     )
     argv += [str(v) for flag, value in pairs if value for v in (flag, value)]
     argv += [flag for flag, on in (("--quick", args.quick), ("--mock", args.mock)) if on]
     if args.receipt:
-        head = bench.head(
-            recipe,
-            args.kit,
-            recipe.engine(args.engine) if args.engine else spec,
-            hw,
-            tp=rendered.tp,
-            pp=rendered.pp,
-            mock=args.mock,
-        )
+        engine = recipe.engine(args.engine) if args.engine else spec
+        head = bench.head(recipe, args.kit, engine, hw, tp=rendered.tp, pp=rendered.pp, mock=args.mock)
         argv += ["--receipt", str(args.receipt), "--head", json.dumps({**head, "target": target})]
-    return testkit.main(argv)
+    return argv
 
 
 def bench_arms(args: argparse.Namespace) -> int:
