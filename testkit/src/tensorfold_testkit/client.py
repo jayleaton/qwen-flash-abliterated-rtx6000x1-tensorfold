@@ -63,6 +63,18 @@ class Client:
         except Exception as err:  # a failed request is evidence, not a crash
             return Reply(0, f"{type(err).__name__}: {err}")
 
+    def json(self, path: str, body: dict) -> dict | None:
+        """A plain JSON POST (e.g. /tokenize); None when the server does not answer it with a JSON object."""
+        request = urllib.request.Request(
+            self.url + path, json.dumps(body).encode(), {"Content-Type": "application/json"}
+        )
+        try:
+            with urllib.request.urlopen(request, timeout=self.timeout) as reply:
+                doc = json.load(reply)
+        except Exception:  # an unanswered probe is evidence, not a crash
+            return None
+        return doc if isinstance(doc, dict) else None
+
     def get(self, path: str) -> tuple[int, bytes]:
         try:
             with urllib.request.urlopen(self.url + path, timeout=30) as reply:
