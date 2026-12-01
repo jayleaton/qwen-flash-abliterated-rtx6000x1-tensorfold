@@ -116,6 +116,7 @@ def parser() -> argparse.ArgumentParser:
     soak_.add_argument("--floor-gib", type=float, help="free memory the run must keep")
     soak_.add_argument("--hard-c", type=float, help="the temperature that fails the run")
     soak_.add_argument("--unified", action="store_true", help="host and device share memory: read MemAvailable")
+    soak_.add_argument("--gpus", help="nvidia-smi indices to read, comma-separated (default every GPU)")
     soak_.add_argument("--mock", action="store_true", help="soak the stand-in")
     soak_.add_argument("--fault", choices=SOAK_FAULTS, help="with --mock: plant this fault")
     soak_.add_argument("--replay", type=Path, metavar="DIR", help="the verdict of soak.sh's log directory")
@@ -328,7 +329,8 @@ def run_soak(args) -> int:
             ) as m:
                 record = soak.run(m.url, args.model, args.tree / "tools", cold, out, options, soak.mock_meter(m.url))
         elif args.url:
-            record = soak.run(args.url, args.model, args.tree / "tools", cold, out, options, soak.meter(args.unified))
+            meter = soak.meter(args.unified, args.gpus.split(",") if args.gpus else None)
+            record = soak.run(args.url, args.model, args.tree / "tools", cold, out, options, meter)
         else:
             raise ValueError("pass --url, --mock or --replay")
     verdict = soak.verdict(record, floors, expected)

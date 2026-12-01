@@ -48,7 +48,7 @@ def run(
     for attempt in (1, 2):  # a boot that fails is tried once more, as soak.sh does
         try:
             with Server(spec, logs) as server:
-                meter = testkit.mock_meter(spec.url) if options["mock"] else testkit.meter(hw.unified)
+                meter = testkit.mock_meter(spec.url) if options["mock"] else testkit.meter(hw.unified, options["gpus"])
 
                 def alive(server=server) -> bool:
                     return all(p.poll() is None for p in server.procs) and healthy(spec.url)
