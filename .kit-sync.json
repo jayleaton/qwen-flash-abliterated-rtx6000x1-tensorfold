@@ -1,6 +1,6 @@
 {
-  "kit_rev": "13f4d80720fe38e36d98afd2b0952c3eeea00a17",
-  "kit_version": "0.2.21",
+  "kit_rev": "3d1c3e91e3ff0341815bfb99a375eeb39df1dd9e",
+  "kit_version": "0.2.22",
   "files": [
     "CONTRIBUTING.md",
     "Makefile",
@@ -16,6 +16,7 @@
     "hardware/gb10x2.toml",
     "hardware/r9700.toml",
     "hardware/r9700x1.toml",
+    "hardware/receipts/rtx6000x1-roofline.json",
     "hardware/rtx5070tix1.toml",
     "hardware/rtx6000.toml",
     "hardware/rtx6000x1.toml",
@@ -170,6 +171,7 @@
     "tests/test_scorecard.py",
     "tests/test_serve_multi.py",
     "tests/test_serve_single.py",
+    "tests/test_soak_floor.py",
     "tests/test_soak_replay.py",
     "tests/test_sync.py",
     "tests/test_topology.py",

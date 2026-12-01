@@ -140,3 +140,38 @@ class NvmeLongContextTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class NvmePathAndProbeSizeTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name) / "recipe"
+        self.root.mkdir()
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_an_explicit_nvme_path_wins_over_the_profiles_own_disk(self):
+        text = _manifest().replace("no-update-check = true", 'no-update-check = true, prompt-cache-disk = "own-dir"')
+        (self.root / "recipe.toml").write_text(text)
+        recipe = manifest.load(self.root)
+        plan = profiles.load(recipe)
+        hw = hardware.load("rtx6000x1")
+        own = profiles.render_for(recipe, plan, "default", hw)
+        self.assertEqual(own.args[own.args.index("--prompt-cache-disk") + 1], "own-dir")
+        moved = profiles.render_for(recipe, plan, "default", hw, nvme_path="/nvme/cache")
+        self.assertEqual(moved.args[moved.args.index("--prompt-cache-disk") + 1], "/nvme/cache")
+
+    def test_the_long_probe_is_sized_by_the_servers_token_count(self):
+        class TwoTokensAWord:
+            def json(self, path, body):
+                return {"count": 2 * len(body["prompt"].split())} if path == "/tokenize" else None
+
+        class NoTokenize:
+            def json(self, path, body):
+                return None
+
+        words = parity._probe_words(TwoTokensAWord(), ("a", "b"), 262112)
+        self.assertLessEqual(2 * words, 262112)
+        self.assertGreater(2 * words, 262112 - 64)
+        self.assertEqual(parity._probe_words(NoTokenize(), ("a", "b"), 1000), 1000)
