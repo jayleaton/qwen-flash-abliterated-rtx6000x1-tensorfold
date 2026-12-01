@@ -1,0 +1,84 @@
+{
+ "schema": 1,
+ "kind": "scorecard",
+ "testkit": "0.5.13",
+ "kit": "85b4a5d8b133e0181e062ddbb2d1d51a06cad316",
+ "dev": false,
+ "recipe": "qwen-flash-abliterated-rtx6000x1",
+ "hardware": "rtx6000x1",
+ "machine": {
+  "gpu_sku": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
+  "gpu_count": 1,
+  "power_cap_w": 600.0,
+  "card_topology": "single",
+  "tp": 1,
+  "pp": 1,
+  "arch": "x86_64",
+  "nvme_read_gbps": 2.5
+ },
+ "engine": {
+  "name": "cuda",
+  "rev": "1a3a10d9194c58decd228ce3084f1ccae885a26a",
+  "tree": "94fd3ded945a97bbd8aaa53429e8ae8e55b5b09b",
+  "series": 51
+ },
+ "target": "default",
+ "written": "2026-12-01T22:01:36Z",
+ "mock": false,
+ "quality": {
+  "grounded": {
+   "passed": true,
+   "skipped": false,
+   "right": 17,
+   "fabricated": 0,
+   "abstained": 0,
+   "answerable": 17,
+   "unanswerable": 13
+  },
+  "tools": {
+   "passed": 7,
+   "skipped": false,
+   "chains": 8
+  },
+  "mmlu": {
+   "passed": true,
+   "skipped": false,
+   "right": 164,
+   "total": 200
+  }
+ },
+ "speed": {
+  "bench": "2026-12-01T20:49:13Z",
+  "cells": {
+   "decode.code.x1": {
+    "tok_s": 236.36,
+    "ms_per_token": 4.23
+   },
+   "decode.chat.x1": {
+    "tok_s": 181.81,
+    "ms_per_token": 5.5
+   },
+   "decode.code.x16": {
+    "tok_s": 1471.65
+   },
+   "decode.chat.x16": {
+    "tok_s": 1308.38
+   },
+   "cold.8192": {
+    "tok_s": 13914,
+    "ttft_s": 0.589
+   }
+  },
+  "roofline": {
+   "prefill_cells": {
+    "cold.8192": 40.9
+   },
+   "prefill_pct_of_roof": 40.9,
+   "decode_x1_cells": {
+    "decode.code.x1": 159.9,
+    "decode.chat.x1": 123.0
+   },
+   "decode_x1_pct_of_roof": 141.4
+  }
+ }
+}
