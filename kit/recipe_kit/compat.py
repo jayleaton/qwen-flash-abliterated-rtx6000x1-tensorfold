@@ -52,6 +52,17 @@ def embedded_gfx(binary: Path) -> list[str]:
         raise ManifestError(f"{binary}: cannot scan for GPU targets: {err}") from None
 
 
+def vision_problem(caps: dict, model_type: str) -> str | None:
+    """Why a binary cannot serve image input for MODEL_TYPE, or None when it can."""
+    flags = caps.get("serve", {}).get("flags", {})
+    if "--vision" not in flags:
+        return "model declares image modality, but this binary does not support --vision"
+    vision_families = caps.get("vision_families")
+    if isinstance(vision_families, (list, dict)) and model_type not in vision_families:
+        return f"model declares image modality, but {model_type} has no vision support in this binary"
+    return None
+
+
 def check(caps: dict, recipe: Recipe, spec: Engine, hardware: Hardware, rendered: Rendered | None) -> list[str]:
     """Each way the binary cannot serve this recipe's engine as rendered (KIT-SPEC section 6.2)."""
     problems, backend = [], spec.backend
@@ -74,6 +85,8 @@ def check(caps: dict, recipe: Recipe, spec: Engine, hardware: Hardware, rendered
             problems.append(f"hardware {hardware.name} is {hardware.arch}; the binary embeds no AMD GPU code objects")
         elif hardware.arch not in built:
             problems.append(f"hardware {hardware.name} is {hardware.arch}; the kernels are for {built}")
+    if recipe.model_exacts is not None and recipe.model_exacts.has_vision and (why := vision_problem(caps, model_type)):
+        problems.append(why)
     if rendered is not None:
         flags = caps.get("serve", {}).get("flags", {})
         for arg in rendered.every_arg:

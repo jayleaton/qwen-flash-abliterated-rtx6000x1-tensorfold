@@ -31,6 +31,7 @@ from . import (
     sync,
 )
 from .check import check as run_rules
+from .check import recipe_extras
 
 ERRORS = (manifest.ManifestError, engine.EngineError, build.BuildError, envfile.EnvFileError, ValueError, OSError)
 
@@ -195,6 +196,8 @@ def _runtime_args(sub: argparse.ArgumentParser) -> None:
     sub.add_argument("--hardware", help="hardware/NAME.toml to use (default: auto-detect on this host)")
     sub.add_argument("--tp", type=int, help="override tensor-parallel degree (validated against [topology])")
     sub.add_argument("--pp", type=int, help="override pipeline-parallel degree (validated against [topology])")
+    sub.add_argument("--parallel", type=int, help="override concurrent streams (never shrinks long context below 256K)")
+    sub.add_argument("--nvme-path", help="override hardware [nvme] prompt-cache-disk path")
     sub.add_argument("--port", type=int, help="rank 0's port; rank N takes port + N (default [recipe] port)")
     sub.add_argument("--numa", help="run every rank under numactl on this NUMA node")
 
@@ -225,17 +228,10 @@ def _target(
 
 
 def _findings(recipe, plan, today, tree: Path | None, name: str | None = None) -> list:
-    """C1 to C9. C8 runs against TREE when given (engine NAME, or the engine it is the pinned tree of), else against
+    """C1 to C11. C8 runs against TREE when given (engine NAME, or the engine it is the pinned tree of), else against
     each engine whose names recipe fetch recorded, for the names set on that engine's profiles and arms."""
-    all_hw = {h for spec in recipe.engines.values() for h in recipe.hardware_for(spec)}
-    owned = {n for h in all_hw for n in hardware.load(h).all_env}
-    extra = {
-        "topology": recipe.topology,
-        "hardware_profiles": all_hw,
-        "model_exacts": recipe.model_exacts,
-        "ships": recipe.ships,
-        "schema": recipe.schema,
-    }
+    ctx = recipe_extras(recipe)
+    owned, extra = ctx["owned"], ctx["kwargs"]
     found = run_rules(plan, owned, today, **extra)
     for spec, names in _engine_names(recipe, tree, name):
         on = None if len(recipe.engines) == 1 else spec.name
@@ -310,7 +306,7 @@ def serve_target(args: argparse.Namespace) -> int:
         args.pp,
     )
     hw = hardware.select(recipe.hardware_for(spec), args.hardware, caps=caps, ranks=eff_tp * eff_pp)
-    rendered = profiles.render(plan, args.target, hw.env, args.tp, args.pp, recipe.topology, hw.name, hw.multi_card_env)
+    rendered = profiles.render_for(recipe, plan, args.target, hw, args.tp, args.pp, args.parallel, args.nvme_path)
     problems = compat.check(caps, recipe, spec, hw, rendered)
     if problems:
         raise manifest.ManifestError("the binary cannot serve this:\n  " + "\n  ".join(problems))
@@ -349,7 +345,7 @@ def gate_server(args: argparse.Namespace) -> int:
     if target not in plan.profiles and target not in plan.arms:
         raise manifest.ManifestError(f"{target} is neither a [profile.*] nor an [arm.*]")
     spec, hw = _target(recipe, plan, target, args.hardware)
-    rendered = profiles.render(plan, target, hw.env, args.tp, args.pp, recipe.topology, hw.name, hw.multi_card_env)
+    rendered = profiles.render_for(recipe, plan, target, hw, args.tp, args.pp)
     bench.require_prompt_cache(rendered, "gate")
     argv = [
         "gate",
@@ -371,6 +367,8 @@ def gate_server(args: argparse.Namespace) -> int:
             argv += [flag, str(recipe.root / gates[key])]
     if "mmlu200_min" in gates:
         argv += ["--mmlu-min", str(gates["mmlu200_min"])]
+    if not args.mock and recipe.model_exacts and recipe.model_exacts.long_context_probes:
+        argv += ["--long-context", ",".join(map(str, recipe.model_exacts.long_context_probes))]
     pairs = (
         ("--url", args.url or (None if args.mock else f"http://127.0.0.1:{recipe.port}")),
         ("--fresh-url", args.fresh_url),
@@ -413,6 +411,8 @@ def bench_arms(args: argparse.Namespace) -> int:
         "gpus": args.gpus.split(",") if args.gpus else None,
         "tp": args.tp,
         "pp": args.pp,
+        "parallel": args.parallel,
+        "nvme_path": args.nvme_path,
         "numa": args.numa,
         "cells": cells[:2] if args.quick else cells,
         "rounds": 1 if args.quick else args.rounds or table.get("rounds", 2),
@@ -466,6 +466,8 @@ def soak_target(args: argparse.Namespace) -> int:
         "gpus": args.gpus.split(",") if args.gpus else None,
         "tp": args.tp,
         "pp": args.pp,
+        "parallel": args.parallel,
+        "nvme_path": args.nvme_path,
         "numa": args.numa,
         "minutes": args.minutes if args.minutes is not None else table.get("minutes", 30),
         "workers": args.workers or table.get("workers", 4),

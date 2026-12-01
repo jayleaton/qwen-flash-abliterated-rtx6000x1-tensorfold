@@ -23,9 +23,12 @@ class Gates(unittest.TestCase):
     def test_the_gate_files_load(self):
         table = hashes.load(ROOT / "gates" / "hashes.json")
         self.assertIn("*", table["expected"])
+        self.assertEqual(table["prompts"]["vision-red-square"]["kind"], "image")
+        self.assertTrue((ROOT / "gates" / "vision-probe.png").is_file())
         spark = hashes.load(ROOT / "gates" / "spark.hashes.json")
-        self.assertEqual(spark["prompts"], table["prompts"])
-        self.assertEqual(set(spark["expected"]["*"]), set(table["prompts"]))
+        for name, prompt in spark["prompts"].items():
+            self.assertEqual(prompt, table["prompts"][name], name)
+        self.assertEqual(set(spark["expected"]["*"]), set(spark["prompts"]))
         self.assertIsInstance(json.loads((ROOT / "gates" / "conformance.json").read_text())["prompts"], dict)
 
     def test_the_control_reference_holds_the_old_one_gpu_hashes(self):
@@ -118,6 +121,32 @@ class Profiles_(unittest.TestCase):
         self.assertEqual(rendered.args, ["--context", "65536", "--parallel", "4", "--precision", "checkpoint"])
         self.assertNotIn("TENSORFOLD_MEMORY_RESERVE_GIB", rendered.env)
         self.assertEqual(rendered.env["TF_FLASHNEXT_MOE_FP4"], "1")
+
+    def test_default_serves_vision_automatically_and_beta_unifies_256k_nvme_offload(self):
+        recipe = manifest.load(ROOT)
+        self.assertTrue(recipe.model_exacts.has_vision)
+        self.assertEqual(recipe.model_exacts.max_context, 262144)
+        self.assertEqual(recipe.model_exacts.rope_scaling, "default")
+        self.assertEqual(recipe.model_exacts.long_context_probes, (262144,))
+        hw6000, hwgb10 = hardware.load("rtx6000x1"), hardware.load("gb10x1")
+        default_r = profiles.render_for(recipe, plan(), "default", hw6000)
+        self.assertIn("--vision", default_r.args)
+
+        beta_6000 = profiles.render_for(recipe, plan(), "beta", hw6000)
+        self.assertEqual(beta_6000.args[:4], ["--context", "262144", "--parallel", "8"])
+        self.assertIn("--vision", beta_6000.args)
+        self.assertEqual(beta_6000.args[beta_6000.args.index("--prompt-cache-disk") + 1], "prompt-cache")
+        self.assertEqual(beta_6000.args[beta_6000.args.index("--prompt-cache-gib") + 1], "32")
+        self.assertEqual(beta_6000.env["TF_FLASHNEXT_KV_PAGES"], "256")
+        self.assertEqual(beta_6000.env["TF_FLASHNEXT_KV_PAGES_ALL"], "1")
+        self.assertEqual(beta_6000.env["TF_FLASHNEXT_KEPT"], "host")
+        self.assertNotIn("TF_FLASHNEXT_CHUNK_SOLO", beta_6000.env)
+
+        beta_gb10_p12 = profiles.render_for(recipe, plan(), "beta", hwgb10, parallel=12)
+        self.assertEqual(beta_gb10_p12.args[:4], ["--context", "262144", "--parallel", "12"])
+        self.assertIn("--vision", beta_gb10_p12.args)
+        self.assertEqual(beta_gb10_p12.args[beta_gb10_p12.args.index("--prompt-cache-gib") + 1], "16")
+        self.assertNotIn("beta", recipe.ships)
 
     def test_the_one_experiment_is_measured_by_its_own_arm(self):
         rendered = profiles.render(plan(), "drafts-greedy", {})

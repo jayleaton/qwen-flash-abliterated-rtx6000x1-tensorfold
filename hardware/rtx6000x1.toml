@@ -17,6 +17,15 @@ floor_gib = 4.0
 gate_gib = "by-recipe"
 drop_caches = true
 
+[nvme]
+# Default NVMe prompt-state offload budget (measured 2.5-3.1 GiB/s disk reads, ~1.85 GiB/s restore across PCIe).
+path = "prompt-cache"
+capacity_gib = 128
+min_free_gib = 32
+daily_gib = 512
+ram_cache_gib = 32
+read_gbps = 2.5
+
 [thermal]
 pause_c = 85
 resume_c = 75

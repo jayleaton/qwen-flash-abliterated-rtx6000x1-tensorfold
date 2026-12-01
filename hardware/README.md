@@ -32,6 +32,14 @@ floor_gib = 4.0       # soak fails below this much free memory: host MemAvailabl
 gate_gib = "by-recipe"
 drop_caches = true    # drop the page cache before each bench arm and soak, where permitted
 
+[nvme]
+path = "prompt-cache" # default NVMe folder for prompt-state offload (--prompt-cache-disk; overridable with --nvme-path)
+capacity_gib = 128    # disk capacity budget (--spill-gib and --learn-gib)
+min_free_gib = 32     # minimum disk space left free (--learn-min-free-gib)
+daily_gib = 512       # daily write cap (--learn-daily-gib)
+ram_cache_gib = 32    # default host RAM prompt-cache tier (--prompt-cache-gib)
+read_gbps = 2.5       # measured NVMe sequential read throughput in GB/s
+
 [thermal]
 pause_c = 92          # work pauses
 resume_c = 86         # work resumes

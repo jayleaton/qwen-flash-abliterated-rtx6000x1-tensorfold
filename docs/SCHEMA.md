@@ -34,7 +34,7 @@ base fast engine --mock` run without a GPU (each with `--kit-dev`).
 | | `backend` | string | no | the `capabilities --json` backend its binary has; default `NAME` |
 | | `hardware`, `format` | string | no | this engine's hardware profile and weight format; default `[hardware]` and `[recipe]`'s |
 | `[engine.NAME.build]` | `vars`, `executables`, `steps`, `outputs`, `[[addon]]` | | no | the first output is the server binary |
-| `[model]` | `quant`, `params_b`, `layers`, `hidden`, `q_heads`, `kv_heads`, `gdn_value_heads`, `gdn_key_heads`, `experts`, `vocab`, `sharding` | | no | model exacts interface: shapes and sharding divisibility rules (`divisible_by`, `replicate`, `uneven`, `pad_multiple`), checked against `[topology]` |
+| `[model]` | `quant`, `params_b`, `modalities`, `max_context`, `rope_scaling`, `layers`, `hidden`, `q_heads`, `kv_heads`, `gdn_value_heads`, `gdn_key_heads`, `experts`, `vocab`, `sharding` | | no | model exacts interface: shapes, `modalities` (`--vision` automatic on `default` when `"image"` is listed), `max_context` / `rope_scaling` (256K minimum or 1M where supported with NVMe offload), and sharding rules checked against `[topology]` |
 | `[weights]` | `rev`, `sha256`, `blob` | string, path | yes (`blob` no) | checkpoint revision, sha256 checksum file and optional git blob hash file |
 | `[hardware]` | `profile`, `profiles` | string, [string] | one of | one or more `hardware/NAME.toml` targets; `prepare`/`serve` pick the matching host/binary target or `--hardware NAME` |
 | `[topology]` | `tp`, `pp` | [int] | no | supported TP and PP degrees (including uneven ones such as `tp = [1, 2, 3]`); checked at `recipe check` and runtime `--tp`/`--pp` |
@@ -89,6 +89,8 @@ environment keeps its value, and an `@name` value is read on the node at launch 
 | C8 | a pinned tree neither registers nor reads a name its engine's profiles and arms set: each engine `recipe fetch` recorded, or `--tree DIR` (the engine whose pinned tree it is, or `--engine NAME`) |
 | C9 | a row is marked `exact = false` |
 | C10 | `beta` is listed in `ships`, or (under `schema = 2`) a profile outside `default`/`beta` exists or `default` is not the sole shipped profile |
+| C11 | `[model] modalities` includes `"image"`, but `default` disables `vision = false`, the recorded engine binary lacks `--vision` / family vision support, or `gates/hashes.json` lacks an image prompt |
+| C12 | under `schema = 2`, a model with `max_context >= 262144` has `default` (or `default.on.<hw>`) below its 256K/1M target context or lacks NVMe offload (hardware `[nvme]` or `prompt-cache-disk`) |
 
 `recipe serve` runs the check against the engine tree, then the capabilities check against the binary (schema, family
 and format, backend, the hardware's SM, every rendered flag), and starts nothing if either fails.

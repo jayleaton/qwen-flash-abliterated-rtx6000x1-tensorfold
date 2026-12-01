@@ -16,10 +16,11 @@ GFX_NAME = re.compile(r"\b(gfx[0-9a-f]{3,4})\b")
 
 HARDWARE_DIR = Path(__file__).resolve().parents[2] / "hardware"
 KEYS = {
-    "": {"chip", "comm", "memory", "thermal", "power", "bench"},
+    "": {"chip", "comm", "memory", "nvme", "thermal", "power", "bench"},
     "chip": {"arch", "gpu", "ranks", "max_ranks", "sku", "memory_gib", "unified"},
     "comm": {"transport", "env", "multi_card_env", "numa"},
     "memory": {"floor_gib", "gate_gib", "drop_caches"},
+    "nvme": {"path", "capacity_gib", "min_free_gib", "daily_gib", "ram_cache_gib", "read_gbps"},
     "thermal": {"pause_c", "resume_c", "hard_c", "hard_hold_s"},
     "power": {"limit_w", "clock_max_mhz"},
     "bench": {"note"},
@@ -48,10 +49,35 @@ class Hardware:
     sku: str | None = None
     memory_gib: float | None = None
     numa: str | None = None
+    nvme: dict[str, object] = field(default_factory=dict)
 
     def comm_env(self, ranks: int = 1) -> dict[str, str]:
         """Comm env for a launch of RANKS ranks: always env, plus multi_card_env when ranks > 1."""
         return {**self.env, **(self.multi_card_env if ranks > 1 else {})}
+
+    def nvme_flags(self, parallel: int = 1, nvme_path: str | None = None) -> dict[str, object]:
+        """Default NVMe offload serve flags sized from [nvme] and concurrency PARALLEL (never shrinks context)."""
+        if not self.nvme:
+            return {"prompt-cache-disk": nvme_path} if nvme_path else {}
+        out: dict[str, object] = {}
+        disk_path = nvme_path or self.nvme.get("path")
+        if disk_path:
+            out["prompt-cache-disk"] = disk_path
+        if "ram_cache_gib" in self.nvme:
+            base_ram = int(self.nvme["ram_cache_gib"])
+            # On unified memory, trim RAM prompt cache modestly at high concurrency while keeping NVMe active.
+            if self.unified and parallel > 8:
+                base_ram = max(8, base_ram - (parallel - 8))
+            out["prompt-cache-gib"] = max(4, base_ram)
+        if "capacity_gib" in self.nvme:
+            cap = int(self.nvme["capacity_gib"])
+            out["spill-gib"] = cap
+            out["learn-gib"] = cap
+        if "min_free_gib" in self.nvme:
+            out["learn-min-free-gib"] = int(self.nvme["min_free_gib"])
+        if "daily_gib" in self.nvme:
+            out["learn-daily-gib"] = int(self.nvme["daily_gib"])
+        return out
 
     @property
     def all_env(self) -> dict[str, str]:
@@ -100,7 +126,18 @@ def load(name: str, directory: Path = HARDWARE_DIR) -> Hardware:
         unknown = [f"{k} = {v}" for k, v in mapping.items() if v.startswith("@") and v[1:] not in node.NAMES]
         if unknown:
             raise ManifestError(f"{path} [comm]: {', '.join(unknown)}: the node resolves {', '.join(node.NAMES)}")
-    memory, thermal, power = data.get("memory", {}), data.get("thermal", {}), data.get("power", {})
+    memory, nvme, thermal, power = (
+        data.get("memory", {}),
+        data.get("nvme", {}),
+        data.get("thermal", {}),
+        data.get("power", {}),
+    )
+    if nvme:
+        if "path" in nvme and (not isinstance(nvme["path"], str) or not nvme["path"]):
+            raise ManifestError(f"{path} [nvme]: path must be a non-empty string")
+        num_nvme = {k: nvme[k] for k in nvme if k != "path"}
+        if bad := [k for k, v in num_nvme.items() if not isinstance(v, (int, float)) or isinstance(v, bool) or v <= 0]:
+            raise ManifestError(f"{path} [nvme]: {', '.join(bad)} must be positive numbers")
     for table, section in (
         ("memory", {k: memory[k] for k in ("floor_gib",) if k in memory}),
         ("thermal", thermal),
@@ -130,6 +167,7 @@ def load(name: str, directory: Path = HARDWARE_DIR) -> Hardware:
         sku,
         float(mem_gib) if mem_gib is not None else None,
         numa,
+        dict(nvme),
     )
 
 

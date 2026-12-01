@@ -94,6 +94,12 @@ tp = [1]
 
 [model]
 quant = "nvfp4"
+# The checkpoint carries 333 BF16 model.visual.* tensors (model-bf16-00001.safetensors); TensorFold's CUDA flashnext
+# engine serves images via --vision, which the kit now renders automatically on default with no user flag.
+modalities = ["text", "image"]
+# Native max_position_embeddings is 262,144 with rope_type = "default" (no 1M YaRN scaling in config.json; CUDA refuses >262,144).
+max_context = 262144
+rope_scaling = "default"
 layers = 48
 q_heads = 24
 kv_heads = 2
@@ -192,6 +198,21 @@ settings = { TF_FLASHNEXT_MOE_FP4 = "1", TENSORFOLD_MEMORY_RESERVE_GIB = "2.75" 
 context = 65536
 parallel = 4
 settings = { TENSORFOLD_MEMORY_RESERVE_GIB = false }
+
+# Unshipped v2 default candidate (items 11 & 12): unifies the 256K NVMe-offload long-context default, shared KV page
+# pool, host-kept prompt states, automatic --vision, and the fast prefill stack. Replaces the 16K default vs 262K agent
+# split once GPU short-prompt ABBA, 256K parity, vision hash/eval and soak receipts clear on 6000 and Spark.
+[profile.beta]
+inherits = "moe-fp4"
+context = 262144
+parallel = 8
+flags = { prompt-cache-gib = 32, prompt-cache-disk = "prompt-cache", spill-gib = 128, learn-gib = 128, learn-min-free-gib = 32, learn-daily-gib = 512 }
+settings = { TF_FLASHNEXT_CHUNK_SOLO = false, TF_FLASHNEXT_KV_PAGES = "256", TF_FLASHNEXT_KV_PAGES_ALL = "1", TENSORFOLD_MEMORY_RESERVE_GIB = false }
+
+[profile.beta.on.gb10x1]
+context = 262144
+parallel = 8
+flags = { prompt-cache-gib = 16 }
 
 # The one lever outside the ship profile: NVFP4 accepts fewer drafts than FP8, so 12 greedy drafts is
 # measured by its own arm before it joins anything.

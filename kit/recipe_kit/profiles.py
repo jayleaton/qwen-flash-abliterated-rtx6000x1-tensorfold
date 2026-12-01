@@ -202,6 +202,10 @@ def render(
     supported: TopologySpec | None = None,
     hw_name: str | None = None,
     multi_card_env: dict[str, str] | None = None,
+    modalities: tuple[str, ...] = (),
+    parallel: int | None = None,
+    nvme_flags: dict[str, object] | None = None,
+    min_context: int | None = None,
 ) -> Rendered:
     """Serve flags and env for a profile or an arm; a name set from two sources is refused."""
     arm = plan.arms.get(target)
@@ -214,13 +218,27 @@ def render(
         raise ManifestError(
             f"{target}: topology tp={eff_tp} pp={eff_pp} is not supported by [topology] ({supported.describe()})"
         )
-    args = ["--context", str(profile.context), "--parallel", str(profile.parallel)]
+    eff_parallel = profile.parallel if parallel is None else parallel
+    if not isinstance(eff_parallel, int) or isinstance(eff_parallel, bool) or eff_parallel < 1:
+        raise ManifestError(f"--parallel must be a positive whole number, not {eff_parallel!r}")
+    eff_context = max(profile.context, min_context) if min_context is not None else profile.context
+    args = ["--context", str(eff_context), "--parallel", str(eff_parallel)]
     if eff_tp > 1:
         args += ["--tp", str(eff_tp)]
     if eff_pp > 1:
         args += ["--pp", str(eff_pp)]
     optional: dict[str, list[str]] = {}
-    effective_flags = dict(profile.flags)
+    effective_flags: dict[str, object] = {}
+    if nvme_flags:
+        effective_flags.update({k: v for k, v in nvme_flags.items() if v is not False})
+    effective_flags.update(profile.flags)
+    if "image" in modalities and "vision" not in effective_flags:
+        raw_profile = plan.profiles[arm.base if arm else target]
+        disabled = raw_profile.flags.get("vision") is False or (
+            hw_name is not None and hw_name in raw_profile.on and raw_profile.on[hw_name].flags.get("vision") is False
+        )
+        if not disabled and not (arm and arm.flags.get("vision") is False):
+            effective_flags["vision"] = True
     if arm and arm.flags:
         for flag, value in arm.flags.items():
             if value is False:
@@ -256,6 +274,42 @@ def render(
     for name, value in experiments.items():
         put(name, value, f"arm {target}")
     return Rendered(target, profile, args, env, origin, experiments, optional, eff_tp, eff_pp)
+
+
+def render_for(
+    recipe: Recipe,
+    plan: Plan,
+    target: str,
+    hw,
+    tp: int | None = None,
+    pp: int | None = None,
+    parallel: int | None = None,
+    nvme_path: str | None = None,
+) -> Rendered:
+    """Render TARGET for RECIPE and hardware HW, applying model modalities, multi-card env and v2 NVMe long-context."""
+    exacts = recipe.model_exacts
+    mods = exacts.modalities if exacts else ()
+    target_ctx = getattr(exacts, "target_context", None) if exacts else None
+    long_ctx_default = recipe.schema >= 2 and target_ctx is not None and target_ctx >= 262144
+    arm = plan.arms.get(target)
+    base_profile = resolve(plan, arm.base if arm else target, hw_name=hw.name)
+    eff_parallel = base_profile.parallel if parallel is None else parallel
+    nvme_flags = hw.nvme_flags(eff_parallel or 1, nvme_path) if (long_ctx_default or nvme_path is not None) else None
+    min_ctx = target_ctx if long_ctx_default and base_profile.name == "default" else None
+    return render(
+        plan,
+        target,
+        hw.env,
+        tp,
+        pp,
+        recipe.topology,
+        hw.name,
+        hw.multi_card_env,
+        mods,
+        parallel=parallel,
+        nvme_flags=nvme_flags,
+        min_context=min_ctx,
+    )
 
 
 def parse_date(value: object, where: str) -> datetime.date:

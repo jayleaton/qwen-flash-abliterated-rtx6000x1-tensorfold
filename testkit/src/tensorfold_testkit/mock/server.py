@@ -34,7 +34,7 @@ import time
 from collections import Counter, OrderedDict
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-FAULTS = ("conformance", "hashes", "cache_parity", "nondeterminism", "canary", "mmlu", "tools")
+FAULTS = ("conformance", "hashes", "cache_parity", "long_context", "nondeterminism", "canary", "mmlu", "tools")
 SOAK_FAULTS = ("error", "leak", "drift", "memory", "cache_parity")
 FREE_GIB = 64.0
 CANARY = {
@@ -149,6 +149,8 @@ class Mock:
             salt = "drafted"
         if self.fault == "cache_parity" and getattr(self._ctx, "cached", 0) > 0:
             salt = "cache-parity"
+        if self.fault == "long_context" and getattr(self._ctx, "cached", 0) > 0 and len(prompt.split()) >= 200:
+            salt = "long-context"
         if self.fault == "nondeterminism" and together:
             salt = f"batch{next(self.counter) % 2}"
         if self.fault == "drift":
@@ -197,9 +199,24 @@ class Mock:
         return None
 
 
+def _content_text(content: object) -> str:
+    if isinstance(content, list):
+        parts = []
+        for item in content:
+            if not isinstance(item, dict):
+                parts.append(str(item))
+            elif item.get("type") == "text":
+                parts.append(str(item.get("text", "")))
+            elif item.get("type") == "image_url":
+                url = (item.get("image_url") or {}).get("url", "")
+                parts.append(f"[image:{hashlib.sha256(url.encode()).hexdigest()[:12]}]")
+        return " ".join(p for p in parts if p)
+    return str(content or "")
+
+
 def prompt_of(body: dict) -> str:
     if "messages" in body:
-        return "\n".join(f"{m.get('role')}: {m.get('content') or ''}" for m in body["messages"])
+        return "\n".join(f"{m.get('role')}: {_content_text(m.get('content'))}" for m in body["messages"])
     prompt = body.get("prompt", "")
     return " ".join(map(str, prompt)) if isinstance(prompt, list) else str(prompt)
 
@@ -208,7 +225,11 @@ def raw_prompt(body: dict) -> str:
     """What a recording is keyed by: a completion's prompt, or a one-message chat's text."""
     messages, prompt = body.get("messages") or [], body.get("prompt", "")
     if len(messages) == 1:
-        return messages[0].get("content", "")
+        content = messages[0].get("content", "")
+        if isinstance(content, list):
+            texts = [str(p.get("text", "")) for p in content if isinstance(p, dict) and p.get("type") == "text"]
+            return " ".join(t for t in texts if t)
+        return content
     return json.dumps(prompt) if isinstance(prompt, list) else str(prompt)
 
 

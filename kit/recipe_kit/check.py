@@ -41,6 +41,10 @@ def check(
     model_exacts: object = None,
     ships: tuple[str, ...] = (),
     schema: int = 1,
+    capabilities: dict[str, dict] | None = None,
+    model_type: str | None = None,
+    hashes_prompts: dict | None = None,
+    nvme_hardware: set[str] | None = None,
 ) -> list[Finding]:
     """Every finding; engine_names (name -> retire release) enables C8 against the pinned tree, for the names set
     on that engine's profiles and arms when engine is given (every name otherwise)."""
@@ -97,6 +101,49 @@ def check(
     if model_exacts is not None and topology is not None:
         for problem in model_exacts.validate_topology(topology):
             add("C6", "[model]", problem)
+    if model_exacts is not None and getattr(model_exacts, "has_vision", False):
+        if default := plan.profiles.get("default"):
+            if default.flags.get("vision") is False:
+                add("C11", "[profile.default]", "model declares image modality; default must serve image input")
+            for hw_name, over in sorted(default.on.items()):
+                if over.flags.get("vision") is False:
+                    add(
+                        "C11",
+                        f"[profile.default.on.{hw_name}]",
+                        "model declares image modality; default must serve image input",
+                    )
+        if capabilities:
+            from .compat import vision_problem
+
+            for eng_name, caps in sorted(capabilities.items()):
+                if why := vision_problem(caps, model_type or ""):
+                    add("C11", f"[engine.{eng_name}]", why)
+        if hashes_prompts is not None and not any(
+            isinstance(p, dict) and (p.get("kind") == "image" or "image" in p) for p in hashes_prompts.values()
+        ):
+            add("C11", "[gates] hashes", "model declares image modality, but gates/hashes.json has no image prompt")
+    target_ctx = getattr(model_exacts, "target_context", None) if model_exacts is not None else None
+    if schema >= 2 and target_ctx is not None and target_ctx >= 262144 and "default" in plan.profiles:
+        default_base = resolve(plan, "default")
+        checks_ctx = [("[profile.default]", default_base, None)] + [
+            (f"[profile.default.on.{h}]", resolve(plan, "default", hw_name=h), h) for h in sorted(default_base.on)
+        ]
+        for label, prof, hw_key in checks_ctx:
+            if prof.context is None or prof.context < target_ctx:
+                add(
+                    "C12",
+                    label,
+                    f"context {prof.context} is below the model's {target_ctx}-token long-context default (>= 262144)",
+                )
+            has_nvme = "prompt-cache-disk" in prof.flags or (
+                nvme_hardware is not None and ((hw_key in nvme_hardware) if hw_key else bool(nvme_hardware))
+            )
+            if not has_nvme:
+                add(
+                    "C12",
+                    label,
+                    "long-context default requires NVMe offload (hardware [nvme] or flags.prompt-cache-disk)",
+                )
     used_modes, used_switches = set(), set()
     for name in plan.profiles:
         try:
@@ -168,6 +215,42 @@ def set_on(plan: Plan, engine: str) -> set[str]:
             modes = [plan.modes.get(key) for key in profile.mode.items()]
             names |= {n for mode in modes if mode for n in mode.sets}
     return names | {n for arm in plan.arms.values() if arm.base in on for n in arm.experiments}
+
+
+def recipe_extras(recipe) -> dict:
+    """Extra context from the recipe's manifest, recorded engine capabilities and gates/hashes.json for check()."""
+    import json
+
+    from . import hardware, record
+
+    all_hw = {h for spec in recipe.engines.values() for h in recipe.hardware_for(spec)}
+    caps = {
+        spec.name: rec["capabilities"]
+        for spec in recipe.engines.values()
+        if isinstance((rec := record.load(recipe, spec)).get("capabilities"), dict)
+    }
+    hashes_prompts = None
+    if hpath := recipe.data.get("gates", {}).get("hashes"):
+        full = recipe.root / hpath
+        if full.is_file():
+            try:
+                hashes_prompts = json.loads(full.read_text()).get("prompts")
+            except (OSError, ValueError):
+                hashes_prompts = None
+    return {
+        "owned": {n for h in all_hw for n in hardware.load(h).all_env},
+        "kwargs": {
+            "topology": recipe.topology,
+            "hardware_profiles": all_hw,
+            "model_exacts": recipe.model_exacts,
+            "ships": recipe.ships,
+            "schema": recipe.schema,
+            "capabilities": caps or None,
+            "model_type": recipe.model_type,
+            "hashes_prompts": hashes_prompts,
+            "nvme_hardware": {h for h in all_hw if hardware.load(h).nvme},
+        },
+    }
 
 
 def _engine(plan: Plan, name: str) -> str | None:

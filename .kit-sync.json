@@ -1,6 +1,6 @@
 {
-  "kit_rev": "1982b3284853389ada8b254637ef1c601a778c95",
-  "kit_version": "0.2.13",
+  "kit_rev": "0e94195a01a800ab3a9432e5a878ef321f948b2f",
+  "kit_version": "0.2.15",
   "files": [
     "CONTRIBUTING.md",
     "Makefile",
@@ -148,6 +148,7 @@
     "tests/test_hardware_multicard.py",
     "tests/test_interfaces.py",
     "tests/test_new.py",
+    "tests/test_nvme_long_context.py",
     "tests/test_profiles_v2.py",
     "tests/test_publish.py",
     "tests/test_real_names.py",
@@ -158,6 +159,7 @@
     "tests/test_serve_single.py",
     "tests/test_soak_replay.py",
     "tests/test_sync.py",
-    "tests/test_topology.py"
+    "tests/test_topology.py",
+    "tests/test_vision_default.py"
   ]
 }

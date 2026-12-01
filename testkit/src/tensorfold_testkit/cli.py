@@ -16,7 +16,7 @@ from .client import Client
 from .gates import GateResult, conformance, hashes, parity, quality, skipped, timed
 from .mock.server import FAULTS, SOAK_FAULTS, Mock
 
-ORDER = ("conformance", "hashes", "cache_parity", "nondeterminism", "canary", "mmlu", "tools")
+ORDER = ("conformance", "hashes", "cache_parity", "long_context", "nondeterminism", "canary", "mmlu", "tools")
 QUICK = ("hashes",)
 SAMPLE_MMLU = [
     {
@@ -57,6 +57,7 @@ class Inputs:
     plants: bool = True
     tp: int = 1
     pp: int = 1
+    long_context: tuple[int, ...] = ()
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -140,6 +141,7 @@ def _inputs(sub: argparse.ArgumentParser) -> None:
     sub.add_argument("--mmlu", type=Path, help="MMLU rows as JSONL (question, choices, answer)")
     sub.add_argument("--mmlu-min", type=float, default=0.7, help="the share the mmlu gate must answer right")
     sub.add_argument("--tool-chains", type=Path, help="tool chains as JSON")
+    sub.add_argument("--long-context", default="", help="comma-separated long-context probe lengths (e.g. 262144)")
 
 
 def inputs(args, samples: bool = False) -> Inputs:
@@ -149,6 +151,8 @@ def inputs(args, samples: bool = False) -> Inputs:
     table = hashes.load(args.hashes) if args.hashes else None
     model, quick = getattr(args, "model", None), getattr(args, "quick", False)
     tp, pp = getattr(args, "tp", 1), getattr(args, "pp", 1)
+    raw_lc = getattr(args, "long_context", "") or ""
+    long_ctx = tuple(int(p) for p in raw_lc.split(",") if p.strip()) if raw_lc else ((256,) if samples else ())
     return Inputs(
         table,
         args.profile,
@@ -163,6 +167,7 @@ def inputs(args, samples: bool = False) -> Inputs:
         True,
         tp,
         pp,
+        long_ctx,
     )
 
 
@@ -187,6 +192,10 @@ def _gate(name: str, given: Inputs, client: Client, fresh_url: str | None) -> Ga
         return timed(hash_gate, client, given.table, given.profile, given.quick, given.tp, given.pp)
     if name == "cache_parity":
         return timed(parity.cache_parity, client)
+    if name == "long_context":
+        if not given.long_context:
+            return skipped(name, "needs --long-context")
+        return timed(parity.long_context_probe, client, given.long_context)
     if name == "nondeterminism":
         return timed(hashes.nondeterminism, client, given.table, given.repeats)
     if name == "canary":

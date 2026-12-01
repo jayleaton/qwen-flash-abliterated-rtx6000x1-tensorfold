@@ -7,6 +7,9 @@ from dataclasses import dataclass, field
 from .manifest import ManifestError, TopologySpec, refuse_unknown
 
 SHARD_AXES = {"tp", "pp"}
+MODALITIES = {"text", "image", "audio", "video"}
+MIN_LONG_CONTEXT = 262144
+PREFERRED_LONG_CONTEXT = 1048576
 SHAPE_KEYS = ("layers", "hidden", "q_heads", "kv_heads", "gdn_value_heads", "gdn_key_heads", "experts", "vocab")
 
 
@@ -27,8 +30,35 @@ class ModelExacts:
     quant: str
     params_b: float | None = None
     active_params_b: float | None = None
+    modalities: tuple[str, ...] = ("text",)
+    max_context: int | None = None
+    rope_scaling: str | None = None
     shapes: dict[str, int] = field(default_factory=dict)
     sharding: ShardingSpec = field(default_factory=ShardingSpec)
+
+    @property
+    def has_vision(self) -> bool:
+        return "image" in self.modalities
+
+    @property
+    def target_context(self) -> int | None:
+        """Preferred per-stream context: 1M where supported, else at least 256K when the model reaches it."""
+        if self.max_context is None:
+            return None
+        if self.max_context >= PREFERRED_LONG_CONTEXT:
+            return PREFERRED_LONG_CONTEXT
+        if self.max_context >= MIN_LONG_CONTEXT:
+            return MIN_LONG_CONTEXT
+        return self.max_context
+
+    @property
+    def long_context_probes(self) -> tuple[int, ...]:
+        """Long-context probe lengths: 256K, plus 1M when the model supports it."""
+        if self.max_context is None or self.max_context < MIN_LONG_CONTEXT:
+            return ()
+        if self.max_context >= PREFERRED_LONG_CONTEXT:
+            return (MIN_LONG_CONTEXT, PREFERRED_LONG_CONTEXT)
+        return (MIN_LONG_CONTEXT,)
 
     def validate_topology(self, topology: TopologySpec) -> list[str]:
         """Return each sharding divisibility violation against topology's declared TP/PP degrees."""
@@ -55,6 +85,13 @@ def load(table: dict, where: str) -> ModelExacts:
             if not isinstance(val, (int, float)) or isinstance(val, bool) or val <= 0:
                 raise ManifestError(f"{where}: {key} must be a positive number")
             params[key] = float(val)
+    modalities = _modalities(table.get("modalities"), where)
+    max_context = table.get("max_context")
+    if max_context is not None and (type(max_context) is not int or max_context < 1):
+        raise ManifestError(f"{where}: max_context must be a positive whole number")
+    rope_scaling = table.get("rope_scaling")
+    if rope_scaling is not None and (not isinstance(rope_scaling, str) or not rope_scaling):
+        raise ManifestError(f"{where}: rope_scaling must be a non-empty string")
     shapes: dict[str, int] = {}
     for key in SHAPE_KEYS:
         if key in table:
@@ -63,7 +100,31 @@ def load(table: dict, where: str) -> ModelExacts:
                 raise ManifestError(f"{where}: {key} must be a positive whole number")
             shapes[key] = val
     sharding = _sharding(table.get("sharding", {}), shapes, f"{where}.sharding")
-    return ModelExacts(quant, params.get("params_b"), params.get("active_params_b"), shapes, sharding)
+    return ModelExacts(
+        quant,
+        params.get("params_b"),
+        params.get("active_params_b"),
+        modalities,
+        max_context,
+        rope_scaling,
+        shapes,
+        sharding,
+    )
+
+
+def _modalities(value: object, where: str) -> tuple[str, ...]:
+    if value is None:
+        return ("text",)
+    if (
+        not isinstance(value, list)
+        or not value
+        or not all(isinstance(v, str) and v in MODALITIES for v in value)
+        or len(set(value)) != len(value)
+        or "text" not in value
+    ):
+        allowed = ", ".join(sorted(MODALITIES))
+        raise ManifestError(f"{where}: modalities must be a distinct list containing 'text' from: {allowed}")
+    return tuple(value)
 
 
 def _sharding(table: object, shapes: dict[str, int], where: str) -> ShardingSpec:

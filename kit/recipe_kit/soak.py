@@ -25,8 +25,15 @@ def run(
 ) -> dict:
     """The soak of target on this host at the hardware profile's floors; the result is a receipt's body."""
     start = time.perf_counter()
-    rendered = profiles.render(
-        plan, target, hw.env, options.get("tp"), options.get("pp"), recipe.topology, hw.name, hw.multi_card_env
+    rendered = profiles.render_for(
+        recipe,
+        plan,
+        target,
+        hw,
+        options.get("tp"),
+        options.get("pp"),
+        options.get("parallel"),
+        options.get("nvme_path"),
     )
     bench.require_prompt_cache(rendered, "soak")
     table_path = recipe.root / recipe.data.get("gates", {}).get("hashes", "gates/hashes.json")

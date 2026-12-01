@@ -42,6 +42,7 @@ def head(
         "tp": tp,
         "pp": pp,
         "arch": info.get("arch") or platform.machine(),
+        **({"nvme_read_gbps": hw.nvme["read_gbps"]} if hw and "read_gbps" in hw.nvme else {}),
     }
     return {
         "kit": kit,
@@ -195,8 +196,15 @@ def run(
     caps: dict[Path, dict] = {}
     specs, rendered_by = {}, {}
     for name, target in labels.items():
-        rendered = profiles.render(
-            plan, target, hw.env, options.get("tp"), options.get("pp"), recipe.topology, hw.name, hw.multi_card_env
+        rendered = profiles.render_for(
+            recipe,
+            plan,
+            target,
+            hw,
+            options.get("tp"),
+            options.get("pp"),
+            options.get("parallel"),
+            options.get("nvme_path"),
         )
         require_prompt_cache(rendered, "bench")
         rendered_by[name] = rendered

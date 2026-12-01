@@ -10,14 +10,17 @@ Every recipe splits its configuration cleanly into two interfaces and keeps togg
 
 1. **Hardware** (speed and the device set): GPU arch or arches (`sm_120`, `sm_121`, `gfx1201`, `apple`), card count,
    interconnect topology (PCIe P2P, NVLink, RoCE, NUMA), multi-card comm env (such as `NCCL_P2P_LEVEL=SYS`), memory
-   floor and board power cap. One recipe may list several hardware targets and build or serve for whichever machine it
-   runs on.
+   floor, board power cap, and NVMe offload budget (`[nvme]`: path, capacity budget, min-free and daily write caps,
+   RAM cache budget, and measured read GB/s). One recipe may list several hardware targets and build or serve for
+   whichever machine it runs on.
 2. **Model exacts** (the model and its weights): quantization, parameter count, layer and head shapes, weights revision
-   and checksums, and sharding rules (which dimensions must divide by TP/PP, which replicate across uneven cuts, which
+   and checksums, supported `modalities` (`["text"]`, `["text", "image"]`, ...), native `max_context` and
+   `rope_scaling`, and sharding rules (which dimensions must divide by TP/PP, which replicate across uneven cuts, which
    split unevenly, and head padding multiples).
 
-**Deployment toggles only:** TP, PP, card count, context length, concurrent streams (`--parallel`), port, and prompt
-cache sizing/disk path. Speed levers are never user-facing toggles: every passing lever is always on in `default`;
+**Deployment toggles only:** TP, PP, card count, concurrent streams (`--parallel`), port, and NVMe/prompt-cache path
+override. Speed levers, vision input on multimodal models, and long-context NVMe offload (>= 256K per stream, 1M where
+the model supports it) are defaults, never user-facing toggles: every passing lever is always on in `default`;
 unmeasured candidates stay in expiring `[arm.*]` tables.
 
 ## Alignment with TP=X engines
@@ -47,6 +50,9 @@ Each work item lands in its own pull request with tests that fail without it and
 | 7 | **Template sync** | Add `recipe template-diff [--from KIT] [DEST] [--patch]` and `recipe sync [--from KIT] [DEST] [--dry-run] [--prune]` to diff and apply template-owned files (`bin/`, `kit/`, `testkit/`, `hardware/`, `templates/`, `scripts/`, `tests/`, `Makefile`, `pyproject.toml`, `CONTRIBUTING.md`, kit docs, mapping `README.md` to `docs/KIT.md`) while preserving recipe-owned files and recording `.kit-sync.json`. |
 | 8 | **Subdirectory publish and self-pin** | Teach `recipe publish` to resolve `git rev-parse --show-toplevel`, check and archive a recipe stored in a subdirectory of a copy repo without clashing with the repo's `kit/`, and read repo-root and recipe-root scrub lists. Fix self-pinning in `revision.require`: accept `[kit] rev = "self"` on clean copy checkouts, and accept a 40-hex ancestor `[kit] rev` when the kit paths have no diff against `HEAD`. |
 | 9 | **R9700 copy fixes** | Fold in `env.get("NAME")` scanning for C8 (`SCAN = 3`), `[arm.*] flags` so experiment arms can set or drop serve flags, `Makefile` whitespace check fallback when `origin/main` is absent and `*.patch` exclusion, `scripts/real_names.py` scoped to template parts (`TEMPLATE_PARTS`), `.recipe/` in `.gitignore`, and `make test` running hosted recipe test suites. |
+| 10 | **Recipe copy syncs** | Sync existing recipe copies to kit v2 via `recipe sync`, adopt `[kit] rev = "self"`, multi-hardware `[hardware] profiles`, `[topology]`, and `[model]` exacts while preserving recipe-owned files. |
+| 11 | **Image input on by default** | Add `modalities` to `[model]` exacts. Whenever the model carries a vision tower (`"image"` in `modalities`) and the engine supports it, `default` serves image input with no user flag (`--vision` rendered automatically). Report missing tower or missing engine vision support clearly in `recipe check` (rule `C11`) and `compat.check` — never silently. Gate multimodal models with image prompts in `gates/hashes.json` (`kind = "image"`) and evals. |
+| 12 | **Long context through NVMe offload by default** | Add `max_context` and `rope_scaling` to `[model]` exacts and `[nvme]` (`path`, `capacity_gib`, `min_free_gib`, `daily_gib`, `ram_cache_gib`, `read_gbps`) to hardware profiles. Every stream gets at least 256K (`262144`) context — preferring 1M (`1048576`) where the model's `max_position_embeddings` and RoPE scaling support it — with KV paging, host-kept states and NVMe disk offload (`--prompt-cache-disk`, `--spill-gib`, `--learn-*`) on by default rather than split into a separate long-context profile. Runtime `--parallel N` adjusts paging/offload budgets and never shrinks context below 256K (rule `C12`). Gate with short-prompt no-regression ABBA, 256K (and 1M where supported) long-context probes, `resumed == fresh` parity and soak. |
 
 ## Verification contract
 
