@@ -209,6 +209,7 @@ def render(
     parallel: int | None = None,
     nvme_flags: dict[str, object] | None = None,
     min_context: int | None = None,
+    nvme_path: str | None = None,
 ) -> Rendered:
     """Serve flags and env for a profile or an arm; a name set from two sources is refused."""
     arm = plan.arms.get(target)
@@ -235,6 +236,8 @@ def render(
     if nvme_flags:
         effective_flags.update({k: v for k, v in nvme_flags.items() if v is not False})
     effective_flags.update(profile.flags)
+    if nvme_path:  # an explicit --nvme-path names this host's disk: it wins over the profile's own directory
+        effective_flags["prompt-cache-disk"] = nvme_path
     if "image" in modalities and "vision" not in effective_flags:
         effective_flags["vision"] = True
     if arm and arm.flags:
@@ -309,6 +312,7 @@ def render_for(
         parallel=parallel,
         nvme_flags=nvme_flags,
         min_context=min_ctx,
+        nvme_path=nvme_path,
     )
 
 

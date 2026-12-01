@@ -147,6 +147,8 @@ class Profiles_(unittest.TestCase):
         self.assertEqual(beta_6000.env["TF_FLASHNEXT_KV_PAGES_ALL"], "1")
         self.assertEqual(beta_6000.env["TF_FLASHNEXT_KEPT"], "host")
         self.assertEqual(beta_6000.env["TF_FLASHNEXT_CHUNK_SOLO"], "8192")  # patches/solo-pages
+        beta_nvme = profiles.render_for(recipe, plan(), "beta", hw6000, nvme_path="/nvme/tf")
+        self.assertEqual(beta_nvme.args[beta_nvme.args.index("--prompt-cache-disk") + 1], "/nvme/tf")
 
         beta_gb10_p12 = profiles.render_for(recipe, plan(), "beta", hwgb10, parallel=12)
         self.assertEqual(beta_gb10_p12.args[:4], ["--context", "262144", "--parallel", "12"])

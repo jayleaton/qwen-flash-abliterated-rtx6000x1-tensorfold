@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 import sys
 import time
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from pathlib import Path
 
 from tensorfold_testkit import receipt
@@ -18,6 +18,22 @@ from .hardware import Hardware
 from .manifest import Recipe
 
 ENGINE_ERRORS = re.compile(r"out of memory|CUDA_ERROR|panic|error:", re.IGNORECASE)
+RESERVE = re.compile(r"left after an? ([0-9.]+) GiB reserve")
+
+
+def reserve_floor(floors: testkit.Floors, unified: bool, logs: Path) -> testkit.Floors:
+    """On a discrete card the engine fills its pool on demand down to the reserve it booted with, so free memory under
+    the hardware floor but at or over that reserve is the pool, not a leak: the floor is the lower of the two."""
+    if unified or floors.memory_gib is None:
+        return floors
+    found = [
+        float(m.group(1))
+        for log in sorted(logs.glob("rank*.log"))
+        for m in RESERVE.finditer(log.read_text(errors="replace"))
+    ]
+    if not found or min(found) >= floors.memory_gib:
+        return floors
+    return replace(floors, memory_gib=min(found))
 
 
 def run(
@@ -94,6 +110,7 @@ def run(
     for row in record["error_samples"]:
         row["error"] = receipt.redact(row["error"] or "")
     record["engine_errors"] = [receipt.redact(e) for e in record["engine_errors"]]
+    floors = reserve_floor(floors, hw.unified, logs)
     verdict = testkit.verdict(record, floors, hashes.bench_expected(table, target, rendered.tp, rendered.pp))
     return {
         "arm": {**spec.settings, "binary": binary_hashes(spec.binary)},
