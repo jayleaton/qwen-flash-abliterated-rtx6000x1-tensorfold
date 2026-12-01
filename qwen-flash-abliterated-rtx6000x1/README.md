@@ -161,8 +161,10 @@ decode hashes. It is opt-in and not in `ships`.
 
 `TF_FLASHNEXT_HC_SLOT16` (`patches/hc-slot16`) needs `TF_FLASHNEXT_MOE_RT4`. A prompt pass's routed expert rows go to
 the hyper-connection writeback rounded once to bf16, with the shared expert's rows kept in fp32, instead of eleven fp32
-slots a row (top-10 routing plus the shared expert). That halves the bytes the pass writes and reads back there. Decode passes and every path that adds to or
-keeps the MoE output keep the fp32 slots. Unset, the existing kernels' SASS is unchanged on all five served SMs.
+slots a row (top-10 routing plus the shared expert). That halves the bytes the pass writes and reads back there.
+Decode passes, shared verify passes included ([`patches/hc-slot16-det`](#hc_slot16-in-shared-verify-passes)), and
+every path that adds to or keeps the MoE output keep the fp32 slots. Unset, the existing kernels' SASS is unchanged on
+all five served SMs.
 
 Measured on one GB10 (served `--context 65536 --parallel 4`, ABBA, a fresh server a cell, cold prompts, tok/s):
 
@@ -421,6 +423,82 @@ HumanEval 82.5 (+0.0); `fast` MMLU 85.5 (+0.5), HumanEval 82.5 (+0.0). On a GB10
 3,097.4 without, 3,094.6 and 3,106.1 with; 32K 3,029.5 and 3,047.8 without, 3,041.2 and 3,009.2 with) the tokens
 are unchanged and the eval gate passes (MMLU 83.5, HumanEval 82.5).
 
+## HC_SLOT16 in shared verify passes
+
+On a 6000, `fast` failed the nondeterminism gate: 16 copies of `fibonacci-raw` gave 2 to 5 greedy and 2 to 4 sampled
+outputs over 8, and only `TF_FLASHNEXT_HC_SLOT16=0` passed. Under `MOE_RT4`, `HC_SLOT16` chose the bf16 rows by a
+pass's row count (64 or more), decode and verify windows included, where `MOE_FP4`'s passes needed a prompt pass. A
+round's drafted windows share verify passes of up to 64 rows, so a stream's window took the bf16 rows only when its
+batchmates filled a pass to exactly 64 rows. `patches/hc-slot16-det` keeps the bf16 rows to prompt passes under both;
+prompt passes and single-stream bits are unchanged.
+
+Measured on one RTX PRO 6000 (served `--context 16384 --parallel 12`, GPU 0):
+
+- Unpatched, `fast`'s nondeterminism gate fails with verify passes up to 64 rows and passes 3/3 with
+  `TF_FLASHNEXT_WINDOW_ROWS=63`. A logging build shows every bf16 pass in a failing run is a 64-row verify pass.
+- `tf-cuda-test flashnext-windows` under `fast`'s switches: unpatched, four 16-row windows in one shared verify differ
+  from each window alone (1,985,995 of 1,986,560 score words); patched, all 10 shapes are byte-exact.
+- Patched, `fast` passes hashes (12/12) and nondeterminism 3/3; `moe-fp4` and `default` keep their 12/12 and pass
+  nondeterminism. The cold 8K row (`da812e06023f`) and the decode rows (`08d8c8c19f06`, `b503ba66daa9`) are unchanged.
+- A quick O F F O on `fast` and one more O cell, a fresh server a cell: cold 8K 11,329 and 11,311 unpatched (the
+  first O cell, 7,623, left out), 11,209 and 11,235 patched; x1 code 220.2 and 218.9 against 222.6 and 220.4, chat
+  156.4 and 154.9 against 157.3 and 157.2 tok/s. Prompt passes run the same kernels on both builds.
+
+## Solo prompt passes beside a paged window
+
+`TF_FLASHNEXT_CHUNK_SOLO=8192` could not boot beside a full 262,144-token window on pages
+(`TF_FLASHNEXT_KV_PAGES=256`, `TF_FLASHNEXT_KV_PAGES_ALL=1`, `--parallel 8`, the `moe-fp4` stack, 3.0 GiB reserve):
+`--parallel 8 needs 3.55 GiB for its other streams' fixed parts, state runs and a page each, and the CUDA memory
+budget leaves 9.71 GiB`. The plan sets one window of pages aside first (1,025 pages, 7.52 GiB), then a fixed part, a
+page and a state run for each other stream. Each pool lane carved its MTP head's buffers at the engine's chunk, so its
+run held 8,192 rows of main-model streams (160 MiB of a 65-page run), and the pass scratch grew 552 KB a row.
+`patches/solo-pages` makes three cuts; tokens and kernels are unchanged:
+
+- A pool lane's head keeps a window of rows. A wider prompt chunk streams through one engine buffer at the chunk,
+  because a pass runs one lane's chunk at a time. The last row moves into the head for the first draft. A run is 44
+  pages.
+- One GPU's scratch leaves out the four rank buffers that only a `--tp 2` collective reads (39,936 bytes a row).
+- The n-gram block's keys and gated rows go in the expert outputs `y` (40,960 bytes a row). The block runs after the
+  write-back has read `y` and before the next experts write it, where the GDN already uses `y` as work.
+
+Measured on one RTX PRO 6000 (GPU 0), engine tree `75187db1`, a fresh server a cell, cold prompts, tok/s:
+
+- With `CHUNK_SOLO=8192`, the 262K x 8 paged stack boots: `the engine's own and 7 more taking 1363 pages of 256 rows
+  (10.00 GiB) as they need them (enough for 1 at a 262144-token window), 24 MiB fixed each, of 10.2 GiB left after a
+  3.0 GiB reserve; prompts in passes of up to 8192 rows`. Cold 8K `4fbb686c`, 32K `967812e7` and x1 `69f87f19` /
+  `06dbf8a5` are unchanged.
+- Paired against `moe-fp4` (16384 x 12, 2.75 GiB reserve) on the same binary, M C C M: cold 8K 13,499, 13,741,
+  13,580 and 13,577. An earlier round read 13,276, 9,221, 13,775 and 13,741, but its first C cell ran beside a host
+  test build and three slow repeats. With `CHUNK_SOLO=4096`, this stack ran 2.2% below `moe-fp4`.
+- `default` and `moe-fp4` keep their 12/12 hashes and pass nondeterminism.
+- `moe-fp4` A B B A against tree `05f54cda`, two rounds: cold 8K 13,717, 13,623, 13,639 and 13,705, then 13,672,
+  13,654, 13,673 and 13,477. The x1 suite's best tok/s is x1.001 (95% 0.999-1.002) and x1.002 (1.001-1.003).
+
+## The n-gram stall at layer 1
+
+A prompt pass gathers its n-gram (PLE) rows on the host while layer 0 runs, and layer 1 waits for them: on a 6000,
+77-83 ms of a cold 8K pass (13%). The main thread joined the gather, then each upload went through the engine's
+private pinned copy, whose spares are capped at 64 MB, so a 64 MB bounce was pinned and freed every pass (27 ms).
+`patches/ple-stall`, always on and bit for bit: a pass's staged uploads copy from the scratch's pinned buffer in place
+(its fence keeps those bytes until the copies read them; a copy during capture is refused as before), and the gather
+hashes and sums its rows on the PLE worker pool, each row in one thread's order.
+
+One RTX PRO 6000 (600 W), main against main with the series, the recipe's profiles A B B A, then `moe-fp4` at
+`--context 65536 --parallel 4` O N N O for 32K; a fresh server a cell, cold prompts, tok/s:
+
+| arm | cold 8K | cold 32K |
+| --- | --- | --- |
+| `moe-fp4` | 13,558 and 13,648 | 13,628 and 13,667 |
+| `moe-fp4` + ple-stall | 14,775 and 14,583: **+7.9%** | 14,606 and 14,676: **+7.3%** |
+| `fast` | 11,664 and 11,735 | |
+| `fast` + ple-stall | 12,458 and 12,453: **+6.5%** | |
+
+Decode (x1 suite, x12 mixed) is unchanged within noise. Every profile keeps its 12 hashes and cold rows (8K
+`16307318`, `da812e06`, `4fbb686c`; 32K `967812e7`) and passes nondeterminism; resumed prompts match fresh (42/42);
+eval as main (`moe-fp4` MMLU 83.5, HumanEval 82.5; `fast` 85.5, 82.5); a 30-minute `moe-fp4` soak is stable (1,891
+requests, none failed). A GB10 gains +2.0% cold 8K and +2.1% 32K, tokens unchanged: its longer pass hides most of the
+gather. About 43 ms remain at layer 1: the gather's reads miss the page cache and its sort is serial.
+
 ## The `moe-fp4` profile
 
 `TF_FLASHNEXT_MOE_FP4` (`patches/moe-fp4`) replaces the `--precision checkpoint` prompt routed experts with SM120/SM121
@@ -478,7 +556,7 @@ limits exact; all 6 `ck swiglu` kernels pass unchanged). Not yet measured on a 6
 
 ## Defaults taken
 
-- **`moe-fp4` serves with `TENSORFOLD_MEMORY_RESERVE_GIB=2.75`** (its profile settings), not the engine's default
+- **`fast` and `moe-fp4` serve with `TENSORFOLD_MEMORY_RESERVE_GIB=2.75`** (`fast`'s settings, which `moe-fp4` inherits), not the engine's default
   reserve of 1/32 of the card. On one RTX PRO 6000 (Server Edition, driver 580.178.04) its `--precision checkpoint`
   weights take 79.55 GiB, and `--parallel 12` at 16384 tokens needs 11.36 GiB for its streams: the default 3.06 GiB
   reserve leaves 11.29 GiB and the boot is refused, 2.9 GiB leaves 11.36 GiB and is still refused, 2.75 GiB boots
@@ -486,6 +564,9 @@ limits exact; all 6 `ck swiglu` kernels pass unchanged). Not yet measured on a 6
   came back STABLE. The 16384 x 12 shape is unchanged. No other profile sets the reserve: `agent` (262,144 x 8)
   boots on the same card with the default, 13.95 GiB of K/V pages after a 3.0 GiB reserve (83,711 MiB in use).
   The recipe's hardware is `rtx6000x1`; a copy run on a unified-memory part should drop this setting.
+  `fast` (the same levers in the pack's own math) is refused the same way at the default: 11.36 GiB needed, 11.29
+  left. At 2.75 GiB it boots with 11.5 GiB for its streams. `default`, `optimised` and `agent` boot at the default
+  reserve (79,869 / 82,563 / 83,711 MiB in use).
 
 ## Gates
 

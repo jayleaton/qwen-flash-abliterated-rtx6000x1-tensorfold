@@ -17,7 +17,7 @@ port = 8090
 rev = "self"
 testkit = ">=0.1,<1"
 
-# Upstream main plus seventeen series, applied in order: patches/loader reads the shipped pack's ModelOpt config
+# Upstream main plus twenty series, applied in order: patches/loader reads the shipped pack's ModelOpt config
 # and fused BF16 MTP experts; patches/tp1 (to 0011) the one-GPU lanes, each series switch off by default
 # except TF_FLASHNEXT_KEPT; patches/re-pin reconciles the two series' own re-pin patches, which were each
 # written against its series alone and do not stack: it carries their union, every row the hash of this
@@ -52,11 +52,19 @@ testkit = ">=0.1,<1"
 # patches/gdn-v31 is GDN_WY's v3.1 wide-part form: the bf16 front 64 rows a block, pl3 storing W, U and P from registers,
 # and the gated norm out of rec3 again, run by spare-SM blocks that follow rec3 chunk by chunk; narrow parts (a GB10)
 # keep fused WY, bit for bit.
+# patches/hc-slot16-det keeps HC_SLOT16's bf16 rows to prompt passes under MOE_RT4 too: a shared verify pass that
+# reached 64 rows took them, so a stream's tokens hung on what else was open; single-stream bits are unchanged.
+# patches/solo-pages lets TF_FLASHNEXT_CHUNK_SOLO=8192 fit beside a full paged window: a pool lane's MTP head keeps a
+# window of rows (a wider prompt chunk streams through one engine buffer), and the pass scratch leaves out the rank
+# buffers on one GPU and puts the n-gram block's rows in the expert outputs; tokens and kernels are unchanged.
+# patches/ple-stall shortens the prompt pass's wait for its n-gram rows at layer 1, always on and bit for bit: the rows
+# upload from the scratch's own pinned buffer (no private pinned copy a pass), and the gather hashes and sums its rows on
+# the PLE worker pool.
 [engine.cuda]
 repo = "https://github.com/ashhart/TensorFold.git"
 rev = "1a3a10d9194c58decd228ce3084f1ccae885a26a"  # upstream main, 2026-11-26
-tree = "e951cc454a4573fa9d2b2f8abcec4cb2d4f397af"
-series = ["patches/loader", "patches/tp1:0011", "patches/re-pin", "patches/disk", "patches/dynkv", "patches/precision", "patches/moe-rt4", "patches/hc-slot16", "patches/gdn-wy", "patches/moe-fp4", "patches/qsa-tc", "patches/dense-tma", "patches/attn-splitkv", "patches/gdn-v2", "patches/gdn-v3", "patches/parity", "patches/gdn-v31"]
+tree = "465594e1c36057684be616e6ac97e39f3f28d3b2"
+series = ["patches/loader", "patches/tp1:0011", "patches/re-pin", "patches/disk", "patches/dynkv", "patches/precision", "patches/moe-rt4", "patches/hc-slot16", "patches/gdn-wy", "patches/moe-fp4", "patches/qsa-tc", "patches/dense-tma", "patches/attn-splitkv", "patches/gdn-v2", "patches/gdn-v3", "patches/parity", "patches/gdn-v31", "patches/hc-slot16-det", "patches/solo-pages", "patches/ple-stall"]
 
 # vars are defaults that the environment overrides (NVCC=... GPU=... recipe prepare).
 # GPU is the -Dgpu target: sm_80, sm_86, sm_89, sm_110, sm_120, sm_121 or spark. CPU is the -Dcpu target: native
@@ -218,19 +226,19 @@ flags = { precision = "checkpoint" }
 # Opt-in, not shipped: optimised plus the prefill levers that change long-prompt tokens, each with an eval against
 # default as good as default's own (README.md#the-fast-profile). Its levers run on every prompt pass, so it has its
 # own 12 decode hashes (gates/hashes.json).
+# On a 6000 its levers leave 0.07 GiB too little for 12 streams at 16384 tokens at the engine's default memory reserve
+# (1/32 of the card, 3.06 GiB): the reserve is 2.75 GiB here, and moe-fp4 inherits it (README.md#defaults-taken).
 [profile.fast]
 inherits = "optimised"
-settings = { TF_FLASHNEXT_HC_SLOT16 = "1", TF_FLASHNEXT_GDN_WY = "1", TF_FLASHNEXT_QSA_TC = "1", TF_FLASHNEXT_DENSE_TMA = "1", TF_FLASHNEXT_ATTN_SPLITKV = "1" }
+settings = { TENSORFOLD_MEMORY_RESERVE_GIB = "2.75", TF_FLASHNEXT_HC_SLOT16 = "1", TF_FLASHNEXT_GDN_WY = "1", TF_FLASHNEXT_QSA_TC = "1", TF_FLASHNEXT_DENSE_TMA = "1", TF_FLASHNEXT_ATTN_SPLITKV = "1" }
 
 # Opt-in, not shipped: fast plus --precision checkpoint on the SM120/SM121 TMA warp-specialized persistent
 # FP4xFP4 routed MoE kernels (patches/moe-fp4). Its levers run on every prompt pass, so it has its own 12 decode
 # hashes (gates/hashes.json); HC_SLOT16 bf16 routed slots (README.md#the-moe-fp4-profile). It keeps fast's QSA_TC.
-# Its checkpoint weights take 79.55 GiB on a 6000, so 12 streams at 16384 tokens need the memory reserve at 2.75 GiB:
-# the engine's default (1/32 of the card, 3.06 GiB) leaves 11.29 GiB of the 11.36 they need (README.md#defaults-taken).
 [profile.moe-fp4]
 inherits = "fast"
 flags = { precision = "checkpoint" }
-settings = { TF_FLASHNEXT_MOE_FP4 = "1", TENSORFOLD_MEMORY_RESERVE_GIB = "2.75" }
+settings = { TF_FLASHNEXT_MOE_FP4 = "1" }
 
 # moe-fp4@rtx6000x1 runs 16K x 12 at a 2.75 GiB reserve with only ~0.07-0.31 GiB of headroom, so loading the BF16
 # vision tower risks OOM at boot. Opt out here until measured; Doug's beta gate measures vision fit on 262K x 8.
@@ -369,7 +377,7 @@ hardware = ["rtx6000x1"]
 [[switch]]
 name = "TENSORFOLD_MEMORY_RESERVE_GIB"
 kind = "product"
-reason = "the moe-fp4 profile's 12 streams at 16384 tokens fit beside its 79.55 GiB checkpoint weights on one 6000 at a 2.75 GiB reserve; the default 3.06 GiB refuses the boot by 0.07 GiB. Every other profile keeps the engine's default, and agent's 262,144 x 8 boots with it"
+reason = "the fast profile (and moe-fp4, which inherits it) serves 12 streams at 16384 tokens on one 6000 at a 2.75 GiB reserve; at the default 3.06 GiB both refuse the boot by 0.07 GiB. default, optimised and agent (262,144 x 8) keep the engine default and boot with it"
 doc = "README.md#defaults-taken"
 hardware = ["rtx6000x1"]
 receipt = "README.md#defaults-taken"
