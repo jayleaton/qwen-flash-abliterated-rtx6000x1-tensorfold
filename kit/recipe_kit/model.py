@@ -8,9 +8,54 @@ from .manifest import ManifestError, TopologySpec, refuse_unknown
 
 SHARD_AXES = {"tp", "pp"}
 MODALITIES = {"text", "image", "audio", "video"}
+PRECISIONS = {"bf16", "fp8", "fp4"}
+BOUNDS = {"compute", "dram", "l2"}
 MIN_LONG_CONTEXT = 262144
 PREFERRED_LONG_CONTEXT = 1048576
 SHAPE_KEYS = ("layers", "hidden", "q_heads", "kv_heads", "gdn_value_heads", "gdn_key_heads", "experts", "vocab")
+
+
+@dataclass(frozen=True)
+class FamilySpec:
+    """One kernel family's per-token compute and/or memory cost for roofline attribution."""
+
+    name: str
+    label: str
+    flops_per_tok_gflop: float | None = None
+    bytes_per_tok_mb: float | None = None
+    precision: str | None = None
+    bound: str | None = None
+
+
+@dataclass(frozen=True)
+class ModelRoofline:
+    """Per-token compute and memory costs for run-level and per-family roofline reporting."""
+
+    prefill_bf16_gflops_per_tok: float | None = None
+    prefill_fp8_gflops_per_tok: float | None = None
+    prefill_fp4_gflops_per_tok: float | None = None
+    decode_active_bytes_gb: float | None = None
+    families: dict[str, FamilySpec] = field(default_factory=dict)
+
+    def prefill_gflops(self) -> dict[str, float]:
+        """Per-precision prefill GFLOP/tok; derives from families when top-level prefill_* fields are omitted."""
+        explicit = {
+            p: v
+            for p, v in (
+                ("bf16", self.prefill_bf16_gflops_per_tok),
+                ("fp8", self.prefill_fp8_gflops_per_tok),
+                ("fp4", self.prefill_fp4_gflops_per_tok),
+            )
+            if v is not None
+        }
+        if explicit:
+            return explicit
+        totals: dict[str, float] = {}
+        for fam in self.families.values():
+            if fam.flops_per_tok_gflop is not None:
+                prec = fam.precision or "bf16"
+                totals[prec] = totals.get(prec, 0.0) + fam.flops_per_tok_gflop
+        return totals
 
 
 @dataclass(frozen=True)
@@ -35,6 +80,7 @@ class ModelExacts:
     rope_scaling: str | None = None
     shapes: dict[str, int] = field(default_factory=dict)
     sharding: ShardingSpec = field(default_factory=ShardingSpec)
+    roofline: ModelRoofline | None = None
 
     @property
     def has_vision(self) -> bool:
@@ -100,6 +146,7 @@ def load(table: dict, where: str) -> ModelExacts:
                 raise ManifestError(f"{where}: {key} must be a positive whole number")
             shapes[key] = val
     sharding = _sharding(table.get("sharding", {}), shapes, f"{where}.sharding")
+    roofline = _roofline(table["roofline"], f"{where}.roofline") if "roofline" in table else None
     return ModelExacts(
         quant,
         params.get("params_b"),
@@ -109,6 +156,7 @@ def load(table: dict, where: str) -> ModelExacts:
         rope_scaling,
         shapes,
         sharding,
+        roofline,
     )
 
 
@@ -153,3 +201,60 @@ def _sharding(table: object, shapes: dict[str, int], where: str) -> ShardingSpec
     if missing := [k for k in pad if k not in shapes]:
         raise ManifestError(f"{where}: pad_multiple names {', '.join(missing)}, which [model] does not set")
     return ShardingSpec(dict(div), lists["replicate"], lists["uneven"], dict(pad))
+
+
+def _pos_float(table: dict, key: str, where: str) -> float | None:
+    if key not in table:
+        return None
+    val = table[key]
+    if not isinstance(val, (int, float)) or isinstance(val, bool) or val <= 0:
+        raise ManifestError(f"{where}: {key} must be a positive number")
+    return float(val)
+
+
+def _roofline(table: object, where: str) -> ModelRoofline:
+    if not isinstance(table, dict):
+        raise ManifestError(f"{where}: must be a table")
+    refuse_unknown(table, "model_roofline", where)
+    prec_vals = {
+        "bf16": _pos_float(table, "prefill_bf16_gflops_per_tok", where),
+        "fp8": _pos_float(table, "prefill_fp8_gflops_per_tok", where),
+        "fp4": _pos_float(table, "prefill_fp4_gflops_per_tok", where),
+    }
+    generic = _pos_float(table, "prefill_gflops_per_tok", where)
+    if generic is not None:
+        prec = table.get("prefill_precision", "bf16")
+        if not isinstance(prec, str) or prec not in PRECISIONS:
+            raise ManifestError(f"{where}: prefill_precision must be one of {', '.join(sorted(PRECISIONS))}")
+        if prec_vals[prec] is not None:
+            raise ManifestError(f"{where}: set either prefill_gflops_per_tok or prefill_{prec}_gflops_per_tok")
+        prec_vals[prec] = generic
+    elif "prefill_precision" in table:
+        raise ManifestError(f"{where}: prefill_precision requires prefill_gflops_per_tok")
+    decode_gb = _pos_float(table, "decode_active_bytes_gb", where)
+    raw_fams = table.get("families", {})
+    if not isinstance(raw_fams, dict):
+        raise ManifestError(f"{where}.families: must be a table")
+    families: dict[str, FamilySpec] = {}
+    for name, item in raw_fams.items():
+        fwhere = f"{where}.families.{name}"
+        if not isinstance(item, dict):
+            raise ManifestError(f"{fwhere}: must be a table")
+        refuse_unknown(item, "roofline_family", fwhere)
+        label = item.get("label", name)
+        if not isinstance(label, str) or not label:
+            raise ManifestError(f"{fwhere}: label must be a non-empty string")
+        flops = _pos_float(item, "flops_per_tok_gflop", fwhere)
+        mem = _pos_float(item, "bytes_per_tok_mb", fwhere)
+        if flops is None and mem is None:
+            raise ManifestError(f"{fwhere}: set flops_per_tok_gflop and/or bytes_per_tok_mb")
+        prec = item.get("precision")
+        if prec is not None and (not isinstance(prec, str) or prec not in PRECISIONS):
+            raise ManifestError(f"{fwhere}: precision must be one of {', '.join(sorted(PRECISIONS))}")
+        bound = item.get("bound")
+        if bound is not None and (not isinstance(bound, str) or bound not in BOUNDS):
+            raise ManifestError(f"{fwhere}: bound must be one of {', '.join(sorted(BOUNDS))}")
+        families[name] = FamilySpec(name, label, flops, mem, prec, bound)
+    if not any(prec_vals.values()) and decode_gb is None and not families:
+        raise ManifestError(f"{where}: set prefill FLOPs, decode_active_bytes_gb or families")
+    return ModelRoofline(prec_vals["bf16"], prec_vals["fp8"], prec_vals["fp4"], decode_gb, families)

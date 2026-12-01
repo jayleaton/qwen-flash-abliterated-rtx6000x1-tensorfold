@@ -109,6 +109,44 @@ experts = 512
 vocab = 248320
 sharding = { divisible_by = { q_heads = "tp", gdn_value_heads = "tp" }, replicate = ["kv_heads", "gdn_key_heads"], uneven = ["experts"], pad_multiple = { vocab = 128 } }
 
+# Per-token roofline cost model matching prefill3/ROOFLINE.md and roof/roofline.py (per 8K prompt pass,
+# min DRAM bytes per x1 decode token at 8K context). Ceilings come from `recipe roofline-probe`, never spec sheets.
+[model.roofline]
+decode_active_bytes_gb = 10.3
+
+[model.roofline.families.dense]
+label = "dense + shared + PLE proj"
+flops_per_tok_gflop = 6.006
+precision = "bf16"
+
+[model.roofline.families.hc]
+label = "hyper-connections"
+flops_per_tok_gflop = 1.257
+bytes_per_tok_mb = 8.850
+precision = "bf16"
+
+[model.roofline.families.experts]
+label = "routed experts"
+flops_per_tok_gflop = 4.724
+bytes_per_tok_mb = 8.606
+precision = "fp4"
+
+[model.roofline.families.attention]
+label = "attention + QSA"
+flops_per_tok_gflop = 0.537
+precision = "bf16"
+
+[model.roofline.families.gdn]
+label = "GDN (chunked WY)"
+flops_per_tok_gflop = 0.281
+bytes_per_tok_mb = 1.624
+precision = "bf16"
+
+[model.roofline.families.router]
+label = "router"
+flops_per_tok_gflop = 0.122
+precision = "bf16"
+
 # What recipe gate holds the server to: a conformance profile in upstream's tools/conformance_profiles format,
 # and the expected token hashes by prompt and profile ("*" for every profile without its own row), recorded on one
 # 6000 by tools/rental.sh; the cold rows name the bench's prompts. The w4a4 row is a GB10's, as default's was before

@@ -24,12 +24,12 @@ an eval harness and the receipts behind them.
 Measured on the shipped weights with identical prompt fixtures (`--context 65536 --parallel 4`, cold prompts, prompt
 cache off, tok/s):
 
-| Machine | Prompt | TensorFold | vLLM 0.34.0 | TensorFold vs vLLM |
-| --- | --- | ---: | ---: | ---: |
-| **1x RTX PRO 6000** (600 W, same session) | 8K | **14,536** | 13,078 | **+11.2%** |
-| **1x RTX PRO 6000** (600 W, same session) | 32K | **14,388** | 12,818 | **+12.3%** |
-| **1x DGX Spark (GB10)** | 8K | **3,105** | 2,836 | **+9.5%** |
-| **1x DGX Spark (GB10)** | 32K | **3,055** | 2,780 | **+9.9%** |
+| Machine | Prompt | TensorFold | vLLM 0.34.0 | TensorFold vs vLLM | % of roof |
+| --- | --- | ---: | ---: | ---: | --- |
+| **1x RTX PRO 6000** (600 W, same session) | 8K | **14,536** | 13,078 | **+11.2%** | pending host probe (37% on probed 6000 @ 13,800) |
+| **1x RTX PRO 6000** (600 W, same session) | 32K | **14,388** | 12,818 | **+12.3%** | pending host probe |
+| **1x DGX Spark (GB10)** | 8K | **3,105** | 2,836 | **+9.5%** | pending GB10 probe |
+| **1x DGX Spark (GB10)** | 32K | **3,055** | 2,780 | **+9.9%** | pending GB10 probe |
 
 `main` also carries `patches/parity`, so resumed chats with the prompt cache on match fresh prompts **42/42** on
 both machines (costing -0.2% at 8K and -0.6% at 32K on a 6000 — still +12.3% / +19.3% ahead of vLLM 0.34.0 in that

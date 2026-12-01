@@ -33,7 +33,8 @@ unless `--kit-dev` is passed, and the output is then stamped `dev:`.
 | `recipe env FILE...` | print `export` lines for KEY=VALUE files; a variable already set wins |
 | `recipe publish DEST` | write the public recipe tree from this recipe's committed files (`--rev`, default HEAD): all but `[publish] exclude`, plus the pinned kit release with its sha256 and `kit/recipe`, which checks it before every run; any publish-check finding, in the tree or the release, writes nothing |
 | `recipe publish-check [ROOT]` | scan a repo, and with `--history` its commits, for private details and credentials |
-| `recipe results PATHS...` | render README results tables strictly from verified receipts (with machine SKU, power cap and topology); `--write` updates markers, `--check` fails on drift |
+| `recipe results PATHS...` | render README results tables strictly from verified receipts (with machine SKU, power cap, topology, `% of roof` and per-family roofline tables); `--write` updates markers, `--check` fails on drift or a missing `% of roof` column |
+| `recipe roofline-probe` | run the GPU roofline microbenchmark (FP4/FP8/BF16 Tensor Core TFLOP/s, DRAM GB/s, L2 GB/s; `--mock` with no GPU), write a verified `roofline` receipt, and with `--write hardware/NAME.toml` record measured ceilings |
 | `recipe template-diff [DEST]` | diff template-owned kit files in a recipe copy against this kit (or `--from KIT`); exits 1 on drift, `--patch` prints unified diffs |
 | `recipe sync [DEST]` | update template-owned kit files in a recipe copy from this kit, preserving recipe-owned files and recording `.kit-sync.json`; `--dry-run`, `--prune` |
 

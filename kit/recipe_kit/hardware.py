@@ -16,15 +16,17 @@ GFX_NAME = re.compile(r"\b(gfx[0-9a-f]{3,4})\b")
 
 HARDWARE_DIR = Path(__file__).resolve().parents[2] / "hardware"
 KEYS = {
-    "": {"chip", "comm", "memory", "nvme", "thermal", "power", "bench"},
+    "": {"chip", "comm", "memory", "nvme", "roofline", "thermal", "power", "bench"},
     "chip": {"arch", "gpu", "ranks", "max_ranks", "sku", "memory_gib", "unified"},
     "comm": {"transport", "env", "multi_card_env", "numa"},
     "memory": {"floor_gib", "gate_gib", "drop_caches"},
     "nvme": {"path", "capacity_gib", "min_free_gib", "daily_gib", "ram_cache_gib", "read_gbps"},
+    "roofline": {"fp4_tflops", "fp8_tflops", "bf16_tflops", "dram_gbps", "l2_gbps", "source", "receipt"},
     "thermal": {"pause_c", "resume_c", "hard_c", "hard_hold_s"},
     "power": {"limit_w", "clock_max_mhz"},
     "bench": {"note"},
 }
+ROOFLINE_METRICS = ("fp4_tflops", "fp8_tflops", "bf16_tflops", "dram_gbps", "l2_gbps")
 TRANSPORTS = {"pcie-p2p", "nvlink", "roce", "none"}
 NUMA_MODES = {"same-node", "any"}
 
@@ -50,6 +52,7 @@ class Hardware:
     memory_gib: float | None = None
     numa: str | None = None
     nvme: dict[str, object] = field(default_factory=dict)
+    roofline: dict[str, object] = field(default_factory=dict)
 
     def comm_env(self, ranks: int = 1) -> dict[str, str]:
         """Comm env for a launch of RANKS ranks: always env, plus multi_card_env when ranks > 1."""
@@ -126,9 +129,10 @@ def load(name: str, directory: Path = HARDWARE_DIR) -> Hardware:
         unknown = [f"{k} = {v}" for k, v in mapping.items() if v.startswith("@") and v[1:] not in node.NAMES]
         if unknown:
             raise ManifestError(f"{path} [comm]: {', '.join(unknown)}: the node resolves {', '.join(node.NAMES)}")
-    memory, nvme, thermal, power = (
+    memory, nvme, roofline, thermal, power = (
         data.get("memory", {}),
         data.get("nvme", {}),
+        data.get("roofline", {}),
         data.get("thermal", {}),
         data.get("power", {}),
     )
@@ -138,6 +142,21 @@ def load(name: str, directory: Path = HARDWARE_DIR) -> Hardware:
         num_nvme = {k: nvme[k] for k in nvme if k != "path"}
         if bad := [k for k, v in num_nvme.items() if not isinstance(v, (int, float)) or isinstance(v, bool) or v <= 0]:
             raise ManifestError(f"{path} [nvme]: {', '.join(bad)} must be positive numbers")
+    if roofline:
+        if roofline.get("source") != "measured":
+            raise ManifestError(
+                f'{path} [roofline]: source must be "measured" (run recipe roofline-probe; never use spec sheets)'
+            )
+        ref = roofline.get("receipt")
+        if not isinstance(ref, str) or not ref:
+            raise ManifestError(f"{path} [roofline]: receipt must name the roofline-probe receipt")
+        present = {k: roofline[k] for k in ROOFLINE_METRICS if k in roofline}
+        if not present:
+            raise ManifestError(
+                f"{path} [roofline]: record at least one measured ceiling ({', '.join(ROOFLINE_METRICS)})"
+            )
+        if bad := [k for k, v in present.items() if not isinstance(v, (int, float)) or isinstance(v, bool) or v <= 0]:
+            raise ManifestError(f"{path} [roofline]: {', '.join(bad)} must be positive numbers")
     for table, section in (
         ("memory", {k: memory[k] for k in ("floor_gib",) if k in memory}),
         ("thermal", thermal),
@@ -168,6 +187,7 @@ def load(name: str, directory: Path = HARDWARE_DIR) -> Hardware:
         float(mem_gib) if mem_gib is not None else None,
         numa,
         dict(nvme),
+        dict(roofline),
     )
 
 

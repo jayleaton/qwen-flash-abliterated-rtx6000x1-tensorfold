@@ -85,6 +85,7 @@ class ResultsTest(unittest.TestCase):
         self.assertIn("600 W", text)
         self.assertIn("NODE", text)
         self.assertIn("TP=2 PP=1", text)
+        self.assertIn("| % of roof |", text)
         self.assertIn("15820.0 (+13.0%)", text)
         self.assertIn("STABLE", text)
         self.assertIn("Tail.", text)

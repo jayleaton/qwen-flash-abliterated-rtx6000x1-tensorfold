@@ -24,6 +24,7 @@ from . import (
     record,
     results,
     revision,
+    roofline,
     scaffold,
     scrub,
     serve,
@@ -138,6 +139,7 @@ def parser() -> argparse.ArgumentParser:
     _runtime_args(ab)
     ab.add_argument("--out", type=Path, help="where the cells go (default: bench-<a>-<b>-<time> here)")
     ab.add_argument("--receipt", type=Path, help="the receipt (default: receipt.json in --out)")
+    ab.add_argument("--nsys", type=Path, help="nsys kernel-family breakdown (JSON or Markdown) for %% of roof")
     ab.add_argument("--mock", action="store_true", help="every arm on the stand-in server: the whole flow, no GPU")
     ab.add_argument("--mock-gain", type=float, default=1.0, help="with --mock: pace B this many times faster")
 
@@ -181,6 +183,7 @@ def parser() -> argparse.ArgumentParser:
     check.add_argument("--history", action="store_true", help="also scan every blob, message and identity")
     check.add_argument("--range", dest="revs", help="limit --history to these commits, such as origin/main..HEAD")
     results.add_parser(commands)
+    roofline.add_parser(commands)
     sync.add_parser(commands)
     return top
 
@@ -444,7 +447,9 @@ def bench_arms(args: argparse.Namespace) -> int:
     print(abba.table(result["verdict"]))
     a_arm = result["arms"].get(args.a, {})
     head = bench.head(recipe, args.kit, spec, hw, tp=a_arm.get("tp", 1), pp=a_arm.get("pp", 1), mock=args.mock)
-    path = receipt.write(args.receipt or out / "receipt.json", "bench", head, {"mock": args.mock, **result})
+    roof = roofline.evaluate_bench(result, hw, recipe.model_exacts, args.nsys)
+    body = {"mock": args.mock, **result, **({"roofline": roof} if roof else {})}
+    path = receipt.write(args.receipt or out / "receipt.json", "bench", head, body)
     print(f"receipt: {path}", file=sys.stderr)
     return 1 if result["verdict"]["verdict"] in ("tokens differ", "unmeasured", "void") else 0
 

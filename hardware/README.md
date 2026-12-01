@@ -40,6 +40,16 @@ daily_gib = 512       # daily write cap (--learn-daily-gib)
 ram_cache_gib = 32    # default host RAM prompt-cache tier (--prompt-cache-gib)
 read_gbps = 2.5       # measured NVMe sequential read throughput in GB/s
 
+[roofline]
+# Populated ONLY by `recipe roofline-probe --write hardware/NAME.toml` — never copy numbers from vendor spec sheets.
+source = "measured"
+receipt = "receipts/roofline-rtx6000.json"
+fp4_tflops = 2015.0   # measured FP4 Tensor Core GEMM ceiling (per card)
+fp8_tflops = 1007.0   # measured FP8 Tensor Core GEMM ceiling (per card)
+bf16_tflops = 504.0   # measured BF16 Tensor Core GEMM ceiling (per card)
+dram_gbps = 1790.0    # measured streaming DRAM read bandwidth (per card)
+l2_gbps = 6200.0      # measured streaming L2 read bandwidth (per card)
+
 [thermal]
 pause_c = 92          # work pauses
 resume_c = 86         # work resumes

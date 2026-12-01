@@ -1,6 +1,6 @@
 {
-  "kit_rev": "0e94195a01a800ab3a9432e5a878ef321f948b2f",
-  "kit_version": "0.2.15",
+  "kit_rev": "764a41b96ee4a7aa8a934550efb3b17edf7a011f",
+  "kit_version": "0.2.16",
   "files": [
     "CONTRIBUTING.md",
     "Makefile",
@@ -40,6 +40,8 @@
     "kit/recipe_kit/record.py",
     "kit/recipe_kit/results.py",
     "kit/recipe_kit/revision.py",
+    "kit/recipe_kit/roofline.py",
+    "kit/recipe_kit/roofline_probe.py",
     "kit/recipe_kit/scaffold.py",
     "kit/recipe_kit/scrub.py",
     "kit/recipe_kit/serve.py",
@@ -155,6 +157,7 @@
     "tests/test_record.py",
     "tests/test_results.py",
     "tests/test_revision.py",
+    "tests/test_roofline.py",
     "tests/test_serve_multi.py",
     "tests/test_serve_single.py",
     "tests/test_soak_replay.py",

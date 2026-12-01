@@ -7,7 +7,7 @@ import json
 import unittest
 from pathlib import Path
 
-from recipe_kit import hardware, manifest, profiles
+from recipe_kit import hardware, manifest, profiles, results, roofline
 from recipe_kit.check import check as rules
 from tensorfold_testkit.gates import hashes
 
@@ -156,6 +156,46 @@ class Profiles_(unittest.TestCase):
     def test_every_switch_row_and_profile_passes_the_rules(self):
         today = datetime.date(2026, 11, 27)
         self.assertEqual(rules(plan(), set(), today), [])
+
+    def test_model_roofline_matches_measured_6000_family_roofs_and_readme_has_column(self):
+        recipe = manifest.load(ROOT)
+        self.assertIsNotNone(recipe.model_exacts.roofline)
+        measured_6000 = {
+            "source": "measured",
+            "receipt": "roofline-rtx6000.json",
+            "bf16_tflops": 465.6,
+            "fp8_tflops": 931.6,
+            "fp4_tflops": 1863.1,
+            "dram_gbps": 1537.7,
+            "l2_gbps": 5577.0,
+        }
+        today_8k = {
+            "dense": 144.4,
+            "hc": 139.3,
+            "experts": 79.2,
+            "attention": 71.5,
+            "gdn": 52.6,
+            "router": 10.9,
+        }
+        ev = roofline.evaluate_target(
+            {"cold.8192": 13800.0, "decode.code.x1": 95.0},
+            measured_6000,
+            recipe.model_exacts,
+            ranks=1,
+            nsys_families=today_8k,
+            prompt_tokens=8192,
+        )
+        self.assertAlmostEqual(ev["prefill_pct_of_roof"], 36.9, places=1)
+        by_fam = {r["family"]: r for r in ev["families"]}
+        self.assertAlmostEqual(by_fam["dense"]["roof_ms"], 105.67, places=1)
+        self.assertAlmostEqual(by_fam["hc"]["roof_ms"], 47.15, places=1)
+        self.assertEqual(by_fam["experts"]["bound"], "DRAM BW")
+        self.assertAlmostEqual(by_fam["experts"]["roof_ms"], 45.85, places=1)
+        self.assertAlmostEqual(by_fam["attention"]["roof_ms"], 9.45, places=1)
+        self.assertAlmostEqual(by_fam["gdn"]["roof_ms"], 8.65, places=1)
+        self.assertAlmostEqual(by_fam["router"]["roof_ms"], 2.15, places=1)
+        self.assertIsNone(results.check_readme_roofline(ROOT.parent / "README.md"))
+        self.assertIsNone(results.check_readme_roofline(ROOT / "README.md"))
 
 
 if __name__ == "__main__":

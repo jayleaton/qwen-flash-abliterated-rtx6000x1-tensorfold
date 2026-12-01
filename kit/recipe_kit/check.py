@@ -45,6 +45,7 @@ def check(
     model_type: str | None = None,
     hashes_prompts: dict | None = None,
     nvme_hardware: set[str] | None = None,
+    readme_path=None,
 ) -> list[Finding]:
     """Every finding; engine_names (name -> retire release) enables C8 against the pinned tree, for the names set
     on that engine's profiles and arms when engine is given (every name otherwise)."""
@@ -144,6 +145,11 @@ def check(
                     label,
                     "long-context default requires NVMe offload (hardware [nvme] or flags.prompt-cache-disk)",
                 )
+    if readme_path is not None:
+        from .results import check_readme_roofline
+
+        if roof_err := check_readme_roofline(readme_path):
+            add("C13", "README.md", roof_err)
     used_modes, used_switches = set(), set()
     for name in plan.profiles:
         try:
@@ -249,6 +255,7 @@ def recipe_extras(recipe) -> dict:
             "model_type": recipe.model_type,
             "hashes_prompts": hashes_prompts,
             "nvme_hardware": {h for h in all_hw if hardware.load(h).nvme},
+            "readme_path": readme if (readme := recipe.root / "README.md").is_file() else None,
         },
     }
 

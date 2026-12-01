@@ -10,13 +10,16 @@ Every recipe splits its configuration cleanly into two interfaces and keeps togg
 
 1. **Hardware** (speed and the device set): GPU arch or arches (`sm_120`, `sm_121`, `gfx1201`, `apple`), card count,
    interconnect topology (PCIe P2P, NVLink, RoCE, NUMA), multi-card comm env (such as `NCCL_P2P_LEVEL=SYS`), memory
-   floor, board power cap, and NVMe offload budget (`[nvme]`: path, capacity budget, min-free and daily write caps,
-   RAM cache budget, and measured read GB/s). One recipe may list several hardware targets and build or serve for
+   floor, board power cap, NVMe offload budget (`[nvme]`: path, capacity budget, min-free and daily write caps,
+   RAM cache budget, and measured read GB/s), and **measured roofline ceilings** (`[roofline]`: Tensor Core TFLOP/s per
+   precision `fp4_tflops`/`fp8_tflops`/`bf16_tflops`, `dram_gbps`, and `l2_gbps`, measured by `recipe roofline-probe`
+   with receipt provenance rather than spec sheets). One recipe may list several hardware targets and build or serve for
    whichever machine it runs on.
 2. **Model exacts** (the model and its weights): quantization, parameter count, layer and head shapes, weights revision
    and checksums, supported `modalities` (`["text"]`, `["text", "image"]`, ...), native `max_context` and
-   `rope_scaling`, and sharding rules (which dimensions must divide by TP/PP, which replicate across uneven cuts, which
-   split unevenly, and head padding multiples).
+   `rope_scaling`, roofline cost model (`[model.roofline]`: per-token prefill FLOPs, decode active bytes, and kernel
+   family ceilings), and sharding rules (which dimensions must divide by TP/PP, which replicate across uneven cuts,
+   which split unevenly, and head padding multiples).
 
 **Deployment toggles only:** TP, PP, card count, concurrent streams (`--parallel`), port, and NVMe/prompt-cache path
 override. Speed levers, vision input on multimodal models, and long-context NVMe offload (>= 256K per stream, 1M where
@@ -53,6 +56,7 @@ Each work item lands in its own pull request with tests that fail without it and
 | 10 | **Recipe copy syncs** | Sync existing recipe copies to kit v2 via `recipe sync`, adopt `[kit] rev = "self"`, multi-hardware `[hardware] profiles`, `[topology]`, and `[model]` exacts while preserving recipe-owned files. |
 | 11 | **Image input on by default** | Add `modalities` to `[model]` exacts. Whenever the model carries a vision tower (`"image"` in `modalities`) and the engine supports it, `default` serves image input with no user flag (`--vision` rendered automatically). Report missing tower or missing engine vision support clearly in `recipe check` (rule `C11`) and `compat.check` — never silently. Gate multimodal models with image prompts in `gates/hashes.json` (`kind = "image"`) and evals. |
 | 12 | **Long context through NVMe offload by default** | Add `max_context` and `rope_scaling` to `[model]` exacts and `[nvme]` (`path`, `capacity_gib`, `min_free_gib`, `daily_gib`, `ram_cache_gib`, `read_gbps`) to hardware profiles. Every stream gets at least 256K (`262144`) context — preferring 1M (`1048576`) where the model's `max_position_embeddings` and RoPE scaling support it — with KV paging, host-kept states and NVMe disk offload (`--prompt-cache-disk`, `--spill-gib`, `--learn-*`) on by default rather than split into a separate long-context profile. Runtime `--parallel N` adjusts paging/offload budgets and never shrinks context below 256K (rule `C12`). Gate with short-prompt no-regression ABBA, 256K (and 1M where supported) long-context probes, `resumed == fresh` parity and soak. |
+| 13 | **Roofline reporting** | Add `[roofline]` (`fp4_tflops`, `fp8_tflops`, `bf16_tflops`, `dram_gbps`, `l2_gbps`, `source = "measured"`, `receipt`) to hardware profiles and `[model.roofline]` to model exacts; refuse spec-sheet ceilings. Add `recipe roofline-probe` microbenchmark (CUDA/HIP or `--mock`) writing a verified `kind = "roofline"` receipt and updating `hardware/*.toml` with `--write`. Stamp `% of roof` into bench receipts (prefill vs compute ceiling, decode x1 vs DRAM bandwidth ceiling, and per-family `% of roof` when an `nsys` kernel-family breakdown is attached via `--nsys`) and render `% of roof` (plus per-family tables) in `recipe results`. Enforce that recipe README results tables carry `% of roof` in `recipe results --check` and `recipe check` (rule `C13`). |
 
 ## Verification contract
 
