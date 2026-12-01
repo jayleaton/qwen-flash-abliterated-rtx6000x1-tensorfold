@@ -96,6 +96,7 @@ class Profiles_(unittest.TestCase):
             "TF_FLASHNEXT_QSA_TC": "1",
             "TF_FLASHNEXT_DENSE_TMA": "1",
             "TF_FLASHNEXT_ATTN_SPLITKV": "1",
+            "TENSORFOLD_MEMORY_RESERVE_GIB": "2.75",
         }
         self.assertEqual(rendered.env, profiles.render(plan(), "optimised", {}).env | levers)
         self.assertNotIn("fast", manifest.load(ROOT).ships)
@@ -104,11 +105,12 @@ class Profiles_(unittest.TestCase):
         rendered = profiles.render(plan(), "moe-fp4", {})
         self.assertEqual(rendered.args, ["--context", "16384", "--parallel", "12", "--precision", "checkpoint"])
         fast = profiles.render(plan(), "fast", {}).env
-        self.assertEqual(rendered.env, fast | {"TF_FLASHNEXT_MOE_FP4": "1", "TENSORFOLD_MEMORY_RESERVE_GIB": "2.75"})
+        self.assertEqual(rendered.env, fast | {"TF_FLASHNEXT_MOE_FP4": "1"})
+        self.assertEqual(fast["TENSORFOLD_MEMORY_RESERVE_GIB"], "2.75")
         self.assertNotIn("moe-fp4", manifest.load(ROOT).ships)
 
-    def test_only_moe_fp4_sets_the_memory_reserve(self):
-        for name in ("optimised", "fast", "agent"):
+    def test_only_fast_and_moe_fp4_set_the_memory_reserve(self):
+        for name in ("default", "optimised", "agent"):
             self.assertNotIn("TENSORFOLD_MEMORY_RESERVE_GIB", profiles.render(plan(), name, {}).env, name)
 
     def test_the_one_experiment_is_measured_by_its_own_arm(self):

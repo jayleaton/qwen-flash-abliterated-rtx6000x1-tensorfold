@@ -478,7 +478,7 @@ limits exact; all 6 `ck swiglu` kernels pass unchanged). Not yet measured on a 6
 
 ## Defaults taken
 
-- **`moe-fp4` serves with `TENSORFOLD_MEMORY_RESERVE_GIB=2.75`** (its profile settings), not the engine's default
+- **`fast` and `moe-fp4` serve with `TENSORFOLD_MEMORY_RESERVE_GIB=2.75`** (`fast`'s settings, which `moe-fp4` inherits), not the engine's default
   reserve of 1/32 of the card. On one RTX PRO 6000 (Server Edition, driver 580.178.04) its `--precision checkpoint`
   weights take 79.55 GiB, and `--parallel 12` at 16384 tokens needs 11.36 GiB for its streams: the default 3.06 GiB
   reserve leaves 11.29 GiB and the boot is refused, 2.9 GiB leaves 11.36 GiB and is still refused, 2.75 GiB boots
@@ -486,6 +486,9 @@ limits exact; all 6 `ck swiglu` kernels pass unchanged). Not yet measured on a 6
   came back STABLE. The 16384 x 12 shape is unchanged. No other profile sets the reserve: `agent` (262,144 x 8)
   boots on the same card with the default, 13.95 GiB of K/V pages after a 3.0 GiB reserve (83,711 MiB in use).
   The recipe's hardware is `rtx6000x1`; a copy run on a unified-memory part should drop this setting.
+  `fast` (the same levers in the pack's own math) is refused the same way at the default: 11.36 GiB needed, 11.29
+  left. At 2.75 GiB it boots with 11.5 GiB for its streams. `default`, `optimised` and `agent` boot at the default
+  reserve (79,869 / 82,563 / 83,711 MiB in use).
 
 ## Gates
 
