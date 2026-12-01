@@ -444,6 +444,36 @@ Measured on one RTX PRO 6000 (served `--context 16384 --parallel 12`, GPU 0):
   first O cell, 7,623, left out), 11,209 and 11,235 patched; x1 code 220.2 and 218.9 against 222.6 and 220.4, chat
   156.4 and 154.9 against 157.3 and 157.2 tok/s. Prompt passes run the same kernels on both builds.
 
+## Solo prompt passes beside a paged window
+
+`TF_FLASHNEXT_CHUNK_SOLO=8192` could not boot beside a full 262,144-token window on pages
+(`TF_FLASHNEXT_KV_PAGES=256`, `TF_FLASHNEXT_KV_PAGES_ALL=1`, `--parallel 8`, the `moe-fp4` stack, 3.0 GiB reserve):
+`--parallel 8 needs 3.55 GiB for its other streams' fixed parts, state runs and a page each, and the CUDA memory
+budget leaves 9.71 GiB`. The plan sets one window of pages aside first (1,025 pages, 7.52 GiB), then a fixed part, a
+page and a state run for each other stream. Each pool lane carved its MTP head's buffers at the engine's chunk, so its
+run held 8,192 rows of main-model streams (160 MiB of a 65-page run), and the pass scratch grew 552 KB a row.
+`patches/solo-pages` makes three cuts; tokens and kernels are unchanged:
+
+- A pool lane's head keeps a window of rows. A wider prompt chunk streams through one engine buffer at the chunk,
+  because a pass runs one lane's chunk at a time. The last row moves into the head for the first draft. A run is 44
+  pages.
+- One GPU's scratch leaves out the four rank buffers that only a `--tp 2` collective reads (39,936 bytes a row).
+- The n-gram block's keys and gated rows go in the expert outputs `y` (40,960 bytes a row). The block runs after the
+  write-back has read `y` and before the next experts write it, where the GDN already uses `y` as work.
+
+Measured on one RTX PRO 6000 (GPU 0), engine tree `75187db1`, a fresh server a cell, cold prompts, tok/s:
+
+- With `CHUNK_SOLO=8192`, the 262K x 8 paged stack boots: `the engine's own and 7 more taking 1363 pages of 256 rows
+  (10.00 GiB) as they need them (enough for 1 at a 262144-token window), 24 MiB fixed each, of 10.2 GiB left after a
+  3.0 GiB reserve; prompts in passes of up to 8192 rows`. Cold 8K `4fbb686c`, 32K `967812e7` and x1 `69f87f19` /
+  `06dbf8a5` are unchanged.
+- Paired against `moe-fp4` (16384 x 12, 2.75 GiB reserve) on the same binary, M C C M: cold 8K 13,499, 13,741,
+  13,580 and 13,577. An earlier round read 13,276, 9,221, 13,775 and 13,741, but its first C cell ran beside a host
+  test build and three slow repeats. With `CHUNK_SOLO=4096`, this stack ran 2.2% below `moe-fp4`.
+- `default` and `moe-fp4` keep their 12/12 hashes and pass nondeterminism.
+- `moe-fp4` A B B A against tree `05f54cda`, two rounds: cold 8K 13,717, 13,623, 13,639 and 13,705, then 13,672,
+  13,654, 13,673 and 13,477. The x1 suite's best tok/s is x1.001 (95% 0.999-1.002) and x1.002 (1.001-1.003).
+
 ## The `moe-fp4` profile
 
 `TF_FLASHNEXT_MOE_FP4` (`patches/moe-fp4`) replaces the `--precision checkpoint` prompt routed experts with SM120/SM121
