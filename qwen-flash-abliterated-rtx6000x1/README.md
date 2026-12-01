@@ -499,6 +499,13 @@ eval as main (`moe-fp4` MMLU 83.5, HumanEval 82.5; `fast` 85.5, 82.5); a 30-minu
 requests, none failed). A GB10 gains +2.0% cold 8K and +2.1% 32K, tokens unchanged: its longer pass hides most of the
 gather. About 43 ms remain at layer 1: the gather's reads miss the page cache and its sort is serial.
 
+## The read-out down on staged tiles
+
+`patches/hc-down` (always on, bit for bit) runs the fused read-out's down on 48- or 96-row by 168-column tiles, H and
+weights staged by cp.async, the cheaper waves' tile picked: 0.34 ms a call at 8K rows against 0.50-0.55 on a 6000.
+Cold 8K A B B A: `moe-fp4` 14,659 and 14,673 to 15,059 and 15,059 (+2.7%), `fast` +1.9%; decode, hashes and gates as main.
+A GB10 gains +3.6% cold 8K and +3.5% 32K, tokens unchanged; a 30-minute `moe-fp4` soak is stable (1,908 requests).
+
 ## The `moe-fp4` profile
 
 `TF_FLASHNEXT_MOE_FP4` (`patches/moe-fp4`) replaces the `--precision checkpoint` prompt routed experts with SM120/SM121
