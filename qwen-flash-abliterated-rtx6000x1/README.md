@@ -161,8 +161,10 @@ decode hashes. It is opt-in and not in `ships`.
 
 `TF_FLASHNEXT_HC_SLOT16` (`patches/hc-slot16`) needs `TF_FLASHNEXT_MOE_RT4`. A prompt pass's routed expert rows go to
 the hyper-connection writeback rounded once to bf16, with the shared expert's rows kept in fp32, instead of eleven fp32
-slots a row (top-10 routing plus the shared expert). That halves the bytes the pass writes and reads back there. Decode passes and every path that adds to or
-keeps the MoE output keep the fp32 slots. Unset, the existing kernels' SASS is unchanged on all five served SMs.
+slots a row (top-10 routing plus the shared expert). That halves the bytes the pass writes and reads back there.
+Decode passes, shared verify passes included ([`patches/hc-slot16-det`](#hc_slot16-in-shared-verify-passes)), and
+every path that adds to or keeps the MoE output keep the fp32 slots. Unset, the existing kernels' SASS is unchanged on
+all five served SMs.
 
 Measured on one GB10 (served `--context 65536 --parallel 4`, ABBA, a fresh server a cell, cold prompts, tok/s):
 
@@ -420,6 +422,27 @@ contract passes on sm_120 (5 kernels). Eval gate on the 6000 against `default`: 
 HumanEval 82.5 (+0.0); `fast` MMLU 85.5 (+0.5), HumanEval 82.5 (+0.0). On a GB10 (`moe-fp4` cold 8K 3,094.6 and
 3,097.4 without, 3,094.6 and 3,106.1 with; 32K 3,029.5 and 3,047.8 without, 3,041.2 and 3,009.2 with) the tokens
 are unchanged and the eval gate passes (MMLU 83.5, HumanEval 82.5).
+
+## HC_SLOT16 in shared verify passes
+
+On a 6000, `fast` failed the nondeterminism gate: 16 copies of `fibonacci-raw` gave 2 to 5 greedy and 2 to 4 sampled
+outputs over 8, and only `TF_FLASHNEXT_HC_SLOT16=0` passed. Under `MOE_RT4`, `HC_SLOT16` chose the bf16 rows by a
+pass's row count (64 or more), decode and verify windows included, where `MOE_FP4`'s passes needed a prompt pass. A
+round's drafted windows share verify passes of up to 64 rows, so a stream's window took the bf16 rows only when its
+batchmates filled a pass to exactly 64 rows. `patches/hc-slot16-det` keeps the bf16 rows to prompt passes under both;
+prompt passes and single-stream bits are unchanged.
+
+Measured on one RTX PRO 6000 (served `--context 16384 --parallel 12`, GPU 0):
+
+- Unpatched, `fast`'s nondeterminism gate fails with verify passes up to 64 rows and passes 3/3 with
+  `TF_FLASHNEXT_WINDOW_ROWS=63`. A logging build shows every bf16 pass in a failing run is a 64-row verify pass.
+- `tf-cuda-test flashnext-windows` under `fast`'s switches: unpatched, four 16-row windows in one shared verify differ
+  from each window alone (1,985,995 of 1,986,560 score words); patched, all 10 shapes are byte-exact.
+- Patched, `fast` passes hashes (12/12) and nondeterminism 3/3; `moe-fp4` and `default` keep their 12/12 and pass
+  nondeterminism. The cold 8K row (`da812e06023f`) and the decode rows (`08d8c8c19f06`, `b503ba66daa9`) are unchanged.
+- A quick O F F O on `fast` and one more O cell, a fresh server a cell: cold 8K 11,329 and 11,311 unpatched (the
+  first O cell, 7,623, left out), 11,209 and 11,235 patched; x1 code 220.2 and 218.9 against 222.6 and 220.4, chat
+  156.4 and 154.9 against 157.3 and 157.2 tok/s. Prompt passes run the same kernels on both builds.
 
 ## The `moe-fp4` profile
 
