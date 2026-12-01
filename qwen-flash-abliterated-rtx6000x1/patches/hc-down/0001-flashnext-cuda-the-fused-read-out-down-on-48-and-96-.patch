@@ -1,0 +1,465 @@
+From 740f442adec6253f4c31ed26382d0161fb4da29c Mon Sep 17 00:00:00 2001
+From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
+Date: Tue, 1 Dec 2026 08:51:39 +0000
+Subject: [PATCH] flashnext cuda: the fused read-out down on 48- and 96-row
+ tiles with its weights staged
+
+fn_hcn_down2/3/4 read their weight fragments straight from L2 for every 16 MT-row tile and wait on them, so a CTA's
+160 groups run at about 1.5 us each and the weights cross L2 once per 48 rows. fn_hcn_down48 (7 warps, three stages)
+and fn_hcn_down96 (14 warps, two stages) take 168 columns a CTA and stage H and the weights' fragment-native n8 chunks
+by cp.async; a thread norms the H cells it copied, so one barrier a group publishes them and frees the oldest stage.
+pickDown takes the tile whose waves cost least (a wave of 96 rows costs 7 to the 48-row tile's 4, on a 6000). Each
+output's mma order is unchanged: the contract gates pass bit for bit and the RZ control moves to fn_hcn_down48.
+On a 6000, 8192 rows take 0.34 ms against fn_hcn_down3's 0.50-0.55; 4096 rows 0.20 against 0.25.
+---
+ zig/kernels/cuda/contract_hcn_controls.cuh    |   6 +-
+ zig/kernels/cuda/flashnext_hcn.cu             |  14 +--
+ zig/kernels/cuda/flashnext_hcn.cuh            | 106 ++++++++----------
+ .../core/contract/flashnext_tile_records.zig  |   5 +-
+ .../families/flashnext/cuda_tile_kernels.zig  |  21 ++--
+ zig/src/families/flashnext/cuda_tiles.zig     |  30 ++---
+ zig/tests/cuda/contract_flashnext_hcn.zig     |  13 +--
+ zig/tests/cuda/flashnext_readout_fused.zig    |   4 +-
+ 8 files changed, 96 insertions(+), 103 deletions(-)
+
+diff --git a/zig/kernels/cuda/contract_hcn_controls.cuh b/zig/kernels/cuda/contract_hcn_controls.cuh
+index b0a844b..63664ad 100644
+--- a/zig/kernels/cuda/contract_hcn_controls.cuh
++++ b/zig/kernels/cuda/contract_hcn_controls.cuh
+@@ -1,12 +1,12 @@
+-// The fused read-out's planted controls: fn_hcn_down3 rounding toward zero, fn_hcn_up3 gating unrounded up rows.
++// The fused read-out's planted controls: fn_hcn_down48 rounding toward zero, fn_hcn_up3 gating unrounded up rows.
+ #pragma once
+ 
+ #include "flashnext_hcn.cuh"
+ 
+-extern "C" __global__ void __launch_bounds__(hcn::DN_THREADS) tf_ctl_hcn_down3_rz(
++extern "C" __global__ void __launch_bounds__(hcn::DnShape<3, 1, 3>::THREADS, 1) tf_ctl_hcn_down48_rz(
+     const __nv_bfloat16* __restrict__ H, const float* __restrict__ PSS, const float* __restrict__ SCALE,
+     const uint2* __restrict__ W, float* __restrict__ PART, int M, int N, int K, int SK, int D, int NC, int SS, float eps) {
+-    hcn::down_body<3, 3, true>(H, PSS, SCALE, W, PART, M, N, K, SK, D, NC, SS, eps);
++    hcn::down_body<3, 1, 3, true>(H, PSS, SCALE, W, PART, M, N, K, SK, D, NC, SS, eps);
+ }
+ 
+ extern "C" __global__ void __launch_bounds__(256) tf_ctl_hcn_up3_raw(
+diff --git a/zig/kernels/cuda/flashnext_hcn.cu b/zig/kernels/cuda/flashnext_hcn.cu
+index 1b9ce53..77aa8a6 100644
+--- a/zig/kernels/cuda/flashnext_hcn.cu
++++ b/zig/kernels/cuda/flashnext_hcn.cu
+@@ -1,18 +1,18 @@
+-// Flash Next's BF16 read-out prompt tiles: the down at three row tiles and the up+mix (flashnext_hcn.cuh's bodies).
++// Flash Next's BF16 read-out prompt tiles: the down at two row tiles and the up+mix (flashnext_hcn.cuh's bodies).
+ #include "flashnext_hcn.cuh"
+ #include "flashnext_hcn_decode.cuh"
+ 
+-#define HCN_DOWN(NAME, MT)                                                                                                 \
+-    extern "C" __global__ void __launch_bounds__(hcn::DN_THREADS) NAME(                                                   \
++#define HCN_DOWN(NAME, MT, WM, ST)                                                                                         \
++    extern "C" __global__ void __launch_bounds__(hcn::DnShape<MT, WM, ST>::THREADS, 1) NAME(                              \
+         const __nv_bfloat16* __restrict__ H, const float* __restrict__ PSS, const float* __restrict__ SCALE,              \
+         const uint2* __restrict__ W, float* __restrict__ PART, int M, int N, int K, int SK, int D, int NC, int SS,        \
+         float eps) {                                                                                                       \
+-        hcn::down_body<MT, 3>(H, PSS, SCALE, W, PART, M, N, K, SK, D, NC, SS, eps);                                       \
++        hcn::down_body<MT, WM, ST>(H, PSS, SCALE, W, PART, M, N, K, SK, D, NC, SS, eps);                                  \
+     }
+ 
+-HCN_DOWN(fn_hcn_down2, 2)
+-HCN_DOWN(fn_hcn_down3, 3)
+-HCN_DOWN(fn_hcn_down4, 4)
++// 48 rows on 7 warps over three stages, 96 rows on 14 over two (99 KB): tiles.pickDown takes the cheaper waves
++HCN_DOWN(fn_hcn_down48, 3, 1, 3)
++HCN_DOWN(fn_hcn_down96, 3, 2, 2)
+ 
+ extern "C" __global__ void __launch_bounds__(256) fn_hcn_up3(const __nv_bfloat16* __restrict__ ACT, const uint2* __restrict__ W,
+                                                              const __nv_bfloat16* __restrict__ H, const float* __restrict__ PSS,
+diff --git a/zig/kernels/cuda/flashnext_hcn.cuh b/zig/kernels/cuda/flashnext_hcn.cuh
+index 6f432c4..6784951 100644
+--- a/zig/kernels/cuda/flashnext_hcn.cuh
++++ b/zig/kernels/cuda/flashnext_hcn.cuh
+@@ -21,95 +21,83 @@ __device__ __forceinline__ float rinv_of(const float* __restrict__ pss, long lon
+     return tf_common::rms_scale(total, D, eps);
+ }
+ 
+-// down: [rows, K] normed streams x [N <= 336, K] bf16 weights -> fp32 [rows, N]; 16 MT rows a CTA
+-constexpr int DN_THREADS = 224;  // 7 warps, three n8 tiles each: columns [0, 160) and [160, 336)
+-constexpr int DN_SPLIT = 20;     // n8 tiles of the first column tile
+-constexpr int DN_SS = 8;         // streams at most
++// down: [rows, K] normed streams x [N <= 336, K] bf16 weights -> fp32 [rows, N]. A CTA takes 16 MT WM rows by 168
++// columns (WM warps down, DN_WN across, three n8 tiles each); H and the weights' fragment-native n8 chunks both land by
++// cp.async, so the weights cross L2 once per CTA's rows. Each output's mma order is the lane's: groups, then slices.
++constexpr int DN_WN = 7, DN_NT = 3, DN_BN8 = DN_WN * DN_NT;  // 168 columns: N <= 336 in two column tiles
++constexpr int DN_SS = 8;                                       // streams at most
+ 
+-template <int MT, int STAGES>
++template <int MT, int WM, int STAGES>
+ struct DnShape {
+-    static constexpr int BM = 16 * MT;
+-    static constexpr int STAGE = BM * 128;
++    static constexpr int BM = 16 * MT * WM, THREADS = WM * DN_WN * 32;
++    static constexpr int SA = BM * 128, STAGE = SA + DN_BN8 * 1024;
+     static constexpr int SMEM = STAGES * STAGE + BM * DN_SS * 4;
+ };
+ 
+ // RZ rounds the normed rows toward zero: the kernel contract's planted control, never an engine kernel
+-template <int MT, int STAGES, bool RZ = false>
++template <int MT, int WM, int STAGES, bool RZ = false>
+ __device__ __forceinline__ void down_body(const __nv_bfloat16* __restrict__ H, const float* __restrict__ PSS,
+                                           const float* __restrict__ SCALE, const uint2* __restrict__ W,
+                                           float* __restrict__ PART, int M, int N, int K, int SK, int D, int NC, int SS,
+                                           float eps) {
+-    using S = DnShape<MT, STAGES>;
+-    constexpr int BM = S::BM;
++    using S = DnShape<MT, WM, STAGES>;
++    constexpr int BM = S::BM, NTH = S::THREADS, NT = DN_NT;
+     extern __shared__ __align__(128) unsigned char buf[];
+     float* rinv_s = reinterpret_cast<float*>(buf + STAGES * S::STAGE);
+     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, g8 = lane >> 2, t4 = lane & 3;
+-    const int KG = K / 64, per = KG / SK;
+-    const int ct = blockIdx.x & 1, m0 = (blockIdx.x >> 1) * BM;
++    const int wm = warp % WM, wn = warp / WM;
++    const int KG = K / 64, per = KG / SK, npad8 = ((N + 63) / 64) * 8, cts = (N + 8 * DN_BN8 - 1) / (8 * DN_BN8);
++    const int ct = blockIdx.x % cts, m0 = (blockIdx.x / cts) * BM, c8 = ct * DN_BN8;
+ 
+-    for (int i = tid; i < BM * SS; i += DN_THREADS)
++    for (int i = tid; i < BM * SS; i += NTH)
+         rinv_s[(i / SS) * DN_SS + i % SS] = rinv_of(PSS, min(m0 + i / SS, M - 1), i % SS, NC, SS, D, eps);
++    __syncthreads();  // group 0 is normed before the loop's first barrier
+ 
+-    const uint2* wp[3];
+-    bool valid[3];
+-#pragma unroll
+-    for (int j = 0; j < 3; ++j) {
+-        const int n8 = ct * DN_SPLIT + warp * 3 + j;
+-        valid[j] = n8 * 8 < N && (ct == 1 || n8 < DN_SPLIT);
+-        wp[j] = W + static_cast<size_t>(n8 >> 3) * KG * 1024 + (n8 & 7) * 128 + lane;
+-    }
+-
+-    auto stage = [&](int s) { return buf + s * S::STAGE; };
++    // a thread norms exactly the H cells it copied, so one barrier a group publishes them and frees the oldest stage
+     auto load = [&](int s, int g) {
+-        unsigned char* p = stage(s);
+-        for (int c = tid; c < BM * 8; c += DN_THREADS) {
++        unsigned char* p = buf + s * S::STAGE;
++        for (int c = tid; c < BM * 8; c += NTH) {
+             const int r = c >> 3, ch = c & 7, row = min(m0 + r, M - 1);
+             cp16z(p + r * 128 + swz<8>(r, ch) * 16, H + static_cast<size_t>(row) * K + g * 64 + ch * 8, m0 + r < M);
+         }
++        unsigned char* q = p + S::SA;
++        for (int c = tid; c < DN_BN8 * 64; c += NTH) {
++            const int t = c >> 6, w = c & 63, n8 = min(c8 + t, npad8 - 1);
++            const uint2* src = W + static_cast<size_t>(n8 >> 3) * KG * 1024 + static_cast<size_t>(g) * 1024 + (n8 & 7) * 128;
++            cp16z(q + t * 1024 + w * 16, src + w * 2, c8 + t < npad8);
++        }
+     };
+-    auto loadb = [&](int g, uint2 (&b)[3][4]) {
++    bool valid[NT];
+ #pragma unroll
+-        for (int j = 0; j < 3; ++j)
+-#pragma unroll
+-            for (int kt = 0; kt < 4; ++kt) b[j][kt] = valid[j] ? __ldg(wp[j] + static_cast<size_t>(g) * 1024 + kt * 32) : make_uint2(0u, 0u);
+-    };
+-
+-    float acc[MT][3][4], tot[MT][3][4];
++    for (int j = 0; j < NT; ++j) valid[j] = (c8 + wn * NT + j) * 8 < N;
++    float acc[MT][NT][4], tot[MT][NT][4];
+ #pragma unroll
+     for (int i = 0; i < MT; ++i)
+ #pragma unroll
+-        for (int j = 0; j < 3; ++j)
++        for (int j = 0; j < NT; ++j)
+ #pragma unroll
+             for (int e = 0; e < 4; ++e) acc[i][j][e] = 0.0f;
+-
+ #pragma unroll
+     for (int s = 0; s < STAGES - 1; ++s) {
+         if (s < KG) load(s, s);
+         commit();
+     }
+-    uint2 bufa[3][4], bufb[3][4];
+-    loadb(0, bufa);
+-
+-    auto body = [&](int it, uint2 (&cur)[3][4], uint2 (&nxt)[3][4]) {
++    for (int it = 0; it < KG; ++it) {
+         wait<STAGES - 2>();
+-        __syncthreads();
+-        const int next = it + STAGES - 1;
+-        if (next < KG) load(next % STAGES, next);
+-        commit();
+-        if (it + 1 < KG) loadb(it + 1, nxt);
+-        unsigned char* p = stage(it % STAGES);
++        unsigned char* p = buf + (it % STAGES) * S::STAGE;
++        const uint2* q = reinterpret_cast<const uint2*>(p + S::SA);
+         {
+             // x = bf16(h * rinv[row, stream] * scale[k]) as fn_hc_normalize2 rounds it, in place
+             const int s_id = (it * 64) / D;
+-            for (int c = tid; c < BM * 8; c += DN_THREADS) {
++            for (int c = tid; c < BM * 8; c += NTH) {
+                 const int r = c >> 3, ch = c & 7;
+                 uint4* cell = reinterpret_cast<uint4*>(p + r * 128 + swz<8>(r, ch) * 16);
+                 const uint4 raw = *cell;
+                 const __nv_bfloat16* hv = reinterpret_cast<const __nv_bfloat16*>(&raw);
+                 const float rv = rinv_s[r * DN_SS + s_id];
+-                const float4 sa = __ldg(reinterpret_cast<const float4*>(SCALE + it * 64 + ch * 8));
+-                const float4 sb = __ldg(reinterpret_cast<const float4*>(SCALE + it * 64 + ch * 8 + 4));
+-                const float sv[8] = {sa.x, sa.y, sa.z, sa.w, sb.x, sb.y, sb.z, sb.w};
++                const float4 xa = __ldg(reinterpret_cast<const float4*>(SCALE + it * 64 + ch * 8));
++                const float4 xb = __ldg(reinterpret_cast<const float4*>(SCALE + it * 64 + ch * 8 + 4));
++                const float sv[8] = {xa.x, xa.y, xa.z, xa.w, xb.x, xb.y, xb.z, xb.w};
+                 __nv_bfloat16 o8[8];
+ #pragma unroll
+                 for (int i = 0; i < 8; ++i) {
+@@ -121,48 +109,48 @@ __device__ __forceinline__ void down_body(const __nv_bfloat16* __restrict__ H, c
+             }
+         }
+         __syncthreads();
++        const int next = it + STAGES - 1;
++        if (next < KG) load(next % STAGES, next);
++        commit();
+ #pragma unroll
+         for (int kt = 0; kt < 4; ++kt) {
+             uint32_t a[MT][4];
+ #pragma unroll
+             for (int i = 0; i < MT; ++i) {
+-                const int r = i * 16 + (lane & 7) + ((lane >> 3) & 1) * 8;
++                const int r = (wm * MT + i) * 16 + (lane & 7) + ((lane >> 3) & 1) * 8;
+                 const int ch = kt * 2 + (lane >> 4);
+                 ldmatrix4(a[i], p + r * 128 + swz<8>(r, ch) * 16);
+             }
+ #pragma unroll
+-            for (int j = 0; j < 3; ++j)
++            for (int j = 0; j < NT; ++j)
+                 if (valid[j]) {
++                    const uint2 b = q[(wn * NT + j) * 128 + kt * 32 + lane];
+ #pragma unroll
+-                    for (int i = 0; i < MT; ++i) mma(acc[i][j], a[i], cur[j][kt].x, cur[j][kt].y);
++                    for (int i = 0; i < MT; ++i) mma(acc[i][j], a[i], b.x, b.y);
+                 }
+         }
+         if ((it + 1) % per == 0) {
+ #pragma unroll
+             for (int i = 0; i < MT; ++i)
+ #pragma unroll
+-                for (int j = 0; j < 3; ++j)
++                for (int j = 0; j < NT; ++j)
+ #pragma unroll
+                     for (int e = 0; e < 4; ++e) {
+                         tot[i][j][e] = it + 1 == per ? acc[i][j][e] : __fadd_rn(tot[i][j][e], acc[i][j][e]);
+                         acc[i][j][e] = 0.0f;
+                     }
+         }
+-    };
+-    for (int it = 0; it < KG; it += 2) {
+-        body(it, bufa, bufb);
+-        if (it + 1 < KG) body(it + 1, bufb, bufa);
+     }
+     wait<0>();
+ #pragma unroll
+     for (int i = 0; i < MT; ++i)
+ #pragma unroll
+-        for (int j = 0; j < 3; ++j) {
++        for (int j = 0; j < NT; ++j) {
+             if (!valid[j]) continue;
+-            const int col = (ct * DN_SPLIT + warp * 3 + j) * 8 + 2 * t4;
++            const int col = (c8 + wn * NT + j) * 8 + 2 * t4;
+ #pragma unroll
+             for (int h = 0; h < 2; ++h) {
+-                const int row = m0 + i * 16 + g8 + h * 8;
++                const int row = m0 + (wm * MT + i) * 16 + g8 + h * 8;
+                 if (row >= M) continue;
+                 float* dst = PART + static_cast<size_t>(row) * N + col;
+                 if (col + 1 < N) {
+diff --git a/zig/src/core/contract/flashnext_tile_records.zig b/zig/src/core/contract/flashnext_tile_records.zig
+index 1baa0b8..2074281 100644
+--- a/zig/src/core/contract/flashnext_tile_records.zig
++++ b/zig/src/core/contract/flashnext_tile_records.zig
+@@ -33,9 +33,8 @@ pub const cuda = [_]CudaRecord{
+     .{ .launch = .{ .name = "flashnext_hc fn_hc_writeback_norm_slices", .symbol = "fn_hc_writeback_norm_slices", .image = "flashnext_hc", .threads = 256 }, .usage = .{ .{ .regs = 64, .static = 1296, .bound = 256 }, .{ .regs = 64, .static = 1296, .bound = 256 }, .{ .regs = 64, .static = 1296, .bound = 256 }, .{ .regs = 64, .static = 1296, .bound = 256 }, .{ .regs = 64, .static = 1296, .bound = 256 } } },
+     .{ .launch = .{ .name = "prompt16 tf_prompt_bf16", .symbol = "tf_prompt_bf16", .image = "prompt16", .threads = 256, .dynamic = 98304, .opt_in = true }, .usage = .{ .{ .regs = 255, .static = 0, .bound = 256 }, .{ .regs = 255, .static = 0, .bound = 256 }, .{ .regs = 255, .static = 0, .bound = 256 }, .{ .regs = 255, .static = 0, .bound = 256 }, .{ .regs = 255, .static = 0, .bound = 256 } } },
+     .{ .launch = .{ .name = "prompt16 tf_prompt_bf16_f32", .symbol = "tf_prompt_bf16_f32", .image = "prompt16", .threads = 256, .dynamic = 98304, .opt_in = true }, .usage = .{ .{ .regs = 255, .static = 0, .bound = 256 }, .{ .regs = 255, .static = 0, .bound = 256 }, .{ .regs = 255, .static = 0, .bound = 256 }, .{ .regs = 255, .static = 0, .bound = 256 }, .{ .regs = 255, .static = 0, .bound = 256 } } },
+-    .{ .launch = .{ .name = "flashnext_hcn fn_hcn_down2", .symbol = "fn_hcn_down2", .image = "flashnext_hcn", .threads = 224, .dynamic = 13312 }, .usage = .{ .{ .regs = 162, .static = 0, .bound = 224 }, .{ .regs = 162, .static = 0, .bound = 224 }, .{ .regs = 162, .static = 0, .bound = 224 }, .{ .regs = 152, .static = 0, .bound = 224 }, .{ .regs = 152, .static = 0, .bound = 224 } } },
+-    .{ .launch = .{ .name = "flashnext_hcn fn_hcn_down3", .symbol = "fn_hcn_down3", .image = "flashnext_hcn", .threads = 224, .dynamic = 19968 }, .usage = .{ .{ .regs = 191, .static = 0, .bound = 224 }, .{ .regs = 191, .static = 0, .bound = 224 }, .{ .regs = 191, .static = 0, .bound = 224 }, .{ .regs = 189, .static = 0, .bound = 224 }, .{ .regs = 189, .static = 0, .bound = 224 } } },
+-    .{ .launch = .{ .name = "flashnext_hcn fn_hcn_down4", .symbol = "fn_hcn_down4", .image = "flashnext_hcn", .threads = 224, .dynamic = 26624 }, .usage = .{ .{ .regs = 221, .static = 0, .bound = 224 }, .{ .regs = 222, .static = 0, .bound = 224 }, .{ .regs = 222, .static = 0, .bound = 224 }, .{ .regs = 206, .static = 0, .bound = 224 }, .{ .regs = 206, .static = 0, .bound = 224 } } },
++    .{ .launch = .{ .name = "flashnext_hcn fn_hcn_down48", .symbol = "fn_hcn_down48", .image = "flashnext_hcn", .threads = 224, .dynamic = 84480, .opt_in = true }, .usage = .{ .{ .regs = 168, .static = 0, .bound = 224 }, .{ .regs = 168, .static = 0, .bound = 224 }, .{ .regs = 168, .static = 0, .bound = 224 }, .{ .regs = 157, .static = 0, .bound = 224 }, .{ .regs = 157, .static = 0, .bound = 224 } } },
++    .{ .launch = .{ .name = "flashnext_hcn fn_hcn_down96", .symbol = "fn_hcn_down96", .image = "flashnext_hcn", .threads = 448, .dynamic = 70656, .opt_in = true }, .usage = .{ .{ .regs = 128, .static = 0, .bound = 448 }, .{ .regs = 128, .static = 0, .bound = 448 }, .{ .regs = 128, .static = 0, .bound = 448 }, .{ .regs = 128, .static = 0, .bound = 448 }, .{ .regs = 128, .static = 0, .bound = 448 } } },
+     .{ .launch = .{ .name = "flashnext_hcn fn_hcn_up3", .symbol = "fn_hcn_up3", .image = "flashnext_hcn", .threads = 256, .dynamic = 43776 }, .usage = .{ .{ .regs = 126, .static = 0, .bound = 256 }, .{ .regs = 126, .static = 0, .bound = 256 }, .{ .regs = 126, .static = 0, .bound = 256 }, .{ .regs = 127, .static = 0, .bound = 256 }, .{ .regs = 127, .static = 0, .bound = 256 } } },
+     .{ .launch = .{ .name = "flashnext_hcn fn_hcn_up1", .symbol = "fn_hcn_up1", .image = "flashnext_hcn", .threads = 256, .dynamic = 14592 }, .usage = .{ .{ .regs = 117, .static = 0, .bound = 256 }, .{ .regs = 117, .static = 0, .bound = 256 }, .{ .regs = 117, .static = 0, .bound = 256 }, .{ .regs = 121, .static = 0, .bound = 256 }, .{ .regs = 121, .static = 0, .bound = 256 } } },
+     .{ .launch = .{ .name = "flashnext_hcn fn_hcn_down_act, cluster of 8", .symbol = "fn_hcn_down_act", .image = "flashnext_hcn", .threads = 128, .dynamic = 79616, .opt_in = true, .cluster = 8, .min_sm = 90 }, .usage = .{ .{ .regs = 48, .static = 0, .bound = 128 }, .{ .regs = 48, .static = 0, .bound = 128 }, .{ .regs = 48, .static = 0, .bound = 128 }, .{ .regs = 40, .static = 0, .bound = 128 }, .{ .regs = 40, .static = 0, .bound = 128 } } },
+diff --git a/zig/src/families/flashnext/cuda_tile_kernels.zig b/zig/src/families/flashnext/cuda_tile_kernels.zig
+index f471158..ef32fa5 100644
+--- a/zig/src/families/flashnext/cuda_tile_kernels.zig
++++ b/zig/src/families/flashnext/cuda_tile_kernels.zig
+@@ -15,9 +15,13 @@ pub const fexp_smem: u32 = 41472;
+ pub const fexp_tile: usize = 64;
+ pub const cubin_fact_fold: [:0]const u8 = "_ZN4fact11fact_kernelILi64ELi128ELi2ELi4ELi3ELi2ELb0ELi2ELb1ELb1ELb1EEEvPK13__nv_bfloat16PKfPKjS3_S3_PvPfiiiiiii";
+ pub const fact_smem: u32 = 3 * (2 * 64 * 64 + 2 * 128 * 16 + 2 * 2 * 128 * 2 + 2 * 64 * 4);
+-/// The BF16 read-out's fused prompt tiles (flashnext_hcn.cu): the down in CTAs of 16 * mt rows, the up+mix at mt 3.
+-pub const hcn_down_names = [_][:0]const u8{ "fn_hcn_down2", "fn_hcn_down3", "fn_hcn_down4" };
+-pub const hcn_down_mt = [_]usize{ 2, 3, 4 };
++/// The BF16 read-out's fused prompt tiles (flashnext_hcn.cu): the down on 48- or 96-row by 168-column CTAs, the up+mix
++/// at mt 3. Each down tile's rows, threads and stages (hcn::DnShape), and its time a wave (a 6000's, 48-row tile 4).
++pub const hcn_down_names = [_][:0]const u8{ "fn_hcn_down48", "fn_hcn_down96" };
++pub const hcn_down_rows = [_]usize{ 48, 96 };
++pub const hcn_down_threads = [_]u32{ 224, 448 };
++const hcn_down_stages = [_]usize{ 3, 2 };
++pub const hcn_down_cost = [_]usize{ 4, 7 };
+ pub const hcn_up_name: [:0]const u8 = "fn_hcn_up3";
+ pub const hcn_up_mt: usize = 3;
+ /// Decode rows' read-out (TF_FLASHNEXT_READOUT_DECODE): the down with act and gates in a cluster, the up+mix at mt 1.
+@@ -31,9 +35,10 @@ pub fn hcdDownSmem(per: usize) u32 {
+ /// The down's shared bytes allowed at load: slices of up to 20 groups (Flash Next's 10240 columns in 8 slices).
+ pub const hcd_down_smem: u32 = hcdDownSmem(20);
+ 
+-/// hcn::DnShape's shared bytes: three stages of 16 * mt rows of 64 columns, and the rows' scales.
+-pub fn hcnDownSmem(mt: usize) u32 {
+-    return @intCast(3 * 16 * mt * 128 + 16 * mt * 8 * 4);
++/// hcn::DnShape's shared bytes for down tile `i`: stages of 64-column H rows and 21 n8 weight chunks, the rows' scales.
++pub fn hcnDownSmem(i: usize) u32 {
++    const bm = hcn_down_rows[i];
++    return @intCast(hcn_down_stages[i] * (bm * 128 + 21 * 1024) + bm * 8 * 4);
+ }
+ 
+ /// hcn::UpShape's shared bytes at K = 320: the act rows (later the terms), the streams' columns and the rows' scales.
+@@ -81,9 +86,9 @@ pub const TileKernels = struct {
+         try k.hcf_up.allowDynamicShared(hcf_up_smem);
+         k.hcn_mod = try cuda.Module.load(d, cuda.kernels.flashnext_hcn);
+         errdefer k.hcn_mod.unload();
+-        for (&k.hcn_down, hcn_down_names, hcn_down_mt) |*f, sym, mt| {
++        for (&k.hcn_down, hcn_down_names, 0..) |*f, sym, i| {
+             f.* = try k.hcn_mod.function(sym);
+-            try f.allowDynamicShared(hcnDownSmem(mt));
++            try f.allowDynamicShared(hcnDownSmem(i));
+         }
+         k.hcn_up = try k.hcn_mod.function(hcn_up_name);
+         try k.hcn_up.allowDynamicShared(hcnUpSmem(hcn_up_mt));
+diff --git a/zig/src/families/flashnext/cuda_tiles.zig b/zig/src/families/flashnext/cuda_tiles.zig
+index da611b0..1a84cd5 100644
+--- a/zig/src/families/flashnext/cuda_tiles.zig
++++ b/zig/src/families/flashnext/cuda_tiles.zig
+@@ -104,13 +104,13 @@ pub fn nativeFused(hc_w: HcW) bool {
+         up.k == low and low == 320 and up.n == wide;
+ }
+ 
+-/// The down tile (16 * mt rows a CTA, two CTAs a row tile) whose CTAs take the fewest waves over `sms` times mt.
++/// The down tile (two column CTAs a row tile) whose CTAs' waves over `sms` cost least, waves times a wave's time.
+ pub fn pickDown(n: usize, sms: usize) usize {
+     var best: usize = 0;
+     var best_cost: usize = std.math.maxInt(usize);
+-    for (tk.hcn_down_mt, 0..) |mt, i| {
+-        const cost = cdiv(cdiv(n, 16 * mt) * 2, @max(sms, 1)) * mt;
+-        if (cost <= best_cost) {
++    for (tk.hcn_down_rows, tk.hcn_down_cost, 0..) |rows, wave, i| {
++        const cost = cdiv(cdiv(n, rows) * 2, @max(sms, 1)) * wave;
++        if (cost < best_cost) {
+             best = i;
+             best_cost = cost;
+         }
+@@ -118,13 +118,14 @@ pub fn pickDown(n: usize, sms: usize) usize {
+     return best;
+ }
+ 
+-/// The fused down over rows [0, n) on `f`, a tile of 16 * mt rows: the streams normed on chip, times the BF16 down.
+-pub fn fusedDown(f: cuda.Function, mt: usize, stream: cuda.Stream, h: u64, pss: u64, scale: u64, down: cuda.qmmf.Weight, part: u64, n: usize, e: f32) !void {
++/// The fused down over rows [0, n) on `f`, down tile `i`: the streams normed on chip, times the BF16 down.
++pub fn fusedDown(f: cuda.Function, i: usize, stream: cuda.Stream, h: u64, pss: u64, scale: u64, down: cuda.qmmf.Weight, part: u64, n: usize, e: f32) !void {
+     var a: cuda.Args = .{};
+     for ([_]u64{ h, pss, scale, down.codes, part }) |v| a.add(v);
+     for ([_]usize{ n, down.n, down.k, cuda.qmmf.slices(down), dims, dims / 256, streams }) |v| a.add(cint(v));
+     a.add(e);
+-    try cuda.launch.launch(f, .{ .grid = .{ .x = @intCast(cdiv(n, 16 * mt) * 2) }, .block = .{ .x = 224 }, .shared = tk.hcnDownSmem(mt) }, stream, &a);
++    const grid = cdiv(n, tk.hcn_down_rows[i]) * cdiv(down.n, 168);
++    try cuda.launch.launch(f, .{ .grid = .{ .x = @intCast(grid) }, .block = .{ .x = tk.hcn_down_threads[i] }, .shared = tk.hcnDownSmem(i) }, stream, &a);
+ }
+ 
+ /// The fused up+mix over rows [0, n) on `f`: act times the BF16 up, gated onto the streams normed on chip, mixed.
+@@ -148,17 +149,18 @@ pub fn readoutFused(tri: anytype, k: *const Kernels, stream: cuda.Stream, s: *Sc
+     const xs_act = s.xs_act + r0 * (low / 32) * 4;
+     const inj = if (hc_w.has_inj == 1) s.inj + r0 * streams * 2 else act;
+     const di = pickDown(n, k.tiles.sms);
+-    try fusedDown(k.tiles.hcn_down[di], tk.hcn_down_mt[di], stream, h, pss, hc_w.scale.ptr, down, s.hc_part, n, eps);
++    try fusedDown(k.tiles.hcn_down[di], di, stream, h, pss, hc_w.scale.ptr, down, s.hc_part, n, eps);
+     try tri.hcReduceAct(s.hc_part, act, xs_act, inj, 1, n, streams, low, hc_w.n_down, hc_w.has_inj);
+     try fusedUpMix(k.tiles.hcn_up, stream, act, up, h, pss, hc_w.scale.ptr, s.mixed + r0 * dims * 2, s.xsm + r0 * (dims / 32) * 4, n, eps);
+ }
+ 
+-test "fused read-out: the down tile is the one whose waves over 48 SMs cost least" {
+-    try std.testing.expectEqual(@as(usize, 4), tk.hcn_down_mt[pickDown(3072, 48)]);
+-    try std.testing.expectEqual(@as(usize, 3), tk.hcn_down_mt[pickDown(2048, 48)]);
+-    try std.testing.expectEqual(@as(usize, 4), tk.hcn_down_mt[pickDown(1536, 48)]);
+-    try std.testing.expectEqual(@as(usize, 3), tk.hcn_down_mt[pickDown(1024, 48)]);
+-    try std.testing.expectEqual(@as(usize, 2), tk.hcn_down_mt[pickDown(64, 48)]);
++test "fused read-out: the down tile is the one whose waves cost least" {
++    try std.testing.expectEqual(@as(usize, 48), tk.hcn_down_rows[pickDown(3072, 48)]);
++    try std.testing.expectEqual(@as(usize, 96), tk.hcn_down_rows[pickDown(2048, 48)]);
++    try std.testing.expectEqual(@as(usize, 48), tk.hcn_down_rows[pickDown(64, 48)]);
++    try std.testing.expectEqual(@as(usize, 48), tk.hcn_down_rows[pickDown(4096, 188)]);
++    try std.testing.expectEqual(@as(usize, 96), tk.hcn_down_rows[pickDown(4608, 188)]);
++    try std.testing.expectEqual(@as(usize, 96), tk.hcn_down_rows[pickDown(8192, 188)]);
+ }
+ 
+ /// The grouped experts on flashnext_fexp.cu's 64-pair tiles (expert_rows' bits), wn column blocks a CTA.
+diff --git a/zig/tests/cuda/contract_flashnext_hcn.zig b/zig/tests/cuda/contract_flashnext_hcn.zig
+index 0be27d1..5eb1c13 100644
+--- a/zig/tests/cuda/contract_flashnext_hcn.zig
++++ b/zig/tests/cuda/contract_flashnext_hcn.zig
+@@ -25,13 +25,12 @@ pub const Fault = enum { none, rz, raw };
+ pub const Entry = struct { name: []const u8, kind: Kind, di: usize = 1, fault: Fault = .none };
+ 
+ pub const entries = [_]Entry{
+-    .{ .name = "cuda flashnext fn_hcn_down2 (normalize and fp32 down, 32-row tiles)", .kind = .down, .di = 0 },
+-    .{ .name = "cuda flashnext fn_hcn_down3 (normalize and fp32 down, 48-row tiles)", .kind = .down, .di = 1 },
+-    .{ .name = "cuda flashnext fn_hcn_down4 (normalize and fp32 down, 64-row tiles)", .kind = .down, .di = 2 },
++    .{ .name = "cuda flashnext fn_hcn_down48 (normalize and fp32 down, 48 x 168 tiles, weights staged)", .kind = .down, .di = 0 },
++    .{ .name = "cuda flashnext fn_hcn_down96 (normalize and fp32 down, 96 x 168 tiles, weights staged)", .kind = .down, .di = 1 },
+     .{ .name = "cuda flashnext fn_hcn_up3 (bf16 up, gates and the four-stream mix)", .kind = .up },
+     .{ .name = "cuda flashnext fn_hcn_down_act (normalize, down in a cluster, act and gates, decode rows)", .kind = .decode_down },
+     .{ .name = "cuda flashnext fn_hcn_up1 (bf16 up, gates and the four-stream mix, decode rows)", .kind = .decode_up },
+-    .{ .name = "control: fn_hcn_down3 rounding its normed rows toward zero", .kind = .down, .fault = .rz },
++    .{ .name = "control: fn_hcn_down48 rounding its normed rows toward zero", .kind = .down, .di = 0, .fault = .rz },
+     .{ .name = "control: fn_hcn_up3 gating its up rows before their bf16 rounding", .kind = .up, .fault = .raw },
+ };
+ 
+@@ -175,7 +174,7 @@ pub const Hcn = struct {
+         const s = self.rig.s;
+         if (self.entry.kind == .down) {
+             const f = self.ctl orelse self.t.hcn_down[self.entry.di];
+-            return tiles.fusedDown(f, tk.hcn_down_mt[self.entry.di], s, self.h, self.pss, self.scale, self.w, o[0], m, eps);
++            return tiles.fusedDown(f, self.entry.di, s, self.h, self.pss, self.scale, self.w, o[0], m, eps);
+         }
+         if (self.entry.kind == .decode_down) {
+             const per = tiles.decode.slicePer(self.lane.*, self.w, m) orelse return error.UnexpectedTensor;
+@@ -274,8 +273,8 @@ pub const Set = struct {
+         errdefer ctl.unload();
+         set.* = .{ .gpa = gpu.gpa, .glue = glue, .lane = lane, .t = t, .ctl = ctl };
+         try set.lane.loadPrompt(gpu.d); // the engine's lane: qmmf's BF16 prompt tiles (TF_FLASHNEXT_PROMPT_BF16)
+-        const rz = try set.ctl.function("tf_ctl_hcn_down3_rz");
+-        try rz.allowDynamicShared(tk.hcnDownSmem(3));
++        const rz = try set.ctl.function("tf_ctl_hcn_down48_rz");
++        try rz.allowDynamicShared(tk.hcnDownSmem(0));
+         const raw = try set.ctl.function("tf_ctl_hcn_up3_raw");
+         try raw.allowDynamicShared(tk.hcnUpSmem(tk.hcn_up_mt));
+         for (&set.items, entries) |*x, e| x.* = .{
+diff --git a/zig/tests/cuda/flashnext_readout_fused.zig b/zig/tests/cuda/flashnext_readout_fused.zig
+index 1ff52eb..9904577 100644
+--- a/zig/tests/cuda/flashnext_readout_fused.zig
++++ b/zig/tests/cuda/flashnext_readout_fused.zig
+@@ -53,7 +53,7 @@ const Chain = struct {
+     fn fused(c: *Chain) !void {
+         const s = c.r.s;
+         const di = tiles.pickDown(c.rows, c.sms);
+-        try tiles.fusedDown(c.t.hcn_down[di], tk.hcn_down_mt[di], s, c.h, c.pss, c.scale, c.wdown, c.part, c.rows, eps);
++        try tiles.fusedDown(c.t.hcn_down[di], di, s, c.h, c.pss, c.scale, c.wdown, c.part, c.rows, eps);
+         try c.g.hcReduceAct(s, c.part, c.act, c.xs, c.inj, 1, c.rows, streams, low, n_down, 1);
+         try tiles.fusedUpMix(c.t.hcn_up, s, c.act, c.wup, c.h, c.pss, c.scale, c.mixed, c.xsm, c.rows, eps);
+     }
+@@ -160,7 +160,7 @@ pub fn run(gpu: check.Gpu) !void {
+             try c.fused();
+             try check.sameBytes("fused read-out", try c.outputs(a), want);
+         }
+-        check.pass("readout-fused: {d} rows, down tiles of {d}, {d} and {d} rows: every output byte equals the five launches'", .{ m, 16 * tk.hcn_down_mt[tiles.pickDown(m, 1)], 16 * tk.hcn_down_mt[tiles.pickDown(m, t.sms)], 16 * tk.hcn_down_mt[tiles.pickDown(m, 4096)] });
++        check.pass("readout-fused: {d} rows, down tiles of {d}, {d} and {d} rows: every output byte equals the five launches'", .{ m, tk.hcn_down_rows[tiles.pickDown(m, 1)], tk.hcn_down_rows[tiles.pickDown(m, t.sms)], tk.hcn_down_rows[tiles.pickDown(m, 4096)] });
+     }
+ 
+     c.sms = t.sms;
+-- 
+2.43.0
+
