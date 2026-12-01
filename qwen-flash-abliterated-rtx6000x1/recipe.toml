@@ -253,12 +253,13 @@ settings = { TENSORFOLD_MEMORY_RESERVE_GIB = false }
 # Unshipped v2 default candidate (items 11 & 12): unifies the 256K NVMe-offload long-context default, shared KV page
 # pool, host-kept prompt states, automatic --vision, and the fast prefill stack. Replaces the 16K default vs 262K agent
 # split once GPU short-prompt ABBA, 256K parity, vision hash/eval and soak receipts clear on 6000 and Spark.
+# It keeps moe-fp4's CHUNK_SOLO=8192: patches/solo-pages fits an 8K solo pass beside the full 262K paged window.
 [profile.beta]
 inherits = "moe-fp4"
 context = 262144
 parallel = 8
 flags = { vision = true, prompt-cache-gib = 32, prompt-cache-disk = "prompt-cache", spill-gib = 128, learn-gib = 128, learn-min-free-gib = 32, learn-daily-gib = 512 }
-settings = { TF_FLASHNEXT_CHUNK_SOLO = false, TF_FLASHNEXT_KV_PAGES = "256", TF_FLASHNEXT_KV_PAGES_ALL = "1", TENSORFOLD_MEMORY_RESERVE_GIB = false }
+settings = { TF_FLASHNEXT_KV_PAGES = "256", TF_FLASHNEXT_KV_PAGES_ALL = "1", TENSORFOLD_MEMORY_RESERVE_GIB = false }
 
 [profile.beta.on.gb10x1]
 context = 262144

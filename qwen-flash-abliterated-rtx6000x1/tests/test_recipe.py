@@ -146,7 +146,7 @@ class Profiles_(unittest.TestCase):
         self.assertEqual(beta_6000.env["TF_FLASHNEXT_KV_PAGES"], "256")
         self.assertEqual(beta_6000.env["TF_FLASHNEXT_KV_PAGES_ALL"], "1")
         self.assertEqual(beta_6000.env["TF_FLASHNEXT_KEPT"], "host")
-        self.assertNotIn("TF_FLASHNEXT_CHUNK_SOLO", beta_6000.env)
+        self.assertEqual(beta_6000.env["TF_FLASHNEXT_CHUNK_SOLO"], "8192")  # patches/solo-pages
 
         beta_gb10_p12 = profiles.render_for(recipe, plan(), "beta", hwgb10, parallel=12)
         self.assertEqual(beta_gb10_p12.args[:4], ["--context", "262144", "--parallel", "12"])
