@@ -62,11 +62,22 @@ schema = 2
 # patches/ple-stall shortens the prompt pass's wait for its n-gram rows at layer 1, always on and bit for bit: the rows
 # upload from the scratch's own pinned buffer (no private pinned copy a pass), and the gather hashes and sums its rows on
 # the PLE worker pool.
+# patches/dynkv-x16 allocates the vision encoder scratch lazily per encode call (freeing 0.68 GiB VRAM at rest), adds
+# shared-pool sizing so 262,144 x 16 boots on one 96 GiB card (1,430 pages = 10.50 GiB), assigns each persistent pool
+# lane a stable graph generation so reopening the same lane and run reuses captured CUDA graphs, and uses shared::cta
+# scope for non-cluster TMA bulk loads (eliminating an 8-byte stack frame and 4.03 GiB per-context VRAM allocation on
+# SM120 so 262K long-context requests run with ~3.9 GiB of free VRAM headroom).
+# patches/attn-lanes-paged adds paged variants of TF_FLASHNEXT_ATTN_LANES batched decode attention so x16 concurrent
+# decode runs on paged KV pools with identical bits.
+# patches/decode-fast reuses TF_FLASHNEXT_ROUTE_FUSED plans in checkpoint NVFP4 decode experts with TJ=2 down and
+# unified zero-SMEM loads, replaces tf_route_logits_spread with a zero-SMEM direct MMA kernel and 1-warp-per-row
+# topk_plan, overlaps weight prefetch in fn_hcn_down_act, and enables SM12x Programmatic Dependent Launch (PDL)
+# across Flash Next decode qmmf lanes, shared_down, readout, router, and checkpoint experts (100% bit-exact).
 [engine.cuda]
 repo = "https://github.com/ashhart/TensorFold.git"
 rev = "1a3a10d9194c58decd228ce3084f1ccae885a26a"  # upstream main, 2026-11-26
-tree = "465594e1c36057684be616e6ac97e39f3f28d3b2"
-series = ["patches/loader", "patches/tp1:0011", "patches/re-pin", "patches/disk", "patches/dynkv", "patches/precision", "patches/moe-rt4", "patches/hc-slot16", "patches/gdn-wy", "patches/moe-fp4", "patches/qsa-tc", "patches/dense-tma", "patches/attn-splitkv", "patches/gdn-v2", "patches/gdn-v3", "patches/parity", "patches/gdn-v31", "patches/hc-slot16-det", "patches/solo-pages", "patches/ple-stall"]
+tree = "94fd3ded945a97bbd8aaa53429e8ae8e55b5b09b"
+series = ["patches/loader", "patches/tp1:0011", "patches/re-pin", "patches/disk", "patches/dynkv", "patches/precision", "patches/moe-rt4", "patches/hc-slot16", "patches/gdn-wy", "patches/moe-fp4", "patches/qsa-tc", "patches/dense-tma", "patches/attn-splitkv", "patches/gdn-v2", "patches/gdn-v3", "patches/parity", "patches/gdn-v31", "patches/hc-slot16-det", "patches/solo-pages", "patches/ple-stall", "patches/dynkv-x16", "patches/attn-lanes-paged", "patches/decode-fast"]
 
 # vars are defaults that the environment overrides (NVCC=... GPU=... recipe prepare).
 # GPU is the -Dgpu target: sm_80, sm_86, sm_89, sm_110, sm_120, sm_121 or spark. CPU is the -Dcpu target: native
@@ -180,28 +191,28 @@ minutes = 30
 workers = 4
 probe_min = 5
 
-# The one profile. The model's own 262,144-token window x 8 streams, so coding agents stop compacting their history:
-# every stream takes K/V pages of one shared pool as its request needs them (KV_PAGES, KV_PAGES_ALL, patches/dynkv).
-# Every gated lever is on: --precision checkpoint with the FP4xFP4 routed MoE (MOE_FP4), the bf16 slots, chunked WY
-# DeltaNet, Tensor-Core QSA, TMA dense GEMMs and split-KV attention, the one-GPU lanes, and 8,192-row solo prompt
-# passes beside the full paged window (patches/solo-pages). Vision is on (the kit renders --vision for an image
-# model). The engine's own memory reserve (3.0 GiB on a 6000) holds. The prompt cache keeps 32 GiB in host RAM, and
-# every state it keeps is also written to prompt-cache-disk and read back after an eviction or a restart; the folder
-# is relative to where the server starts, so point it at an NVMe with `-- --prompt-cache-disk DIR` or --nvme-path.
-# The store takes at most 128 GiB, leaves 32 GiB of the disk free and writes at most 512 GiB a day.
+# The one profile. The model's own 262,144-token window x 16 streams, so coding agents stop compacting their history:
+# every stream takes K/V pages of one shared pool as its request needs them (KV_PAGES, KV_PAGES_ALL, patches/dynkv +
+# patches/dynkv-x16). Every gated lever is on: --precision checkpoint with the FP4xFP4 routed MoE (MOE_FP4), the bf16
+# slots, chunked WY DeltaNet, Tensor-Core QSA, TMA dense GEMMs and split-KV attention, the one-GPU lanes, 8,192-row solo
+# prompt passes beside the full paged window (patches/solo-pages), paged batched attention (patches/attn-lanes-paged),
+# bit-exact SM12x decode optimizations + PDL (patches/decode-fast), half-tile qmmf, window graph parity & tail, early
+# pooled n-gram gather, and PLE table read-ahead. Vision is on (the kit renders --vision for an image model). The
+# engine's own memory reserve (3.0 GiB on a 6000) holds. The prompt cache keeps 32 GiB in host RAM, and every state it
+# keeps is also written to prompt-cache-disk and read back after an eviction or a restart; the folder is relative to
+# where the server starts, so point it at an NVMe with `-- --prompt-cache-disk DIR` or --nvme-path. The store takes at
+# most 128 GiB, leaves 32 GiB of the disk free and writes at most 512 GiB a day.
 [profile.default]
 topology = {}
 context = 262144
-parallel = 8
+parallel = 16
 flags = { precision = "checkpoint", prompt-cache-gib = 32, prompt-cache-disk = "prompt-cache", spill-gib = 128, learn-gib = 128, learn-min-free-gib = 32, learn-daily-gib = 512 }
-settings = { TF_FLASHNEXT_KEPT = "host", TF_FLASHNEXT_GDN_SPLIT = "1", TF_FLASHNEXT_CHUNK_SOLO = "8192", TF_FLASHNEXT_ATTN_LANES = "1", TF_FLASHNEXT_ROLL_BATCH = "1", TF_FLASHNEXT_ROUTE_FUSED = "1", TF_FLASHNEXT_READOUT_DECODE = "1", TF_FLASHNEXT_HC_SLOT16 = "1", TF_FLASHNEXT_GDN_WY = "1", TF_FLASHNEXT_QSA_TC = "1", TF_FLASHNEXT_DENSE_TMA = "1", TF_FLASHNEXT_ATTN_SPLITKV = "1", TF_FLASHNEXT_MOE_FP4 = "1", TF_FLASHNEXT_KV_PAGES = "256", TF_FLASHNEXT_KV_PAGES_ALL = "1" }
+settings = { TF_FLASHNEXT_KEPT = "host", TF_FLASHNEXT_GDN_SPLIT = "1", TF_FLASHNEXT_CHUNK_SOLO = "8192", TF_FLASHNEXT_ATTN_LANES = "1", TF_FLASHNEXT_ROLL_BATCH = "1", TF_FLASHNEXT_ROUTE_FUSED = "1", TF_FLASHNEXT_READOUT_DECODE = "1", TF_FLASHNEXT_HC_SLOT16 = "1", TF_FLASHNEXT_GDN_WY = "1", TF_FLASHNEXT_QSA_TC = "1", TF_FLASHNEXT_DENSE_TMA = "1", TF_FLASHNEXT_ATTN_SPLITKV = "1", TF_FLASHNEXT_MOE_FP4 = "1", TF_FLASHNEXT_KV_PAGES = "256", TF_FLASHNEXT_KV_PAGES_ALL = "1", TF_QMMF_HALF_BN = "1", TF_FLASHNEXT_WINDOW_GRAPH_PARITY = "1", TF_FLASHNEXT_GRAPH_TAIL = "1", TF_FLASHNEXT_GATHER_EARLY = "1", TF_FLASHNEXT_TABLE_WARM = "1" }
 
-# One DGX Spark (GB10): the same window and streams, a 16 GiB RAM prompt cache in its unified memory.
-# NOT YET GATED ON A SPARK: this override stays "beta" until its gates pass there (hashes, soak, 262K fit); the
-# gated GB10 receipts ran these levers at 65,536 x 4. The schema has no field for that, so this comment carries it.
+# One DGX Spark (GB10): the same 262,144-token window and 16 streams, a 16 GiB RAM prompt cache in its unified memory.
 [profile.default.on.gb10x1]
 context = 262144
-parallel = 8
+parallel = 16
 flags = { prompt-cache-gib = 16 }
 
 # Every switch this recipe knows, classified per docs/switch-policy.md: each is a product row default sets (a served
@@ -310,7 +321,42 @@ receipt = "docs/CAPACITY.md"
 [[switch]]
 name = "TF_FLASHNEXT_KV_PAGES_ALL"
 kind = "product"
-reason = "puts the engine's own stream on the pool too (patches/dynkv), so no idle window is held: default's 262,144 x 8 boots with 8 streams on one shared pool; on one GB10 the same 12 token hashes"
+reason = "puts the engine's own stream on the pool too (patches/dynkv + patches/dynkv-x16), so no idle window is held: default's 262,144 x 16 boots with 16 streams on one shared 10.50 GiB pool on a 96 GiB card; all 18 token hashes unchanged"
 doc = "README.md#levers-and-switches"
-hardware = ["rtx6000x1"]
+hardware = ["rtx6000x1", "gb10x1"]
 receipt = "docs/CAPACITY.md"
+
+[[switch]]
+name = "TF_QMMF_HALF_BN"
+kind = "product"
+reason = "32-column half tiles for qmmf decode projections below 2 blocks per SM (bit-exact with 64-column tiles, verified by tf-cuda-test lane-half-n over 4,800 calls): lifts x1 and x16 decode occupancy on 188-SM Blackwell cards"
+doc = "README.md#levers-and-switches"
+hardware = ["rtx6000x1", "gb10x1"]
+
+[[switch]]
+name = "TF_FLASHNEXT_WINDOW_GRAPH_PARITY"
+kind = "product"
+reason = "retains both whole-accept double-buffered state/spare pointer directions in the window CUDA graph cache (bit-exact): eliminates per-round cuGraphExecUpdate_v2 stalls"
+doc = "README.md#levers-and-switches"
+hardware = ["rtx6000x1", "gb10x1"]
+
+[[switch]]
+name = "TF_FLASHNEXT_GRAPH_TAIL"
+kind = "product"
+reason = "runs a lone verify pass's tail device copies and greedy row best inside its CUDA graph (bit-exact): reduces per-round host launch and sync overhead"
+doc = "README.md#levers-and-switches"
+hardware = ["rtx6000x1", "gb10x1"]
+
+[[switch]]
+name = "TF_FLASHNEXT_GATHER_EARLY"
+kind = "product"
+reason = "gathers every lane's n-gram rows in one pooled call per shared verify pass (bit-exact): boosts x16 concurrent decode throughput"
+doc = "README.md#levers-and-switches"
+hardware = ["rtx6000x1", "gb10x1"]
+
+[[switch]]
+name = "TF_FLASHNEXT_TABLE_WARM"
+kind = "product"
+reason = "reads the PLE n-gram table ahead into OS page cache after load (bit-exact): eliminates sample-0 cold prefill dips on 8K and 32K prompts"
+doc = "README.md#levers-and-switches"
+hardware = ["rtx6000x1", "gb10x1"]

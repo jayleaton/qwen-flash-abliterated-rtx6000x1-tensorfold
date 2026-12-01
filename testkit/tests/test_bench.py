@@ -37,6 +37,27 @@ class Parity(unittest.TestCase):
         self.assertEqual(got[True], [])
         self.assertEqual(got[False], ["parity.8192: a resumed reply differs from the cold one"])
 
+    def test_multi_salted_cold_files_take_median_of_first_sight_rows(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # Each salted file has a fast first-sight row and a slower repeated keep-save row; only first counts.
+            for k, ttft in enumerate((1.0, 0.6, 0.59, 0.61, 0.58)):
+                doc = {
+                    "rows": [
+                        {
+                            "phase": "first",
+                            "prompt_tokens": 8208,
+                            "cached_tokens": 0,
+                            "ttft_s": ttft,
+                            "token_sha": "aa",
+                        },
+                        {"phase": "repeated", "prompt_tokens": 8208, "cached_tokens": 0, "ttft_s": 0.95},
+                    ]
+                }
+                (root / f"cold-8192-{k}.json").write_text(json.dumps(doc))
+            sample = bench.read(root, ["cold.8192"], "B")
+            self.assertEqual(sample.metrics["cold.8192"], round(8208 / 0.6))
+
 
 class Decide(unittest.TestCase):
     def test_each_verdict(self):

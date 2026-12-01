@@ -99,6 +99,18 @@ class ResultsTest(unittest.TestCase):
         self.assertEqual(code_bad, 1)
         self.assertIn("does not match", err_bad)
 
+    def test_single_gpu_run_on_multi_gpu_host_records_one_gpu(self):
+        probe = lambda: {  # noqa: E731
+            "gpu_sku": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
+            "gpu_count": 2,
+            "power_cap_w": 600.0,
+            "card_topology": "NODE",
+            "arch": "x86_64",
+        }
+        head = bench.head(self.recipe, "a" * 40, self.spec, self.hw, tp=1, pp=1, mock=False, probe=probe)
+        self.assertEqual(head["machine"]["gpu_count"], 1)
+        self.assertEqual(head["machine"]["card_topology"], "single")
+
     def test_receipt_missing_machine_stamp_is_refused(self):
         path = self.rdir / "no-machine.json"
         doc = {

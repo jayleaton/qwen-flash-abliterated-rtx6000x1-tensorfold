@@ -1,0 +1,339 @@
+From a409c02dcec0e268a803ac91353f455174a28209 Mon Sep 17 00:00:00 2001
+From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
+Date: Tue, 1 Dec 2026 18:46:14 +0000
+Subject: [PATCH] flashnext: shared KV pool for 262K x 16, lazy vision scratch,
+ stable lane gen, TMA CTA scope
+
+Allocate vision encoder scratch lazily per encodeWith call instead of holding
+0.68 GiB permanently in the vision arena, reducing loaded model VRAM from
+80.66 GiB to 79.98 GiB on a 96 GiB card.
+
+Add Budget.shared_pool to core/kv_pool.zig so TF_FLASHNEXT_KV_PAGES_ALL=1
+sizes a shared pool holding at least one full window (262,144 tokens) while
+serving up to 16 concurrent streams dynamically on one 96 GiB GPU.
+
+Assign each persistent pool Lane a stable (seq_gen, draft_gen) at pool init
+so reopening the same lane and run reuses captured CUDA graphs.
+
+Use shared::cta instead of shared::cluster in non-cluster TMA bulk loads
+(flashnext_dense_tma.cu, flashnext_moe_fp4_tma.cuh), eliminating the 8-byte
+stack frame and 4.03 GiB permanent per-context driver allocation on SM120 so
+262K long-context requests fit with ~3.9 GiB of free VRAM headroom.
+---
+ zig/kernels/cuda/flashnext_dense_tma.cu       |  4 +-
+ zig/kernels/cuda/flashnext_moe_fp4_tma.cuh    |  2 +-
+ zig/src/core/kv_pool.zig                      | 41 +++++++++++++++++++
+ zig/src/families/flashnext/cuda_kv_lanes.zig  | 27 +++++++++---
+ zig/src/families/flashnext/cuda_lanes.zig     |  2 +
+ .../families/flashnext/cuda_lanes_load.zig    |  1 +
+ zig/src/native/cuda_kv_pool.zig               | 19 +++++++--
+ zig/src/native/cuda_streams.zig               |  4 +-
+ zig/src/vision/qwen_cuda.zig                  | 13 +++---
+ 9 files changed, 95 insertions(+), 18 deletions(-)
+
+diff --git a/zig/kernels/cuda/flashnext_dense_tma.cu b/zig/kernels/cuda/flashnext_dense_tma.cu
+index 14e33ba..93cc3e3 100644
+--- a/zig/kernels/cuda/flashnext_dense_tma.cu
++++ b/zig/kernels/cuda/flashnext_dense_tma.cu
+@@ -29,12 +29,12 @@ __device__ __forceinline__ void mbar_wait(uint64_t* m, uint32_t phase) {
+ }
+ __device__ __forceinline__ void tma_bulk_1d(void* dst, const void* src, uint32_t bytes, uint64_t* m) {
+     asm volatile(
+-        "cp.async.bulk.shared::cluster.global.mbarrier::complete_tx::bytes [%0], [%1], %2, [%3];\n"
++        "cp.async.bulk.shared::cta.global.mbarrier::complete_tx::bytes [%0], [%1], %2, [%3];\n"
+         :: "r"(smem_u32(dst)), "l"(src), "r"(bytes), "r"(smem_u32(m)) : "memory");
+ }
+ __device__ __forceinline__ void tma_2d(void* dst, const CUtensorMap* tm, int c0, int c1, uint64_t* m) {
+     asm volatile(
+-        "cp.async.bulk.tensor.2d.shared::cluster.global.mbarrier::complete_tx::bytes [%0], [%1, {%2, %3}], [%4];\n"
++        "cp.async.bulk.tensor.2d.shared::cta.global.mbarrier::complete_tx::bytes [%0], [%1, {%2, %3}], [%4];\n"
+         :: "r"(smem_u32(dst)), "l"(tm), "r"(c0), "r"(c1), "r"(smem_u32(m)) : "memory");
+ }
+ __device__ __forceinline__ void ldmatrix4(uint32_t a[4], const void* p) {
+diff --git a/zig/kernels/cuda/flashnext_moe_fp4_tma.cuh b/zig/kernels/cuda/flashnext_moe_fp4_tma.cuh
+index 670c6d2..06b92a6 100644
+--- a/zig/kernels/cuda/flashnext_moe_fp4_tma.cuh
++++ b/zig/kernels/cuda/flashnext_moe_fp4_tma.cuh
+@@ -44,7 +44,7 @@ __device__ __forceinline__ void mbar_wait(uint64_t* mbar, uint32_t phase) {
+ }
+ __device__ __forceinline__ void load_1d(void* smem_dst, const void* gmem_src, uint32_t bytes, uint64_t* mbar) {
+     asm volatile(
+-        "cp.async.bulk.shared::cluster.global.mbarrier::complete_tx::bytes [%0], [%1], %2, [%3];\n"
++        "cp.async.bulk.shared::cta.global.mbarrier::complete_tx::bytes [%0], [%1], %2, [%3];\n"
+         :: "r"(smem_u32(smem_dst)), "l"(gmem_src), "r"(bytes), "r"(smem_u32(mbar)) : "memory");
+ }
+ __device__ __forceinline__ void store_1d(void* gmem_dst, const void* smem_src, uint32_t bytes) {
+diff --git a/zig/src/core/kv_pool.zig b/zig/src/core/kv_pool.zig
+index 298c5da..0609e16 100644
+--- a/zig/src/core/kv_pool.zig
++++ b/zig/src/core/kv_pool.zig
+@@ -104,6 +104,8 @@ pub const Budget = struct {
+     slots_only: bool = false,
+     /// --prompt-cache-gib named the cache: it comes before every window but the engine's own, which take the rest.
+     asked: bool = false,
++    /// Dynamic shared pool: one full window + run or all lanes' starts + runs fit.
++    shared_pool: bool = false,
+ };
+ 
+ /// The streams served, the cache's slots and copied-KV bytes, and the pages left for the streams.
+@@ -123,8 +125,32 @@ pub fn split(cache: u64, snap_bytes: u64, named: ?usize) struct { snaps: usize,
+     return .{ .snaps = @intCast(snaps), .copied = if (snaps > 0) cache - snaps * snap_bytes else 0 };
+ }
+ 
++/// Shared-pool plan: all lanes share one pool (one full window + run, or all lanes' starts + runs).
++fn planShared(l: Layout, b: Budget) error{ NoStream, TooMany }!Plan {
++    const pb = l.pageBytes();
++    const run = l.runPages();
++    const one_win = l.pages(b.window) + run;
++    const own = @max(one_win, 1 + run) * pb;
++    if (b.engine + own > b.room or b.lanes == 0) return error.NoStream;
++    const extra: u64 = b.lanes - 1;
++    const each = l.fixed_bytes + (1 + run) * pb;
++    const cap_fixed = if (l.fixed_bytes == 0) extra else (b.room - b.engine - own) / l.fixed_bytes;
++    const cap_runs = (b.room - b.engine - (1 + run) * pb) / each;
++    const fit = @min(extra, @min(cap_fixed, cap_runs));
++    if (fit < extra and b.fixed) return error.TooMany;
++    const floor = @max(one_win, (1 + fit) * (1 + run)) * pb;
++    var left = b.room - b.engine - fit * l.fixed_bytes;
++    const cache = @min(b.cache, left -| floor);
++    const kept = if (b.slots_only) cache - split(cache, l.snap_bytes, b.snaps).snaps * l.snap_bytes else cache / 1_000_000 * b.kept_ppm + cache % 1_000_000 * b.kept_ppm / 1_000_000;
++    const c = split(cache - kept, l.snap_bytes, b.snaps);
++    left -= c.snaps * l.snap_bytes + c.copied;
++    const most: u64 = if (b.window > 0) (1 + fit) * (l.pages(b.window) + run) + kept / pb else std.math.maxInt(u64);
++    return .{ .lanes = @intCast(1 + fit), .snaps = c.snaps, .copied = c.copied, .pages = @intCast(@min(left / pb, most)), .kept = kept, .taken = 0 };
++}
++
+ /// The pool as room - engine - (lanes - 1) x fixed - snaps x snap_bytes - copied, a page a stream beside it at least.
+ pub fn plan(l: Layout, b: Budget) error{ NoStream, TooMany }!Plan {
++    if (b.shared_pool) return planShared(l, b);
+     const own = ownPages(l, b);
+     if (b.engine + own > b.room or b.lanes == 0) return error.NoStream;
+     var left = b.room - b.engine - own;
+@@ -146,6 +172,21 @@ pub fn plan(l: Layout, b: Budget) error{ NoStream, TooMany }!Plan {
+ 
+ /// Whether `b.cache` fits whole in what `plan` leaves it: the room past the engine and a fixed part and page a stream.
+ pub fn holds(l: Layout, b: Budget) bool {
++    if (b.shared_pool) {
++        const pb = l.pageBytes();
++        const run = l.runPages();
++        const one_win = l.pages(b.window) + run;
++        const own = @max(one_win, 1 + run) * pb;
++        if (b.engine + own > b.room or b.lanes == 0) return false;
++        const extra: u64 = b.lanes - 1;
++        const each = l.fixed_bytes + (1 + run) * pb;
++        const cap_fixed = if (l.fixed_bytes == 0) extra else (b.room - b.engine - own) / l.fixed_bytes;
++        const cap_runs = (b.room - b.engine - (1 + run) * pb) / each;
++        const fit = @min(extra, @min(cap_fixed, cap_runs));
++        const floor = @max(one_win, (1 + fit) * (1 + run)) * pb;
++        const left = b.room - b.engine - fit * l.fixed_bytes;
++        return left -| floor >= b.cache;
++    }
+     const own = ownPages(l, b);
+     if (b.engine + own > b.room or b.lanes == 0) return false;
+     const left = b.room - b.engine - own;
+diff --git a/zig/src/families/flashnext/cuda_kv_lanes.zig b/zig/src/families/flashnext/cuda_kv_lanes.zig
+index 799f7e7..6cf8f5f 100644
+--- a/zig/src/families/flashnext/cuda_kv_lanes.zig
++++ b/zig/src/families/flashnext/cuda_kv_lanes.zig
+@@ -120,7 +120,7 @@ pub const State = struct {
+ };
+ 
+ /// One pool lane: its cache's views (its run's states, its stream's pages), that stream's lease and its run.
+-const Lane = struct { seq: prompt.Seq, lease: kv.Lease = .{}, used: bool = false, run: u32 = 0 };
++const Lane = struct { seq: prompt.Seq, lease: kv.Lease = .{}, used: bool = false, run: u32 = 0, seq_gen: u64 = 0, draft_gen: u64 = 0 };
+ 
+ pub const Pool = struct {
+     gpa: std.mem.Allocator,
+@@ -155,7 +155,11 @@ pub const Pool = struct {
+         var made: usize = 0;
+         errdefer for (p.lanes[0..made]) |*x| x.seq.deinit(gpa);
+         for (p.lanes) |*x| {
+-            x.* = .{ .seq = try p.laneSeq() };
++            x.* = .{
++                .seq = try p.laneSeq(),
++                .seq_gen = @import("cuda_window_graph.zig").nextGen(),
++                .draft_gen = @import("cuda_window_graph.zig").nextGen(),
++            };
+             made += 1;
+         }
+         errdefer cuda.completion.drain(e.driver, e.stream.*, "flashnext: failed pool initialization did not drain");
+@@ -260,8 +264,8 @@ pub const Pool = struct {
+         x.run = run;
+         try p.mapStates(&x.seq);
+         try p.e.clearSeq(&x.seq, cap);
+-        // a new generation each open: every lane's caches share the arena's address, so the graph keys need it
+-        x.seq.gen = @import("cuda_window_graph.zig").nextGen();
++        // stable per-lane gen: pieces(seq) hashes table.ptr and runBase so reopened lanes reuse graphs
++        x.seq.gen = x.seq_gen;
+         x.used = true;
+         return x.seq;
+     }
+@@ -293,7 +297,9 @@ pub const Pool = struct {
+         const x = p.laneOf(seq) orelse return error.UnknownStream;
+         const run_len = p.layout.runPages() * p.layout.pageBytes();
+         if (run_len < seqRunBytes()) return error.FlashNextRunTooShort;
+-        return mtp.Draft.initIn(p.gpa, p.e.driver, cap, h.draft_n, h.rows, &x.seq.paged.?, p.runBase(x) + seqRunBytes(), run_len - seqRunBytes());
++        var d = try mtp.Draft.initIn(p.gpa, p.e.driver, cap, h.draft_n, h.rows, &x.seq.paged.?, p.runBase(x) + seqRunBytes(), run_len - seqRunBytes());
++        d.gen = x.draft_gen;
++        return d;
+     }
+ 
+     fn laneOf(p: *Pool, seq: *const prompt.Seq) ?*Lane {
+@@ -454,6 +460,17 @@ test "every stream on pages at 262,144 x 8: the engine's window is pool pages an
+     try std.testing.expect(before.pages < l.pages(window) and all.pages > before.pages + l.pages(window) / 2);
+ }
+ 
++test "shared pool at 262,144 x 16 fits on a single 96 GB card with 10.5 GiB room" {
++    const window = 262144 + windowRows();
++    const l = layout(262144, 256, .{ .draft_n = 32768, .rows = 0 }, 25 << 20);
++    const room: u64 = (10 << 30) + (512 << 20);
++    const b: kv.Budget = .{ .room = room, .engine = 0, .lanes = 16, .fixed = true, .window = window, .engine_paged = true, .shared_pool = true };
++    const p = try kv.plan(l, b);
++    try std.testing.expectEqual(@as(u32, 16), p.lanes);
++    try std.testing.expect(p.pages >= l.pages(window) + l.runPages());
++    try std.testing.expect(p.pages >= 16 * (1 + l.runPages()));
++}
++
+ test {
+     _ = @import("cuda_kv_init_test.zig");
+     _ = @import("cuda_kv_lifetime_test.zig");
+diff --git a/zig/src/families/flashnext/cuda_lanes.zig b/zig/src/families/flashnext/cuda_lanes.zig
+index 4d5d8e3..bb582fb 100644
+--- a/zig/src/families/flashnext/cuda_lanes.zig
++++ b/zig/src/families/flashnext/cuda_lanes.zig
+@@ -103,6 +103,8 @@ pub fn Namespace(comptime Tri: type) type {
+             layout: ?@import("core").kv_pool.Layout = null,
+             /// TF_FLASHNEXT_KV_PAGES_ALL=1: the engine's own stream takes pages too, a window of them set aside.
+             engine_paged: bool = false,
++            /// TF_FLASHNEXT_KV_PAGES_ALL=1: every stream shares the page pool dynamically.
++            shared_pool: bool = false,
+             /// Kept states in pinned host memory (a discrete card's): --prompt-cache-gib budgets host bytes then.
+             host_snaps: bool = false,
+         };
+diff --git a/zig/src/families/flashnext/cuda_lanes_load.zig b/zig/src/families/flashnext/cuda_lanes_load.zig
+index a993014..1ae801a 100644
+--- a/zig/src/families/flashnext/cuda_lanes_load.zig
++++ b/zig/src/families/flashnext/cuda_lanes_load.zig
+@@ -148,6 +148,7 @@ pub fn open(comptime F: type, gpa: std.mem.Allocator, io: std.Io, ctx: *const cu
+         .layout = own.kv.layout,
+         // on pages the plan pays for the engine's window as pages: its stream is in no contiguous share of the room
+         .engine_paged = own.kv.paged_only,
++        .shared_pool = own.kv.paged_only,
+         .free_streams = @intFromBool(own.kv.paged_only),
+         .vision = own.vision,
+         .backend = own.backend(),
+diff --git a/zig/src/native/cuda_kv_pool.zig b/zig/src/native/cuda_kv_pool.zig
+index 9d8fe6a..7072038 100644
+--- a/zig/src/native/cuda_kv_pool.zig
++++ b/zig/src/native/cuda_kv_pool.zig
+@@ -17,6 +17,11 @@ pub fn enginePaged(loaded: anytype) bool {
+     return if (comptime @hasField(@TypeOf(loaded), "engine_paged")) loaded.engine_paged else false;
+ }
+ 
++/// Whether all streams share the pool dynamically (Flash Next TF_FLASHNEXT_KV_PAGES_ALL=1).
++pub fn sharedPool(loaded: anytype) bool {
++    return if (comptime @hasField(@TypeOf(loaded), "shared_pool")) loaded.shared_pool else false;
++}
++
+ /// What the load ledger hears of an engine's KV: its mode and, when paged, the pool it watches.
+ pub const Watch = struct {
+     mode: ?api.load_ledger.Mode = null, // null: the capacity group stays absent
+@@ -156,16 +161,20 @@ fn cacheWanted(comptime F: type, o: api.Open) u64 {
+ fn fits(comptime F: type, loaded: anytype, o: api.Open, room: u64, window: u64, stream_bytes: u64) bool {
+     const want = cacheWanted(F, o);
+     const rows = budget.windowRows(F);
+-    if (layout(loaded)) |l| return kv_pool.holds(l, .{ .room = room, .engine = 0, .lanes = o.lanes, .fixed = o.lanes_fixed, .cache = want, .snaps = named(o), .window = window + rows, .engine_paged = enginePaged(loaded), .asked = o.prompt_cache_gib != null });
++    if (layout(loaded)) |l| return kv_pool.holds(l, .{ .room = room, .engine = 0, .lanes = o.lanes, .fixed = o.lanes_fixed, .cache = want, .snaps = named(o), .window = window + rows, .engine_paged = enginePaged(loaded), .asked = o.prompt_cache_gib != null, .shared_pool = sharedPool(loaded) });
+     const n = budget.admit(room, stream_bytes, loaded.free_streams, o.lanes, o.lanes_fixed) catch return false;
+     return room -| stream_bytes * (n -| loaded.free_streams) >= want;
+ }
+ 
+ /// Plan streams first, then half their remaining room with a 16 GiB floor, unless the cache was explicit.
+ pub fn budgetOf(comptime F: type, l: kv_pool.Layout, room: u64, o: api.Open, window: u64, host_mode: bool, engine_paged: bool, kept_ppm: u32, slots: ?usize) kv_pool.Budget {
++    return budgetOfShared(F, l, room, o, window, host_mode, engine_paged, false, kept_ppm, slots);
++}
++
++pub fn budgetOfShared(comptime F: type, l: kv_pool.Layout, room: u64, o: api.Open, window: u64, host_mode: bool, engine_paged: bool, shared_pool: bool, kept_ppm: u32, slots: ?usize) kv_pool.Budget {
+     const rows = budget.windowRows(F);
+     const want = if (host_mode) 0 else cacheWanted(F, o);
+-    var out: kv_pool.Budget = .{ .room = room, .engine = 0, .lanes = o.lanes, .fixed = o.lanes_fixed, .cache = want, .snaps = slots orelse named(o), .window = window + rows, .engine_paged = engine_paged, .kept_ppm = if (host_mode) 0 else kept_ppm, .slots_only = slots != null, .asked = o.prompt_cache_gib != null };
++    var out: kv_pool.Budget = .{ .room = room, .engine = 0, .lanes = o.lanes, .fixed = o.lanes_fixed, .cache = want, .snaps = slots orelse named(o), .window = window + rows, .engine_paged = engine_paged, .kept_ppm = if (host_mode) 0 else kept_ppm, .slots_only = slots != null, .asked = o.prompt_cache_gib != null, .shared_pool = shared_pool };
+     if (out.asked or host_mode or comptime keepsNoPrompts(F)) return out;
+     var probe = out;
+     probe.cache = std.math.maxInt(u64);
+@@ -180,8 +189,12 @@ pub fn budgetOf(comptime F: type, l: kv_pool.Layout, room: u64, o: api.Open, win
+ 
+ /// The pool beside the engine's own sequence (in `model`: a window, or on pages its fixed part); null: see `problem`.
+ pub fn plan(comptime F: type, a: Allocator, l: kv_pool.Layout, room: u64, o: api.Open, window: u64, problem: *[]const u8, host_mode: bool, engine_paged: bool, kept_ppm: u32, slots: ?usize) !?Plan {
++    return planShared(F, a, l, room, o, window, problem, host_mode, engine_paged, false, kept_ppm, slots);
++}
++
++pub fn planShared(comptime F: type, a: Allocator, l: kv_pool.Layout, room: u64, o: api.Open, window: u64, problem: *[]const u8, host_mode: bool, engine_paged: bool, shared_pool: bool, kept_ppm: u32, slots: ?usize) !?Plan {
+     const rows = budget.windowRows(F);
+-    return kv_pool.plan(l, budgetOf(F, l, room, o, window, host_mode, engine_paged, kept_ppm, slots)) catch |e| {
++    return kv_pool.plan(l, budgetOfShared(F, l, room, o, window, host_mode, engine_paged, shared_pool, kept_ppm, slots)) catch |e| {
+         problem.* = switch (e) {
+             error.NoStream => if (engine_paged) try std.fmt.allocPrint(a, "the CUDA memory budget fits no stream beside the model: one at a {d}-token window takes {d:.2} GiB of KV pages, and the budget leaves {d:.2} GiB", .{ window, toGib(l.pages(window + rows) * l.pageBytes()), toGib(room) }) else "the CUDA memory budget fits no stream beside the model",
+             error.TooMany => try std.fmt.allocPrint(a, "--parallel {d} needs {d:.2} GiB for its other streams' fixed parts, state runs and a page each, and the CUDA memory budget leaves {d:.2} GiB: serve fewer, or free device memory", .{ o.lanes, toGib((o.lanes - 1) * (l.fixed_bytes + (1 + l.runPages()) * l.pageBytes())), toGib(room) }),
+diff --git a/zig/src/native/cuda_streams.zig b/zig/src/native/cuda_streams.zig
+index ef733ad..124e1fe 100644
+--- a/zig/src/native/cuda_streams.zig
++++ b/zig/src/native/cuda_streams.zig
+@@ -72,8 +72,8 @@ pub fn count(comptime F: type, a: Allocator, loaded: anytype, o: api.Open, b: Bu
+         const paged = if (host > 0)
+             try @import("cuda_kv_host.zig").plan(a, l, wrapped.room, o, host, problem) orelse return null
+         else
+-            try kv_pages.plan(F, a, l, wrapped.room, o, @intCast(b.window), problem, b.host_cache, kv_pages.enginePaged(loaded), keptPpm(F, b.share), slots) orelse return null;
+-        const planned = kv_pages.budgetOf(F, l, wrapped.room, o, @intCast(b.window), b.host_cache, kv_pages.enginePaged(loaded), keptPpm(F, b.share), slots);
++            try kv_pages.planShared(F, a, l, wrapped.room, o, @intCast(b.window), problem, b.host_cache, kv_pages.enginePaged(loaded), kv_pages.sharedPool(loaded), keptPpm(F, b.share), slots) orelse return null;
++        const planned = kv_pages.budgetOfShared(F, l, wrapped.room, o, @intCast(b.window), b.host_cache, kv_pages.enginePaged(loaded), kv_pages.sharedPool(loaded), keptPpm(F, b.share), slots);
+         return .{ .streams = paged.lanes, .paged = paged, .layout = l, .slots = slots, .planned = if (slots != null) planned else null, .extra_device = if (host > 0) try @import("cuda_kv_host.zig").deviceBytes(l) else 0 };
+     }
+     // --parallel caps the streams; each request reserves its own bytes (a family that allocates per request)
+diff --git a/zig/src/vision/qwen_cuda.zig b/zig/src/vision/qwen_cuda.zig
+index d3d81b0..76cad60 100644
+--- a/zig/src/vision/qwen_cuda.zig
++++ b/zig/src/vision/qwen_cuda.zig
+@@ -222,14 +222,14 @@ pub const Tower = struct {
+         errdefer t.mod.unload();
+         inline for (@typeInfo(Fns).@"struct".field_names) |name| @field(t.f, name) = try t.mod.function(if (comptime std.mem.eql(u8, name, "attention")) "tf_qv_attention72" else "tf_qv_" ++ name);
+         if (c.headDim() == 64) t.f.attention = try t.mod.function("tf_qv_attention64");
+-        t.arena = try DeviceBuffer.alloc(d, weightBytes(c) + scratchBytes(c, max_patches));
++        t.arena = try DeviceBuffer.alloc(d, weightBytes(c));
+         errdefer t.arena.free();
+         try t.arena.fill8(0, null); // touched once now: the driver commits memory on first touch, slowly
+         try weights.load(gpa, io, dir, c, t);
+         var inv: [72 / 4]f32 = undefined;
+         invFreq(inv[0 .. c.headDim() / 4], c.headDim());
+         t.inv = try t.put(std.mem.sliceAsBytes(inv[0 .. c.headDim() / 4]));
+-        t.scratch = try t.take(scratchBytes(c, max_patches));
++        t.scratch = 0;
+         return t;
+     }
+ 
+@@ -323,8 +323,11 @@ pub const Tower = struct {
+             positions(g, hw[at * 2 ..][0 .. len * 2], idx[at * 4 ..][0 .. len * 4], wts[at * 4 ..][0 .. len * 4]);
+             at += len;
+         }
+-        var cur: u64 = t.scratch;
+-        const end = t.scratch + scratchBytes(c, max_patches);
++        const scratch_len = scratchBytes(c, n);
++        var scratch_buf = try DeviceBuffer.alloc(t.d, scratch_len);
++        defer scratch_buf.free();
++        var cur: u64 = scratch_buf.ptr;
++        const end = scratch_buf.ptr + scratch_len;
+         const take_ = struct {
+             fn f(p: *u64, len: usize) u64 {
+                 const r = p.*;
+@@ -348,7 +351,7 @@ pub const Tower = struct {
+         const ws_len = end - cur;
+         var mm: Matmuls = .{ .lib = &t.lib };
+         defer mm.deinit();
+-        // runs before the defers above: the GPU may still read px16, hw, idx and wts or run a plan
++        // runs before the defers above: the GPU may still read px16, hw, idx, wts and scratch_buf or run a plan
+         errdefer @import("qwen_completion.zig").drain(t.d, t.s);
+         try t.upload(d_px, std.mem.sliceAsBytes(px16));
+         try t.upload(d_hw, std.mem.sliceAsBytes(hw));
+-- 
+2.43.0
+

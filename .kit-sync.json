@@ -1,6 +1,6 @@
 {
-  "kit_rev": "3d1c3e91e3ff0341815bfb99a375eeb39df1dd9e",
-  "kit_version": "0.2.22",
+  "kit_rev": "f56c999de19ad1bb10beb5d0be30b40f4e687a30",
+  "kit_version": "0.2.23",
   "files": [
     "CONTRIBUTING.md",
     "Makefile",
@@ -39,6 +39,7 @@
     "kit/recipe_kit/profiles.py",
     "kit/recipe_kit/publish.py",
     "kit/recipe_kit/record.py",
+    "kit/recipe_kit/regression.py",
     "kit/recipe_kit/results.py",
     "kit/recipe_kit/revision.py",
     "kit/recipe_kit/roofline.py",
@@ -160,6 +161,7 @@
     "tests/test_hardware_multicard.py",
     "tests/test_interfaces.py",
     "tests/test_new.py",
+    "tests/test_no_regression.py",
     "tests/test_nvme_long_context.py",
     "tests/test_profiles_v2.py",
     "tests/test_publish.py",

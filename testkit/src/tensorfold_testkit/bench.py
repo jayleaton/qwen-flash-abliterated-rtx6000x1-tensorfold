@@ -110,28 +110,32 @@ def measure(
     for size in sizes:
         if size not in cold:
             raise BenchError(f"cold.{size}: the hashes table names no prompt of {size} token ids")
-        runs.append(
-            (
-                f"cold-{size}",
-                [
-                    "bench_cache.py",
-                    url,
-                    model,
-                    "--tokens",
-                    "16",
-                    "--repeats",
-                    str(COLD_REPEATS),
-                    "--streams",
-                    "1",
-                    "--require-cold",
-                    "--prompt-file",
-                    str(salted(cold[size], f"{salt}/{size}", out) if salt else cold[size]),
-                    "--output",
-                    str(out / f"cold-{size}.json"),
-                ],
-                900,
+        count = COLD_REPEATS if salt else 1
+        for k in range(count):
+            tag = f"{size}-{k}" if salt else size
+            prompt_file = salted(cold[size], f"{salt}/{size}/{k}", out, f"salted-{k}") if salt else cold[size]
+            runs.append(
+                (
+                    f"cold-{tag}",
+                    [
+                        "bench_cache.py",
+                        url,
+                        model,
+                        "--tokens",
+                        "16",
+                        "--repeats",
+                        "1",
+                        "--streams",
+                        "1",
+                        "--require-cold",
+                        "--prompt-file",
+                        str(prompt_file),
+                        "--output",
+                        str(out / f"cold-{tag}.json"),
+                    ],
+                    900,
+                )
             )
-        )
     if levels:
         runs.append(
             (
@@ -197,10 +201,15 @@ def read(cell: Path, cells: list[str], arm: str = "") -> Sample:
             sample.unequal += (c.get(check) or {}).get("unequal", 0) + (c.get(check) or {}).get("failed", 0)
         if sha := _first_sha(c.get("reps")):
             sample.hashes[key] = sha
-    for path in cell.glob("cold-*.json"):
-        rows = [r for r in (_load(path) or {}).get("rows") or [] if r.get("ttft_s") and not r.get("cached_tokens")]
-        size = path.stem.split("-", 1)[1]
-        if rows:  # the median cold sample: the first after a boot also pays for pages a pool allocates as needed
+    cold_by_size: dict[str, list[dict]] = {}
+    for path in sorted(cell.glob("cold-*.json")):
+        rest = path.stem.split("-", 1)[1]
+        size, multi = (rest.split("-", 1)[0], True) if "-" in rest else (rest, False)
+        all_rows = [r for r in (_load(path) or {}).get("rows") or [] if r.get("ttft_s") and not r.get("cached_tokens")]
+        picked = [r for r in all_rows if r.get("phase") == "first"][:1] if multi else all_rows
+        cold_by_size.setdefault(size, []).extend(picked or all_rows[:1])
+    for size, rows in cold_by_size.items():
+        if rows:  # median over genuinely cold first-sight samples (each salted cold)
             tps = sorted(r["prompt_tokens"] / r["ttft_s"] for r in rows)
             sample.metrics[f"cold.{size}"] = round(tps[len(tps) // 2])  # whole tok/s
             sample.hashes[f"cold.{size}"] = rows[0].get("token_sha256") or rows[0].get("token_sha") or ""

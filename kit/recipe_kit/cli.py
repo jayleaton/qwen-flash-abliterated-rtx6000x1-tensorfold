@@ -24,6 +24,7 @@ from . import (
     profiles,
     publish,
     record,
+    regression,
     results,
     revision,
     roofline,
@@ -152,6 +153,7 @@ def parser() -> argparse.ArgumentParser:
     ab.add_argument("--out", type=Path, help="where the cells go (default: bench-<a>-<b>-<time> here)")
     ab.add_argument("--receipt", type=Path, help="the receipt (default: receipt.json in --out)")
     ab.add_argument("--nsys", type=Path, help="nsys kernel-family breakdown (JSON or Markdown) for %% of roof")
+    regression.add_bench_args(ab)
     ab.add_argument("--mock", action="store_true", help="every arm on the stand-in server: the whole flow, no GPU")
     ab.add_argument("--mock-gain", type=float, default=1.0, help="with --mock: pace B this many times faster")
 
@@ -397,7 +399,6 @@ def gate_argv(args: argparse.Namespace) -> list[str]:
 
 def bench_arms(args: argparse.Namespace) -> int:
     from tensorfold_testkit import bench as abba
-    from tensorfold_testkit import receipt
 
     recipe = _recipe(args)
     plan, table = profiles.load(recipe), recipe.data.get("bench", {})
@@ -444,13 +445,8 @@ def bench_arms(args: argparse.Namespace) -> int:
         options,
     )
     print(abba.table(result["verdict"]))
-    a_arm = result["arms"].get(args.a, {})
-    head = bench.head(recipe, args.kit, spec, hw, tp=a_arm.get("tp", 1), pp=a_arm.get("pp", 1), mock=args.mock)
-    roof = roofline.evaluate_bench(result, hw, recipe.model_exacts, args.nsys)
-    body = {"mock": args.mock, **result, **({"roofline": roof} if roof else {})}
-    path = receipt.write(args.receipt or out / "receipt.json", "bench", head, body)
-    print(f"receipt: {path}", file=sys.stderr)
-    return 1 if result["verdict"]["verdict"] in ("tokens differ", "unmeasured", "void") else 0
+    reg = regression.finish_bench(recipe, spec, hw, args, options, out, result)
+    return 1 if result["verdict"]["verdict"] in ("tokens differ", "unmeasured", "void") or not reg["passed"] else 0
 
 
 def soak_target(args: argparse.Namespace) -> int:
@@ -487,7 +483,16 @@ def soak_target(args: argparse.Namespace) -> int:
     for line in testkit_soak.lines(verdict):
         print("  " + line)
     arm_info = result.get("arm", {})
-    head = bench.head(recipe, args.kit, spec, hw, tp=arm_info.get("tp", 1), pp=arm_info.get("pp", 1), mock=args.mock)
+    head = bench.head(
+        recipe,
+        args.kit,
+        spec,
+        hw,
+        tp=arm_info.get("tp", 1),
+        pp=arm_info.get("pp", 1),
+        mock=args.mock,
+        gpus=options["gpus"],
+    )
     path = receipt.write(args.receipt or out / "receipt.json", "soak", head, {"mock": args.mock, **result})
     print(f"receipt: {path}", file=sys.stderr)
     return 0 if verdict["verdict"] == "STABLE" else 1

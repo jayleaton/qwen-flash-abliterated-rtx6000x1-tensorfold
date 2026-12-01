@@ -27,7 +27,7 @@ unless `--kit-dev` is passed, and the output is then stamped `dev:`.
 | `recipe check [DIR]` | rules C1 to C9 over modes, switches, profiles and arms; C8 against each engine's names that `recipe fetch` recorded, or `--tree DIR` |
 | `recipe serve TARGET ENGINE_DIR MODEL` | check, capabilities check, then start every rank of a profile or arm; `--dry-run` prints them |
 | `recipe gate [TARGET]` | the served gates against `--url` (default the recipe's port on this host): conformance with every plant, token hashes, nondeterminism, canary, MMLU, grounded answers and tool chains; `--quick` runs greedy hashes only, `--skip`/`--only` choose gates, `--mock` runs them against the stand-in |
-| `recipe bench A B ENGINE_DIR MODEL` | ABBA two profiles or arms on this host inside a control arm, below; `--quick` runs one A B pass, `--mock` runs every arm on the stand-in |
+| `recipe bench A B ENGINE_DIR MODEL` | ABBA two profiles or arms on this host inside a control arm, below, and `no_regression` against the base branch's receipt for the same hardware key; `--quick` runs one A B pass, `--mock` runs every arm on the stand-in |
 | `recipe soak TARGET ENGINE_DIR MODEL` | mixed traffic with cancels on one fresh server for `[soak] minutes`, at the hardware profile's floors, below; `--mock` soaks the stand-in |
 | `recipe kit DEST ENGINE_DIR` | bundle the recipe's files, the built engine, the pinned tree's tools and this kit with `MANIFEST.txt` and `SHA256SUMS`, plus a `.tar.gz`; `--verify BUNDLE` checks one |
 | `recipe env FILE...` | print `export` lines for KEY=VALUE files; a variable already set wins |

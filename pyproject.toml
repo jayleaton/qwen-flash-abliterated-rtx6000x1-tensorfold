@@ -1,6 +1,6 @@
 [project]
 name = "tensorfold-recipe-kit"
-version = "0.2.22"
+version = "0.2.23"
 description = "The recipe command: prepare a TensorFold engine from a recipe.toml"
 requires-python = ">=3.11"
 license = "Apache-2.0"

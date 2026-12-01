@@ -16,13 +16,19 @@ OLD_TP1_ARGS = ["--context", "16384", "--parallel", "16"]
 # default's env on one card: every gated lever, host-kept prompt states, 8K solo passes and one shared page pool.
 LEVERS = ["GDN_SPLIT", "ATTN_LANES", "ROLL_BATCH", "ROUTE_FUSED", "READOUT_DECODE", "HC_SLOT16", "GDN_WY", "QSA_TC"]
 LEVERS += ["DENSE_TMA", "ATTN_SPLITKV", "MOE_FP4", "KV_PAGES_ALL"]
+LEVERS += ["WINDOW_GRAPH_PARITY", "GRAPH_TAIL", "GATHER_EARLY", "TABLE_WARM"]
 DEFAULT_ENV = {f"TF_FLASHNEXT_{name}": "1" for name in LEVERS}
-DEFAULT_ENV |= {"TF_FLASHNEXT_KEPT": "host", "TF_FLASHNEXT_CHUNK_SOLO": "8192", "TF_FLASHNEXT_KV_PAGES": "256"}
+DEFAULT_ENV |= {
+    "TF_FLASHNEXT_KEPT": "host",
+    "TF_FLASHNEXT_CHUNK_SOLO": "8192",
+    "TF_FLASHNEXT_KV_PAGES": "256",
+    "TF_QMMF_HALF_BN": "1",
+}
 
 
 def default_args(ram_gib: int) -> list[str]:
     """default's serve flags on one card whose RAM prompt cache is RAM_GIB."""
-    window = ["--context", "262144", "--parallel", "8", "--prompt-cache-disk", "prompt-cache"]
+    window = ["--context", "262144", "--parallel", "16", "--prompt-cache-disk", "prompt-cache"]
     disk = ["--spill-gib", "128", "--learn-gib", "128", "--learn-min-free-gib", "32", "--learn-daily-gib", "512"]
     return [*window, "--prompt-cache-gib", str(ram_gib), *disk, "--precision", "checkpoint", "--vision"]
 
