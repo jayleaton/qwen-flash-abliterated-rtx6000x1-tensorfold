@@ -1,0 +1,32 @@
+{
+ "schema": 1,
+ "kind": "roofline",
+ "testkit": "0.5.11",
+ "kit": "recipe-kit-0.2.21",
+ "dev": false,
+ "recipe": "rtx6000x1",
+ "hardware": "rtx6000x1",
+ "machine": {
+  "gpu_sku": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
+  "gpu_count": 1,
+  "power_cap_w": 600.0,
+  "card_topology": "single",
+  "tp": 1,
+  "pp": 1,
+  "arch": "x86_64"
+ },
+ "written": "2026-12-01T12:24:07Z",
+ "mock": false,
+ "ceilings": {
+  "bf16_tflops": 396.0,
+  "dram_gbps": 1522.3,
+  "l2_gbps": 31104.9
+ },
+ "probe": {
+  "backend": "cuda",
+  "device": 0,
+  "gpu_sku": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
+  "sm": 120,
+  "l2_mib": 128.0
+ }
+}

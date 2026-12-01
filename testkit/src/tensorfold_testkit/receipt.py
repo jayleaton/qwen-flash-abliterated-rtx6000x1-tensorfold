@@ -82,6 +82,15 @@ def redact(text: str) -> str:
     return text
 
 
+def scrubbed(value):
+    """value with each string that names a path, address or account replaced whole (an --nvme-path in an arm's args)."""
+    if isinstance(value, dict):
+        return {k: scrubbed(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [scrubbed(v) for v in value]
+    return "<redacted>" if isinstance(value, str) and private(value) else value
+
+
 def private(value, where: str = "") -> list[tuple[str, str]]:
     """Each string in the receipt that names a path, an address or an account, with where it is."""
     if isinstance(value, dict):

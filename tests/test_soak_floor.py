@@ -4,7 +4,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from recipe_kit.soak import _scrubbed, reserve_floor
+from recipe_kit.soak import reserve_floor
+from tensorfold_testkit.receipt import scrubbed as _scrubbed
 from tensorfold_testkit.soak import Floors
 
 BOOT = "[tensorfold] CUDA device 0: model 80.67 GiB; 8 streams at once, of 10.2 GiB left after a {} GiB reserve\n"

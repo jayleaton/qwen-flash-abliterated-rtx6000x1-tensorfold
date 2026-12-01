@@ -21,15 +21,6 @@ ENGINE_ERRORS = re.compile(r"out of memory|CUDA_ERROR|panic|error:", re.IGNORECA
 RESERVE = re.compile(r"left after an? ([0-9.]+) GiB reserve")
 
 
-def _scrubbed(value):
-    """The arm's settings with each host path (an --nvme-path, say) redacted, so the receipt can be published."""
-    if isinstance(value, dict):
-        return {k: _scrubbed(v) for k, v in value.items()}
-    if isinstance(value, list):
-        return [_scrubbed(v) for v in value]
-    return "<redacted>" if isinstance(value, str) and receipt.private(value) else value
-
-
 def reserve_floor(floors: testkit.Floors, unified: bool, logs: Path) -> testkit.Floors:
     """On a discrete card the engine fills its pool on demand down to the reserve it booted with, so free memory under
     the hardware floor but at or over that reserve is the pool, not a leak: the floor is the lower of the two."""
@@ -122,7 +113,7 @@ def run(
     floors = reserve_floor(floors, hw.unified, logs)
     verdict = testkit.verdict(record, floors, hashes.bench_expected(table, target, rendered.tp, rendered.pp))
     return {
-        "arm": {**_scrubbed(spec.settings), "binary": binary_hashes(spec.binary)},
+        "arm": {**receipt.scrubbed(spec.settings), "binary": binary_hashes(spec.binary)},
         "limits": {**asdict(floors), "unified": hw.unified},
         "cache": cache,
         "boot_s": boot_s,

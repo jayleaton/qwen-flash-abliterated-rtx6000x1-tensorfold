@@ -26,8 +26,10 @@ import time
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
+from . import receipt
 from .server import Server, ServerError, ServerSpec, binary_hashes, drop_page_cache
 
+COLD_REPEATS = 5  # cold samples a cell, each salted cold; the cell reports their median
 CELL = re.compile(r"decode\.(code|chat)\.x([1-9][0-9]*)|cold\.([1-9][0-9]*)")
 OPENAI = {"fibonacci-raw": "code", "gpu-chat-no-think": "chat"}
 TOKENS = 256
@@ -118,7 +120,7 @@ def measure(
                     "--tokens",
                     "16",
                     "--repeats",
-                    "1",
+                    str(COLD_REPEATS),
                     "--streams",
                     "1",
                     "--require-cold",
@@ -196,10 +198,11 @@ def read(cell: Path, cells: list[str], arm: str = "") -> Sample:
         if sha := _first_sha(c.get("reps")):
             sample.hashes[key] = sha
     for path in cell.glob("cold-*.json"):
-        rows = (_load(path) or {}).get("rows") or [{}]
+        rows = [r for r in (_load(path) or {}).get("rows") or [] if r.get("ttft_s") and not r.get("cached_tokens")]
         size = path.stem.split("-", 1)[1]
-        if rows[0].get("ttft_s"):
-            sample.metrics[f"cold.{size}"] = round(rows[0]["prompt_tokens"] / rows[0]["ttft_s"])  # whole tok/s
+        if rows:  # the median cold sample: the first after a boot also pays for pages a pool allocates as needed
+            tps = sorted(r["prompt_tokens"] / r["ttft_s"] for r in rows)
+            sample.metrics[f"cold.{size}"] = round(tps[len(tps) // 2])  # whole tok/s
             sample.hashes[f"cold.{size}"] = rows[0].get("token_sha256") or rows[0].get("token_sha") or ""
     for path in cell.glob("parity-*.json"):
         if (_load(path) or {}).get("qualified") is not True:
@@ -275,7 +278,7 @@ def abba(
         samples.append(sample)
     verdict = decide(samples, a, b, bar, control, expected, quick=rounds == 1)
     return {
-        "arms": {n: {**arms[n].settings, "binary": binaries[n]} for n in binaries},
+        "arms": {n: {**receipt.scrubbed(arms[n].settings), "binary": binaries[n]} for n in binaries},
         "order": [s.arm for s in samples],
         "cells": cells,
         "bar": bar,

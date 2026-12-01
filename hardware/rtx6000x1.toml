@@ -38,3 +38,10 @@ limit_w = 600
 
 [bench]
 note = "numbers from one host do not predict another host's: publish same-host ABBA only"
+
+[roofline]
+source = "measured"
+receipt = "hardware/receipts/rtx6000x1-roofline.json"
+bf16_tflops = 396.0
+dram_gbps = 1522.3
+l2_gbps = 31104.9
