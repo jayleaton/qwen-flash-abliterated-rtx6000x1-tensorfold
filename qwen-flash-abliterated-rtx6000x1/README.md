@@ -499,6 +499,12 @@ eval as main (`moe-fp4` MMLU 83.5, HumanEval 82.5; `fast` 85.5, 82.5); a 30-minu
 requests, none failed). A GB10 gains +2.0% cold 8K and +2.1% 32K, tokens unchanged: its longer pass hides most of the
 gather. About 43 ms remain at layer 1: the gather's reads miss the page cache and its sort is serial.
 
+## One shard a rank
+
+`patches/tpx` cuts one shard a rank at load (heads, value heads, experts, the shared expert, vocabulary columns) for any
+`--tp`; on one GPU it is the whole model, every launch unchanged, and the load code it changes links after `.text` so
+decode code keeps the base build's addresses ([docs/PERFORMANCE.md](docs/PERFORMANCE.md#one-shard-a-rank)).
+
 ## The `moe-fp4` profile
 
 `TF_FLASHNEXT_MOE_FP4` (`patches/moe-fp4`) replaces the `--precision checkpoint` prompt routed experts with SM120/SM121

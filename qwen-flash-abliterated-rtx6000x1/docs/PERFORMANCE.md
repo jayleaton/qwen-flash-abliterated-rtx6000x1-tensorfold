@@ -39,3 +39,25 @@ Two RTX PRO 6000 Blackwell Workstation Edition cards, 600 W, SM clock up to 3,09
 2,830 MHz at about 418 W, no throttling), driver 595.112.07, AMD EPYC 9575F, Linux 6.8 in a container.
 Memory 1.46 TB/s achieved; host to device 57 GB/s; dense BF16 557 / FP8 1,100 TFLOPS. Same-host ABBA only:
 numbers from one host do not predict another's.
+
+## One shard a rank
+
+`patches/tpx` is the first step toward any `--tp`: the engine cuts one shard a rank at load (its attention query and
+KV heads, its DeltaNet value heads and the key head each reads, its routed experts, whether it adds a layer's shared
+expert, and its head's vocabulary columns), and every family's load and launches read it. On one GPU the shard is the
+whole model, so every launch and its arguments are what they were; two ranks keep their cuts, which the host tests
+show are the shard's ranges, and three ranks are partitioned (KV heads {0}, {0,1} and {1}; 16 value heads each with
+key heads 5 and 10 on two ranks; 171, 171 and 170 experts; 82,816 vocabulary columns each) but not yet served.
+
+The series changes no decode code, but its load code changed size and moved the decode code linked after it: with the
+same 714,150 kernels, grids and GPU time (nsys), `moe-fp4` decoded at x0.997 on one base and x0.989 on the next. So
+the load functions it changes (`initRank`, `loadLayerAtRank`, `loadOwn`, the MTP `Head.init`) and the whole-model
+shard link into `tf_load`, a section after `.fini`; each leaves its base footprint of int3 in `.text`, and `tf_load` is
+padded to whole pages (`cuda_load_place.zig`). Against the base build, `.text` has the same address, size and
+instructions, every function its base address, and `.plt` and the data move by 0x21000, whole pages. A hold is the base
+function's distance to the next one; after a rebase a build with marker holds measures them again.
+
+Measured on one RTX PRO 6000 (GPU 1) against the build without it, 16 single-stream prompts at 256 tokens, best rep
+a prompt: `fast` x1.002 (95% 1.001-1.003); `moe-fp4` x0.998 (95% 0.998-0.999) in one A B B A and x1.005 (95%
+1.004-1.006, 0/16 prompts lower) in the next. That first run's two A arms differed by 0.9%, so both moe-fp4 results are
+within run drift. `default`, `moe-fp4` and `fast` keep their 12/12 hashes and pass nondeterminism.

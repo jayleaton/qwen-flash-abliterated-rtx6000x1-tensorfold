@@ -1,0 +1,648 @@
+From 9e22e4dfc714fbd3d57d7ac9ba4b830ea9d232ba Mon Sep 17 00:00:00 2001
+From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
+Date: Tue, 1 Dec 2026 07:50:21 +0700
+Subject: [PATCH 1/2] flashnext: cuda: one Shard a rank, cut once at load, read
+ by every family
+
+A Shard says what a rank computes of the model: its attention query and KV heads, its DeltaNet value heads with
+the key head each reads, its whole routed experts, whether it adds a layer's shared expert, and its head's
+vocabulary columns. The engine cuts it once from rank and world; the layer loader takes it in place of the two
+numbers, so the heads every attention and DeltaNet launch takes, the routed experts' first and count, and the
+head's rows come from it. At world 1 every range is the whole model, so the launches and their arguments are
+today's. World 2 keeps its own cuts, which the host tests show are the shard's ranges; three ranks are only
+partitioned, and the loaders refuse them.
+
+The whole layer's loads keep their comptime widths (whole heads take no cut), and the checkpoint-math experts, one
+rank's by construction, keep the comptime count. The load code the series still changes (initRank, loadLayerAtRank,
+loadOwn, the MTP Head.init and the whole-model shard) links into tf_load, a section after .fini; each moved function
+holds its base footprint of int3 in .text and tf_load is padded to whole pages (cuda_load_place.zig). Every other
+function keeps base's address and bytes, .plt and the data keep their page offsets: moved decode code had cost
+moe-fp4 0.3% and, on the next base, 1.1%, with the same kernels and work.
+---
+ .../families/flashnext/cuda_dense_split.zig   |  20 +-
+ zig/src/families/flashnext/cuda_head.zig      |  25 +-
+ zig/src/families/flashnext/cuda_launch.zig    |   1 +
+ .../families/flashnext/cuda_load_place.zig    |  24 ++
+ .../families/flashnext/cuda_mixed_experts.zig |  12 +-
+ .../flashnext/cuda_modelopt_experts.zig       |  20 +-
+ zig/src/families/flashnext/cuda_mtp.zig       |   4 +-
+ zig/src/families/flashnext/cuda_prompt.zig    |  11 +-
+ .../families/flashnext/cuda_prompt_load.zig   |  24 +-
+ zig/src/families/flashnext/cuda_shard.zig     | 217 ++++++++++++++++++
+ 10 files changed, 322 insertions(+), 36 deletions(-)
+ create mode 100644 zig/src/families/flashnext/cuda_load_place.zig
+ create mode 100644 zig/src/families/flashnext/cuda_shard.zig
+
+diff --git a/zig/src/families/flashnext/cuda_dense_split.zig b/zig/src/families/flashnext/cuda_dense_split.zig
+index 3c4a2758..7ef0c9a7 100644
+--- a/zig/src/families/flashnext/cuda_dense_split.zig
++++ b/zig/src/families/flashnext/cuda_dense_split.zig
+@@ -9,6 +9,7 @@ const Axis = @import("cuda_projection_load.zig").Axis;
+ const Cut = @import("cuda_modelopt_experts.zig").Cut;
+ const Heads = @import("cuda_heads.zig").Heads;
+ const heads_cut = @import("heads_cut.zig");
++const Shard = @import("cuda_shard.zig").Shard;
+ const Entry = safetensors.Entry;
+ 
+ comptime {
+@@ -39,9 +40,11 @@ pub fn applies(store: anytype, world: usize) !bool {
+     return true;
+ }
+ 
+-/// The heads a rank computes of every model layer: half of each under the split, else the whole layer.
+-pub fn heads(store: anytype, world: usize) !Heads {
+-    return if (try applies(store, world)) .half else .full;
++/// The heads a rank computes of every model layer: its shard's (whole at world 1, half under the split), else all.
++pub fn heads(store: anytype, shard: Shard) !Heads {
++    if (shard.world != 1 and !try applies(store, shard.world)) return .full;
++    if (!shard.kernelHeads(.flash)) return error.UnevenHeadSplit;
++    return shard.heads();
+ }
+ 
+ pub fn appliesDir(gpa: std.mem.Allocator, io: std.Io, dir: []const u8, world: usize) !bool {
+@@ -150,13 +153,14 @@ test "every model layer's heads: whole at one rank (the MTP head's too), half ea
+     defer _ = env.unsetenv("TF_FLASHNEXT_SPLIT_DENSE");
+     _ = env.unsetenv("TF_FLASHNEXT_SPLIT_DENSE");
+     const bf16: Fake = .{ .dtypes = .{ .bf16, .bf16 } };
++    const two = try Shard.init(2, 1, .flash);
+     // the MTP head's layer loads at world 1 (cuda_prompt_load.zig loadLayerAt), so its heads are the whole layer's
+-    try std.testing.expect((try heads(&bf16, 1)).eql(.full));
+-    try std.testing.expect((try heads(&bf16, 2)).eql(.half));
+-    try std.testing.expect((try heads(&Fake{ .dtypes = .{ .f8_e4m3, .f8_e4m3 } }, 2)).eql(.full));
++    try std.testing.expect((try heads(&bf16, Shard.one)).eql(.full));
++    try std.testing.expect((try heads(&bf16, two)).eql(.half));
++    try std.testing.expect((try heads(&Fake{ .dtypes = .{ .f8_e4m3, .f8_e4m3 } }, two)).eql(.full));
+     _ = env.setenv("TF_FLASHNEXT_SPLIT_DENSE", "0", 1);
+-    try std.testing.expect((try heads(&bf16, 2)).eql(.full));
+-    try std.testing.expect((try heads(&bf16, 1)).eql(.full));
++    try std.testing.expect((try heads(&bf16, two)).eql(.full));
++    try std.testing.expect((try heads(&bf16, Shard.one)).eql(.full));
+ }
+ 
+ test "the head split's per-rank bytes: stitched parts as packed once, half the conv channels, half the gate values" {
+diff --git a/zig/src/families/flashnext/cuda_head.zig b/zig/src/families/flashnext/cuda_head.zig
+index 7529c152..08e7b725 100644
+--- a/zig/src/families/flashnext/cuda_head.zig
++++ b/zig/src/families/flashnext/cuda_head.zig
+@@ -1,6 +1,8 @@
+ //! Optional vocabulary-column partitioning: each rank retains the checkpoint bits for its own output rows.
+ const std = @import("std");
+ const Tensor = @import("core").safetensors.Tensor;
++const Range = @import("cuda_shard.zig").Range;
++const vocabCut = @import("cuda_shard.zig").vocabCut;
+ 
+ /// TF_FLASHNEXT_SHARD_HEAD: unset, blank or 0 keeps the whole output head on each rank, 1 keeps only its half.
+ pub fn setting(value: ?[]const u8) !bool {
+@@ -11,14 +13,16 @@ pub fn enabled() !bool {
+     return setting(@import("sys").getenv("TF_FLASHNEXT_SHARD_HEAD"));
+ }
+ 
+-pub fn shard(t: Tensor, world: usize, rank: usize) !Tensor {
+-    if (world != 2 or rank >= world or t.rank != 2 or t.dtype != .bf16 or t.dim(0) == 0 or t.dim(0) % 256 != 0)
++/// The head rows of a shard's vocabulary columns `cols`; the two-rank gather takes two equal halves only.
++pub fn shard(t: Tensor, world: usize, cols: Range) !Tensor {
++    if (world != 2 or t.rank != 2 or t.dtype != .bf16 or t.dim(0) == 0 or t.dim(0) % 256 != 0 or cols.to > t.dim(0) or cols.len() * world != t.dim(0))
+         return error.BadHeadSharding;
+     const bytes = try std.math.mul(usize, try std.math.mul(usize, t.dim(0), t.dim(1)), 2);
+     if (t.bytes.len != bytes) return error.UnexpectedTensor;
++    const row = t.dim(1) * 2;
+     var out = t;
+-    out.shape[0] /= world;
+-    out.bytes = t.bytes[rank * (bytes / world) ..][0 .. bytes / world];
++    out.shape[0] = cols.len();
++    out.bytes = t.bytes[cols.from * row ..][0 .. cols.len() * row];
+     return out;
+ }
+ 
+@@ -26,19 +30,20 @@ test "head partitions preserve every BF16 byte in global vocabulary order" {
+     var bytes: [256 * 64 * 2]u8 = undefined;
+     for (&bytes, 0..) |*v, i| v.* = @truncate(i * 17 + i / 251);
+     const t: Tensor = .{ .dtype = .bf16, .rank = 2, .shape = .{ 256, 64, 0, 0, 0 }, .bytes = &bytes };
+-    const a = try shard(t, 2, 0);
+-    const b = try shard(t, 2, 1);
++    const a = try shard(t, 2, vocabCut(256, 2, 0));
++    const b = try shard(t, 2, vocabCut(256, 2, 1));
+     try std.testing.expectEqual(@as(usize, 128), a.dim(0));
+     try std.testing.expectEqualSlices(u8, bytes[0 .. bytes.len / 2], a.bytes);
+     try std.testing.expectEqualSlices(u8, bytes[bytes.len / 2 ..], b.bytes);
+-    try std.testing.expectError(error.BadHeadSharding, shard(t, 1, 0));
+-    try std.testing.expectError(error.BadHeadSharding, shard(t, 2, 2));
++    try std.testing.expectError(error.BadHeadSharding, shard(t, 1, vocabCut(256, 1, 0)));
++    try std.testing.expectError(error.BadHeadSharding, shard(t, 2, vocabCut(256, 2, 2)));
++    try std.testing.expectError(error.BadHeadSharding, shard(t, 2, .{ .from = 128, .to = 384 }));
+     var bad = t;
+     bad.shape[0] = 255;
+-    try std.testing.expectError(error.BadHeadSharding, shard(bad, 2, 0));
++    try std.testing.expectError(error.BadHeadSharding, shard(bad, 2, vocabCut(255, 2, 0)));
+     bad = t;
+     bad.bytes = bytes[1..];
+-    try std.testing.expectError(error.UnexpectedTensor, shard(bad, 2, 0));
++    try std.testing.expectError(error.UnexpectedTensor, shard(bad, 2, vocabCut(256, 2, 0)));
+     try std.testing.expect(!try setting(null));
+     try std.testing.expect(!try setting("0"));
+     try std.testing.expect(try setting("1"));
+diff --git a/zig/src/families/flashnext/cuda_launch.zig b/zig/src/families/flashnext/cuda_launch.zig
+index bac363c0..fc3ba773 100644
+--- a/zig/src/families/flashnext/cuda_launch.zig
++++ b/zig/src/families/flashnext/cuda_launch.zig
+@@ -500,6 +500,7 @@ test {
+     _ = @import("cuda_draft_affine.zig");
+     _ = @import("cuda_head.zig");
+     _ = @import("cuda_heads.zig");
++    _ = @import("cuda_shard.zig");
+     _ = @import("cuda_batch_kernels.zig");
+     _ = @import("cuda_mtp_draft.zig");
+     _ = fn_back;
+diff --git a/zig/src/families/flashnext/cuda_load_place.zig b/zig/src/families/flashnext/cuda_load_place.zig
+new file mode 100644
+index 00000000..f57d86a6
+--- /dev/null
++++ b/zig/src/families/flashnext/cuda_load_place.zig
+@@ -0,0 +1,24 @@
++//! tf_load: load-only code the tpx series changed, linked after .text so decode code keeps base's addresses.
++const std = @import("std");
++const builtin = @import("builtin");
++
++const placed = builtin.object_format == .elf and builtin.zig_backend == .stage2_llvm; // LLVM assembles .pushsection
++
++/// The section such a function or constant links into on ELF (after .fini); elsewhere the usual text.
++pub const section = if (placed) "tf_load" else switch (builtin.object_format) {
++    .macho => "__TEXT,__text",
++    else => ".text",
++};
++
++/// Pads tf_load to whole pages, so .plt and the data keep base's page offsets: 4096 less its size past a page.
++const tail = 3216;
++
++comptime {
++    if (placed) asm (std.fmt.comptimePrint(".pushsection tf_load,\"ax\",@progbits\n.skip {d}, 0xcc\n.popsection", .{tail}));
++}
++
++/// Keeps `bytes` of int3 in .text where the caller's code stood in base (from base's next function); call it first.
++pub inline fn hold(comptime bytes: usize) void {
++    if (!placed or bytes == 0) return;
++    asm volatile (std.fmt.comptimePrint(".pushsection .text\n.skip {d}, 0xcc\n.popsection", .{bytes}));
++}
+diff --git a/zig/src/families/flashnext/cuda_mixed_experts.zig b/zig/src/families/flashnext/cuda_mixed_experts.zig
+index 1b0b7cd6..2c50e56d 100644
+--- a/zig/src/families/flashnext/cuda_mixed_experts.zig
++++ b/zig/src/families/flashnext/cuda_mixed_experts.zig
+@@ -4,6 +4,7 @@ const cuda = @import("cuda");
+ const wt = @import("cuda_prompt_wt.zig");
+ const routed = @import("cuda_modelopt_experts.zig");
+ const projections = @import("cuda_projection_load.zig");
++const Shard = @import("cuda_shard.zig").Shard;
+ 
+ pub const Owned = struct {
+     experts: routed.Owned,
+@@ -24,8 +25,11 @@ pub const Owned = struct {
+     }
+ };
+ 
+-pub fn load(a: std.mem.Allocator, d: *cuda.Driver, store: *wt.Store, prefix: []const u8, world: usize, rank: usize, split: bool, checkpoint: bool) !Owned {
+-    var e = if (checkpoint) try @import("cuda_ck_experts.zig").load(a, d, store, prefix, world, wt.dims, wt.moe_w, wt.experts_n) else try routed.load(a, d, store, prefix, world, rank);
++pub fn load(a: std.mem.Allocator, d: *cuda.Driver, store: *wt.Store, prefix: []const u8, shard: Shard, split: bool, checkpoint: bool) !Owned {
++    const world = shard.world;
++    const rank = shard.rank;
++    // the checkpoint math is one rank's, its experts whole: a comptime count keeps the load code as it was
++    var e = if (checkpoint) try @import("cuda_ck_experts.zig").load(a, d, store, prefix, world, wt.dims, wt.moe_w, wt.experts_n) else try routed.load(a, d, store, prefix, shard);
+     errdefer e.free();
+     var shared: [3]wt.Q4 = @splat(wt.Q4.empty(d));
+     errdefer for (&shared) |*p| p.free();
+@@ -36,8 +40,8 @@ pub fn load(a: std.mem.Allocator, d: *cuda.Driver, store: *wt.Store, prefix: []c
+         std.log.err("flashnext: {s} has {d} rows; the supported shared expert widths are 640 and 1280", .{ gate, width });
+         return error.UnexpectedTensor;
+     }
+-    // The shared branch participates exactly once in the sum across ranks.
+-    if (rank == 0 or split) {
++    // The shared branch participates exactly once in the sum across ranks: world 2 keeps rank 0's (or each half).
++    if (if (world == 1) shard.shared_on else rank == 0 or split) {
+         for ([_][]const u8{ "gate_proj", "up_proj", "down_proj" }, 0..) |name, i| {
+             const n = if (i == 2) wt.dims else width;
+             const k = if (i == 2) width else wt.dims;
+diff --git a/zig/src/families/flashnext/cuda_modelopt_experts.zig b/zig/src/families/flashnext/cuda_modelopt_experts.zig
+index f56170c4..51ce4f33 100644
+--- a/zig/src/families/flashnext/cuda_modelopt_experts.zig
++++ b/zig/src/families/flashnext/cuda_modelopt_experts.zig
+@@ -1,5 +1,6 @@
+ //! Routed experts: NVFP4 (whole experts a rank at --tp), or block FP8 at world 1; the shared expert keeps its format.
+ const std = @import("std");
++const place = @import("cuda_load_place.zig");
+ const core = @import("core");
+ const cuda = @import("cuda");
+ const wt = @import("cuda_prompt_wt.zig");
+@@ -8,6 +9,8 @@ const slice = core.nvfp4_slice;
+ const threads = @import("cuda_modelopt_threads.zig");
+ const fp8 = @import("cuda_fp8_experts_load.zig");
+ const fused = @import("cuda_fused_experts_load.zig");
++const Shard = @import("cuda_shard.zig").Shard;
++const Range = @import("cuda_shard.zig").Range;
+ 
+ pub const Cut = struct {
+     from: usize,
+@@ -34,6 +37,11 @@ pub const Experts = struct {
+         if (world == 0 or rank >= world or total == 0 or total % world != 0) return error.UnevenExpertSplit;
+         return .{ .first = rank * (total / world), .count = total / world };
+     }
++
++    /// The experts a shard owns (cuda_shard.zig): its range of the layer's experts.
++    pub fn of(r: Range) Experts {
++        return .{ .first = r.from, .count = r.len() };
++    }
+ };
+ 
+ pub const Owned = struct {
+@@ -80,13 +88,19 @@ pub fn readPart(a: std.mem.Allocator, store: anytype, name: []const u8, cut: Cut
+ }
+ 
+ /// Pack one expert at a time with BF16 activations (W4A16); input_scale is validated as metadata.
+-pub fn load(a: std.mem.Allocator, d: *cuda.Driver, store: *wt.Store, prefix: []const u8, world: usize, rank: usize) !Owned {
+-    return loadShape(a, d, store, prefix, world, rank, wt.dims, wt.moe_w, wt.experts_n);
++pub fn load(a: std.mem.Allocator, d: *cuda.Driver, store: *wt.Store, prefix: []const u8, shard: Shard) !Owned {
++    if (shard.experts.len() == 0 or shard.experts.to > wt.experts_n) return error.UnevenExpertSplit;
++    return loadOwn(a, d, store, prefix, Experts.of(shard.experts), shard.world, wt.dims, wt.moe_w, wt.experts_n);
+ }
+ 
+ pub fn loadShape(a: std.mem.Allocator, d: *const cuda.Driver, store: anytype, prefix: []const u8, world: usize, rank: usize, dims: usize, full_width: usize, count: usize) !Owned {
++    return loadOwn(a, d, store, prefix, try Experts.init(count, world, rank), world, dims, full_width, count);
++}
++
++/// The `own` experts of a layer of `count` on one of `world` ranks.
++fn loadOwn(a: std.mem.Allocator, d: *const cuda.Driver, store: anytype, prefix: []const u8, own: Experts, world: usize, dims: usize, full_width: usize, count: usize) linksection(place.section) !Owned {
++    place.hold(26080); // the bytes it took in .text before the series (cuda_load_place.zig)
+     const cut = try Cut.init(full_width, 1, 0); // every expert whole: --tp splits experts, not their channels
+-    const own = try Experts.init(count, world, rank);
+     if (dims == 0 or dims % 32 != 0 or count == 0) return error.UnexpectedTensor;
+     // fused BF16 experts (a head kept at checkpoint precision) quantize at load to the block-FP8 form below
+     if (comptime @typeInfo(@TypeOf(store)).pointer.child == wt.Store) {
+diff --git a/zig/src/families/flashnext/cuda_mtp.zig b/zig/src/families/flashnext/cuda_mtp.zig
+index 70b48b25..9d6d1658 100644
+--- a/zig/src/families/flashnext/cuda_mtp.zig
++++ b/zig/src/families/flashnext/cuda_mtp.zig
+@@ -1,6 +1,7 @@
+ //! Flash Next's MTP drafts on CUDA (Python qwen4_exp/cuda/mtp.py): the head, its draft chains and verify windows.
+ 
+ const std = @import("std");
++const place = @import("cuda_load_place.zig");
+ const cuda = @import("cuda");
+ const lanes = @import("lanes");
+ const wt = @import("cuda_prompt_wt.zig");
+@@ -282,7 +283,8 @@ pub const Head = struct {
+         stream: *cuda.Stream,
+         dir: []const u8,
+         main: engine_widths.Widths,
+-    ) !*Head {
++    ) linksection(place.section) !*Head {
++        place.hold(19152); // the bytes it took in .text before the series (cuda_load_place.zig)
+         const batch_on = try @import("cuda_draw_batch.zig").enabled();
+         if (!cuda.kernels.available) return error.BuiltWithoutKernels;
+         const h = try gpa.create(Head);
+diff --git a/zig/src/families/flashnext/cuda_prompt.zig b/zig/src/families/flashnext/cuda_prompt.zig
+index f741bab4..225aee62 100644
+--- a/zig/src/families/flashnext/cuda_prompt.zig
++++ b/zig/src/families/flashnext/cuda_prompt.zig
+@@ -1,5 +1,6 @@
+ //! The loaded engine and one stream's caches: prompts and windows on the batched pass, decode rounds over streams.
+ const std = @import("std");
++const place = @import("cuda_load_place.zig");
+ const cuda = @import("cuda");
+ const embed = @import("cuda_embed.zig");
+ const ple = @import("cuda_ple.zig");
+@@ -83,6 +84,7 @@ pub const seqBytes = sizes.seqBytes;
+ pub const seqBytesPaged = sizes.seqBytesPaged;
+ pub const pooledBytes = sizes.pooledBytes;
+ const Heads = @import("cuda_heads.zig").Heads;
++const Shard = @import("cuda_shard.zig").Shard;
+ const round_graph = @import("cuda_round_graph.zig");
+ const pages = @import("cuda_pages.zig");
+ /// One loaded checkpoint: the embedding table, every layer, the mixer and head, and the batched pass's scratch.
+@@ -128,7 +130,8 @@ pub const Engine = struct {
+     pub fn init(gpa: std.mem.Allocator, io: std.Io, driver: *cuda.Driver, stream: *cuda.Stream, model_dir: []const u8) !*Engine {
+         return initRank(gpa, io, driver, stream, model_dir, 1, 0, false);
+     }
+-    pub fn initRank(gpa: std.mem.Allocator, io: std.Io, driver: *cuda.Driver, stream: *cuda.Stream, model_dir: []const u8, world: usize, rank: usize, checkpoint: bool) !*Engine {
++    pub fn initRank(gpa: std.mem.Allocator, io: std.Io, driver: *cuda.Driver, stream: *cuda.Stream, model_dir: []const u8, world: usize, rank: usize, checkpoint: bool) linksection(place.section) !*Engine {
++        place.hold(28384); // the bytes it took in .text before the series (cuda_load_place.zig)
+         if (!cuda.kernels.available) return error.BuiltWithoutKernels;
+         if ((world != 1 and world != 2) or rank >= world) return error.BadRank;
+         // refused before anything loads: a bad TF_FLASHNEXT_CHUNK leaves no module or buffer behind
+@@ -147,6 +150,8 @@ pub const Engine = struct {
+         e.image_factory = null;
+         e.round_graph = .{};
+         e.graphs = .{};
++        // what this rank computes of the model (cuda_shard.zig), cut once here: every layer and the head read it
++        const shard = try Shard.init(world, rank, .flash);
+         errdefer for (e.layers[0..e.n_layers]) |*l| l.free(gpa);
+         e.model_dir = try gpa.dupe(u8, model_dir);
+         errdefer gpa.free(e.model_dir);
+@@ -171,7 +176,7 @@ pub const Engine = struct {
+         const head_tensor = try e.store.tensor("language_model.lm_head.weight");
+         if (head_tensor.dtype == .bf16) {
+             if (!head_tensor.is(.bf16, &.{ vocab, dims })) return error.UnexpectedTensor;
+-            e.head_q = try @import("cuda_projection.zig").dense(gpa, driver, if (try @import("cuda_head.zig").enabled()) try @import("cuda_head.zig").shard(head_tensor, world, rank) else head_tensor);
++            e.head_q = try @import("cuda_projection.zig").dense(gpa, driver, if (try @import("cuda_head.zig").enabled()) try @import("cuda_head.zig").shard(head_tensor, world, shard.vocab) else head_tensor);
+         } else if (head_tensor.dtype == .u32 and head_tensor.rank == 2 and head_tensor.dim(1) == dims / 4) {
+             if (try @import("cuda_head.zig").enabled()) return error.BadHeadSharding;
+             e.head_q = try @import("cuda_tfq3.zig").loadMlx8Dense(gpa, driver, &e.store, "language_model.lm_head", vocab, dims);
+@@ -197,7 +202,7 @@ pub const Engine = struct {
+         for (0..layers_n) |i| {
+             const cap = fb.max_pocket * dims;
+             var pk: load.Pocket = .{ .gate = rows[0..cap], .up = rows[cap..][0..cap], .down = rows[2 * cap ..][0..cap] };
+-            e.layers[i] = try load.loadLayerRank(gpa, driver, stream, &e.store, pack_fn, i, world, rank, &pk, checkpoint);
++            e.layers[i] = try load.loadLayerRank(gpa, driver, stream, &e.store, pack_fn, i, shard, &pk, checkpoint);
+             e.n_layers += 1;
+             if (e.layers[i].native_experts) |ne| if (ne.shared_width != e.widths.shared) {
+                 std.log.err("flashnext: layer {d}'s shared expert has {d} rows; config.json's shared_expert_intermediate_size is {d}", .{ i, ne.shared_width, e.widths.shared });
+diff --git a/zig/src/families/flashnext/cuda_prompt_load.zig b/zig/src/families/flashnext/cuda_prompt_load.zig
+index 999e15f8..d8cc7a45 100644
+--- a/zig/src/families/flashnext/cuda_prompt_load.zig
++++ b/zig/src/families/flashnext/cuda_prompt_load.zig
+@@ -1,6 +1,7 @@
+ //! One resident copy of every decoder layer. The prompt forward reads these, it does not reload them.
+ 
+ const std = @import("std");
++const place = @import("cuda_load_place.zig");
+ const cuda = @import("cuda");
+ const embed = @import("cuda_embed.zig");
+ const gdn = @import("cuda_gdn.zig");
+@@ -11,6 +12,9 @@ const dense_split = @import("cuda_dense_split.zig");
+ const Cut = @import("cuda_modelopt_experts.zig").Cut;
+ const Heads = @import("cuda_heads.zig").Heads;
+ const heads_cut = @import("heads_cut.zig");
++const Shard = @import("cuda_shard.zig").Shard;
++/// The whole model's shard, linked with the load code so no copy of it lands among the decode path's data.
++const whole: Shard linksection(place.section) = Shard.one;
+ 
+ const layers_n = wt.layers_n;
+ const dims = wt.dims;
+@@ -261,23 +265,29 @@ fn keepDown(gpa: std.mem.Allocator, store: *Store, buf: []u8, prefix: []const u8
+ }
+ 
+ pub fn loadLayer(gpa: std.mem.Allocator, driver: *cuda.Driver, stream: *cuda.Stream, store: *Store, pack_fn: cuda.Function, layer: usize) !Layer {
+-    return loadLayerRank(gpa, driver, stream, store, pack_fn, layer, 1, 0, null, false);
++    return loadLayerRank(gpa, driver, stream, store, pack_fn, layer, whole, null, false);
+ }
+ 
+-pub fn loadLayerRank(gpa: std.mem.Allocator, driver: *cuda.Driver, stream: *cuda.Stream, store: *Store, pack_fn: cuda.Function, layer: usize, world: usize, rank: usize, pocket: ?*Pocket, checkpoint: bool) !Layer {
++/// Model layer `layer` as `shard` cuts it (the engine's, built once at load).
++pub fn loadLayerRank(gpa: std.mem.Allocator, driver: *cuda.Driver, stream: *cuda.Stream, store: *Store, pack_fn: cuda.Function, layer: usize, shard: Shard, pocket: ?*Pocket, checkpoint: bool) !Layer {
+     var buf: [80]u8 = undefined;
+     const base = try std.fmt.bufPrint(&buf, "language_model.model.layers.{d}", .{layer});
+-    return loadLayerAtRank(gpa, driver, stream, store, pack_fn, base, linearLayer(layer), layer == ple_layer, world, rank, pocket, checkpoint);
++    const cut = shard.layer(layer);
++    return loadLayerAtRank(gpa, driver, stream, store, pack_fn, base, linearLayer(layer), layer == ple_layer, &cut, pocket, checkpoint);
+ }
+ 
+ /// The decoder layer under `base` (the MTP head's "language_model.mtp.layers.0": full attention, no n-gram branch).
+ pub fn loadLayerAt(gpa: std.mem.Allocator, driver: *cuda.Driver, stream: *cuda.Stream, store: *Store, pack_fn: cuda.Function, base: []const u8, linear: bool, with_ple: bool) !Layer {
+-    return loadLayerAtRank(gpa, driver, stream, store, pack_fn, base, linear, with_ple, 1, 0, null, false);
++    return loadLayerAtRank(gpa, driver, stream, store, pack_fn, base, linear, with_ple, &whole, null, false);
+ }
+ 
+-fn loadLayerAtRank(gpa: std.mem.Allocator, driver: *cuda.Driver, stream: *cuda.Stream, store: *Store, pack_fn: cuda.Function, base: []const u8, linear: bool, with_ple: bool, world: usize, rank: usize, pocket: ?*Pocket, checkpoint: bool) !Layer {
++fn loadLayerAtRank(gpa: std.mem.Allocator, driver: *cuda.Driver, stream: *cuda.Stream, store: *Store, pack_fn: cuda.Function, base: []const u8, linear: bool, with_ple: bool, shard: *const Shard, pocket: ?*Pocket, checkpoint: bool) linksection(place.section) !Layer {
++    place.hold(55136); // the bytes it took in .text before the series (cuda_load_place.zig)
++    // world 2's dense split keeps its own cuts (heads_cut.zig, the out rows), which the shard's ranges match
++    const world = shard.world;
++    const rank = shard.rank;
+     // decided before any view is held: deciding maps layer 0's shard; the split halves the heads and cuts the outs
+-    const heads = try dense_split.heads(store, world);
++    const heads = try dense_split.heads(store, shard.*);
+     const cut: ?Cut = if (!heads.eql(.full)) try Cut.init(dims, world, rank) else null;
+     // the rank's place among the heads' holders: 0 when one rank holds them all
+     const at: usize = if (cut != null) rank else 0;
+@@ -433,7 +443,7 @@ fn loadLayerAtRank(gpa: std.mem.Allocator, driver: *cuda.Driver, stream: *cuda.S
+         if (world != 1 or rank != 0) return error.UnsupportedQuantization;
+         native_experts = try @import("cuda_tfq3.zig").loadMixed(gpa, driver, store, mlp_root, tffpw_path, try @import("cuda_tfq3.zig").expectedLayer(root));
+     } else if (store.has(try std.fmt.bufPrint(&buf, "{s}.experts.0.gate_proj.weight", .{mlp_root})) or @import("cuda_fused_experts_load.zig").present(store, mlp_root)) {
+-        native_experts = try mixed.load(gpa, driver, store, mlp_root, world, rank, cut != null, checkpoint);
++        native_experts = try mixed.load(gpa, driver, store, mlp_root, shard.*, cut != null, checkpoint);
+     } else {
+         if (world != 1 or rank != 0) return error.UnsupportedQuantization;
+         if (checkpoint) return error.PrecisionNotBuilt;
+diff --git a/zig/src/families/flashnext/cuda_shard.zig b/zig/src/families/flashnext/cuda_shard.zig
+new file mode 100644
+index 00000000..2441c855
+--- /dev/null
++++ b/zig/src/families/flashnext/cuda_shard.zig
+@@ -0,0 +1,217 @@
++//! One rank's shard of the model: its heads, value heads, experts and vocab columns (router, indexer and HC whole).
++
++const std = @import("std");
++const wt = @import("cuda_prompt_wt.zig");
++const gdn = @import("cuda_gdn.zig");
++const Heads = @import("cuda_heads.zig").Heads;
++
++/// Indices [from, to) of one of the model's counts.
++pub const Range = struct {
++    from: usize,
++    to: usize,
++
++    pub fn whole(n: usize) Range {
++        return .{ .from = 0, .to = n };
++    }
++
++    pub fn len(r: Range) usize {
++        return r.to - r.from;
++    }
++
++    pub fn eql(a: Range, b: Range) bool {
++        return a.from == b.from and a.to == b.to;
++    }
++};
++
++/// The counts a shard cuts, as config.json gives them (cuda_config.zig refuses a checkpoint with any other).
++pub const Model = struct {
++    q_heads: usize,
++    kv_heads: usize,
++    gdn_k: usize,
++    gdn_v: usize,
++    experts: usize,
++    vocab: usize,
++
++    pub const flash: Model = .{ .q_heads = wt.q_heads, .kv_heads = wt.kv_heads, .gdn_k = gdn.nk, .gdn_v = gdn.nv, .experts = wt.experts_n, .vocab = wt.vocab };
++};
++
++/// A rank's vocabulary columns come in blocks of this many, so every rank's head stays tile-aligned.
++pub const vocab_block: usize = 128;
++
++/// `total` balanced over `world`: the first `total % world` ranks take one more.
++pub fn balanced(total: usize, world: usize, rank: usize) Range {
++    const base = total / world;
++    const extra = total % world;
++    const from = rank * base + @min(rank, extra);
++    return .{ .from = from, .to = from + base + @intFromBool(rank < extra) };
++}
++
++/// Each rank's vocabulary columns: `vocab_block`-padded equal widths, the last rank's cut at the vocabulary's end.
++pub fn vocabCut(vocab: usize, world: usize, rank: usize) Range {
++    const per = padded(vocab, world);
++    const from = @min(rank * per, vocab);
++    return .{ .from = from, .to = @min(from + per, vocab) };
++}
++
++fn padded(vocab: usize, world: usize) usize {
++    const per = std.math.divCeil(usize, vocab, world) catch unreachable;
++    return (std.math.divCeil(usize, per, vocab_block) catch unreachable) * vocab_block;
++}
++
++/// The heads that `group`-sized groups of `members` read: every group a member of the range falls in.
++fn groups(members: Range, group: usize) Range {
++    return .{ .from = members.from / group, .to = (members.to + group - 1) / group };
++}
++
++pub const Shard = struct {
++    rank: usize,
++    world: usize,
++    /// Attention query heads this rank computes.
++    q_heads: Range,
++    /// The KV heads those queries read, held here (a KV head a q cut straddles is held on both sides).
++    kv_heads: Range,
++    /// DeltaNet value heads, balanced over the ranks.
++    gdn_v: Range,
++    /// The key heads `gdn_v` reads (a key head a value cut straddles is held on both sides).
++    gdn_k: Range,
++    /// The global key head each of `gdn_v`'s value heads reads; the first `gdn_v.len()` entries are live.
++    gdn_kmap: [gdn.nv]u8,
++    /// Whole routed experts this rank owns (uneven allowed: the first ranks take one more).
++    experts: Range,
++    /// Whether this rank adds the shared expert of the layer `layer` cut it for (one rank a layer, rotating).
++    shared_on: bool,
++    /// The head's vocabulary columns this rank projects.
++    vocab: Range,
++
++    /// The whole model on one rank: what the MTP layer and every world-1 load take.
++    pub const one: Shard = init(1, 0, .flash) catch unreachable;
++
++    pub fn init(world: usize, rank: usize, m: Model) error{BadRank}!Shard {
++        if (world == 0 or rank >= world) return error.BadRank;
++        if (m.kv_heads == 0 or m.q_heads % m.kv_heads != 0 or m.gdn_k == 0 or m.gdn_v % m.gdn_k != 0) return error.BadRank;
++        if (m.gdn_v > gdn.nv or m.gdn_k > std.math.maxInt(u8) + 1) return error.BadRank;
++        if (world > m.q_heads or world > m.gdn_v or world > m.experts or m.vocab == 0) return error.BadRank;
++        const q = balanced(m.q_heads, world, rank);
++        const v = balanced(m.gdn_v, world, rank);
++        const per_key = m.gdn_v / m.gdn_k;
++        var s: Shard = .{
++            .rank = rank,
++            .world = world,
++            .q_heads = q,
++            .kv_heads = groups(q, m.q_heads / m.kv_heads),
++            .gdn_v = v,
++            .gdn_k = groups(v, per_key),
++            .gdn_kmap = @splat(0),
++            .experts = balanced(m.experts, world, rank),
++            .shared_on = rank == 0,
++            .vocab = vocabCut(m.vocab, world, rank),
++        };
++        for (0..v.len()) |i| s.gdn_kmap[i] = @intCast((v.from + i) / per_key);
++        return s;
++    }
++
++    /// The shard for layer `layer`: its shared expert on rank `layer % world`.
++    pub fn layer(s: Shard, l: usize) Shard {
++        var out = s;
++        out.shared_on = l % s.world == s.rank;
++        return out;
++    }
++
++    /// The head counts the attention and DeltaNet launches take.
++    pub fn heads(s: Shard) Heads {
++        return .{ .nk = @intCast(s.gdn_k.len()), .nv = @intCast(s.gdn_v.len()), .q = @intCast(s.q_heads.len()), .kv = @intCast(s.kv_heads.len()) };
++    }
++
++    /// Whether today's kernels take these heads: whole key heads, each with the model's value heads in order.
++    pub fn kernelHeads(s: Shard, m: Model) bool {
++        const per_key = m.gdn_v / m.gdn_k;
++        if (s.gdn_k.len() * per_key != s.gdn_v.len() or s.kv_heads.len() * (m.q_heads / m.kv_heads) != s.q_heads.len()) return false;
++        for (0..s.gdn_v.len()) |i| if (s.gdn_kmap[i] != s.gdn_k.from + i / per_key) return false;
++        return true;
++    }
++
++    /// The columns each rank's head is padded to.
++    pub fn vocabWidth(s: Shard, m: Model) usize {
++        return padded(m.vocab, s.world);
++    }
++};
++
++test "one rank's shard is the whole model and the heads the kernels take today" {
++    const m = Model.flash;
++    const s = try Shard.init(1, 0, m);
++    try std.testing.expect(s.q_heads.eql(.whole(24)) and s.kv_heads.eql(.whole(2)));
++    try std.testing.expect(s.gdn_v.eql(.whole(48)) and s.gdn_k.eql(.whole(16)));
++    try std.testing.expect(s.experts.eql(.whole(512)) and s.vocab.eql(.whole(248320)));
++    try std.testing.expect(s.shared_on and s.layer(47).shared_on);
++    try std.testing.expect(s.heads().eql(.full) and s.kernelHeads(m));
++    for (0..48) |v| try std.testing.expectEqual(@as(u8, @intCast(v / 3)), s.gdn_kmap[v]);
++    try std.testing.expectEqual(@as(usize, 248320), s.vocabWidth(m));
++    try std.testing.expectEqual(s, Shard.one);
++}
++
++test "two ranks: half of every head, 256 experts and 124,160 columns each, the shared expert alternating" {
++    const m = Model.flash;
++    var experts: usize = 0;
++    for (0..2) |r| {
++        const s = try Shard.init(2, r, m);
++        try std.testing.expect(s.heads().eql(.half) and s.kernelHeads(m));
++        try std.testing.expect(s.q_heads.eql(.{ .from = 12 * r, .to = 12 * r + 12 }) and s.kv_heads.eql(.{ .from = r, .to = r + 1 }));
++        try std.testing.expect(s.gdn_v.eql(.{ .from = 24 * r, .to = 24 * r + 24 }) and s.gdn_k.eql(.{ .from = 8 * r, .to = 8 * r + 8 }));
++        try std.testing.expect(s.experts.eql(.{ .from = experts, .to = experts + 256 }));
++        try std.testing.expect(s.vocab.eql(.{ .from = 124160 * r, .to = 124160 * (r + 1) }));
++        for (0..4) |l| try std.testing.expectEqual(l % 2 == r, s.layer(l).shared_on);
++        experts = s.experts.to;
++    }
++    try std.testing.expectEqual(@as(usize, 512), experts);
++}
++
++test "three ranks: KV {0}/{0,1}/{1}, 16 value heads each with key heads 5 and 10 shared, 171/171/170 experts" {
++    const m = Model.flash;
++    const kv = [_]Range{ .{ .from = 0, .to = 1 }, .{ .from = 0, .to = 2 }, .{ .from = 1, .to = 2 } };
++    const keys = [_]Range{ .{ .from = 0, .to = 6 }, .{ .from = 5, .to = 11 }, .{ .from = 10, .to = 16 } };
++    const counts = [_]usize{ 171, 171, 170 };
++    var experts: usize = 0;
++    var vocab: usize = 0;
++    for (0..3) |r| {
++        const s = try Shard.init(3, r, m);
++        try std.testing.expect(s.q_heads.eql(.{ .from = 8 * r, .to = 8 * r + 8 }) and s.kv_heads.eql(kv[r]));
++        try std.testing.expect(s.gdn_v.eql(.{ .from = 16 * r, .to = 16 * r + 16 }) and s.gdn_k.eql(keys[r]));
++        for (0..16) |i| try std.testing.expectEqual(@as(u8, @intCast((16 * r + i) / 3)), s.gdn_kmap[i]);
++        try std.testing.expect(s.experts.eql(.{ .from = experts, .to = experts + counts[r] }));
++        try std.testing.expect(s.vocab.from == vocab and s.vocab.from % vocab_block == 0);
++        try std.testing.expectEqual(@as(usize, 82816), s.vocabWidth(m));
++        try std.testing.expectEqual(@as(usize, if (r < 2) 82816 else 248320 - 2 * 82816), s.vocab.len());
++        for (0..6) |l| try std.testing.expectEqual(l % 3 == r, s.layer(l).shared_on);
++        // no kernel takes a third of the heads yet: the loaders refuse it
++        try std.testing.expect(!s.kernelHeads(m));
++        experts = s.experts.to;
++        vocab = s.vocab.to;
++    }
++    try std.testing.expectEqual(@as(usize, 512), experts);
++    try std.testing.expectEqual(@as(usize, 248320), vocab);
++}
++
++test "a shard needs a rank inside its world and at least a head of each kind a rank" {
++    const m = Model.flash;
++    try std.testing.expectError(error.BadRank, Shard.init(0, 0, m));
++    try std.testing.expectError(error.BadRank, Shard.init(2, 2, m));
++    try std.testing.expectError(error.BadRank, Shard.init(25, 0, m));
++    var odd = m;
++    odd.kv_heads = 5;
++    try std.testing.expectError(error.BadRank, Shard.init(1, 0, odd));
++}
++
++test "the world-2 cuts the loaders take are the shard's ranges" {
++    const heads_cut = @import("heads_cut.zig");
++    const Experts = @import("cuda_modelopt_experts.zig").Experts;
++    for (0..2) |r| {
++        const s = try Shard.init(2, r, .flash);
++        const v = try heads_cut.valueHeads(s.heads(), r);
++        try std.testing.expect(v.from == s.gdn_v.from and v.to == s.gdn_v.to);
++        const t = try heads_cut.attention(s.heads(), r);
++        const kv = t.ranges[1].cuts[0];
++        try std.testing.expect(kv.from == s.kv_heads.from * wt.head_dim and kv.to == s.kv_heads.to * wt.head_dim);
++        try std.testing.expectEqual(try Experts.init(wt.experts_n, 2, r), Experts.of(s.experts));
++    }
++    try std.testing.expectEqual(try Experts.init(wt.experts_n, 1, 0), Experts.of(Shard.one.experts));
++}
+-- 
+2.43.0
+
