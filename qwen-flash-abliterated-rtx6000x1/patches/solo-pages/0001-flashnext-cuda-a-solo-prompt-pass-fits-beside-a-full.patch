@@ -1,0 +1,212 @@
+From c4250fce4e2b5fa7f56c2101facb57770c9c67a5 Mon Sep 17 00:00:00 2001
+From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
+Date: Tue, 1 Dec 2026 07:03:57 +0000
+Subject: [PATCH] flashnext cuda: a solo prompt pass fits beside a full paged
+ window (lane heads at a window, ranks and n-gram rows off)
+
+TF_FLASHNEXT_CHUNK_SOLO=8192 with 8 streams on TF_FLASHNEXT_KV_PAGES_ALL could not boot at a 262,144-token window on a
+96 GB card: every pool lane carved its MTP head buffers at the engine chunk, so each lane run held 8192 rows of
+main-model streams (160 MiB, 65 pages a run), and the pass scratch grew by 552 KB a row. Now a pool lane head keeps a
+window of rows and a prompt chunk wider than that streams through one engine buffer at the chunk (a pass runs one
+lane at a time; the last row moves into the head for the first draft), so a run is 44 pages. The scratch makes the
+rank buffers only with a collective (one GPU never reads them) and puts the n-gram block keys and gated rows in y,
+which holds nothing between a write-back and the next experts (GDN already takes it as work there). Tokens and
+kernels are unchanged.
+---
+ .../families/flashnext/cuda_batch_state.zig   | 18 +++++++-------
+ .../families/flashnext/cuda_lanes_load.zig    |  5 ++--
+ zig/src/families/flashnext/cuda_mtp_ops.zig   | 24 +++++++++++++++----
+ zig/src/families/flashnext/cuda_prompt.zig    |  6 ++++-
+ .../families/flashnext/cuda_scratch_sizes.zig |  9 +++++--
+ zig/src/families/flashnext/cuda_widths.zig    |  9 +++++++
+ 6 files changed, 52 insertions(+), 19 deletions(-)
+
+diff --git a/zig/src/families/flashnext/cuda_batch_state.zig b/zig/src/families/flashnext/cuda_batch_state.zig
+index c1e1ba3..84a0aa7 100644
+--- a/zig/src/families/flashnext/cuda_batch_state.zig
++++ b/zig/src/families/flashnext/cuda_batch_state.zig
+@@ -399,10 +399,10 @@ pub const Scratch = struct {
+         n += cap * (experts_n + 1) * 4 + pairs * 4 * 2 + pairs * 4 + items * 3 * 4 + 8 + pairs * 4 + nblk * (experts_n + 1) * 4 + pairs * 4;
+         n += cap * z.shared * 6 + cap * dims * 4;
+         n += pairs * moe_w * 2 + (pairs + z.slots) * dims * 4 + cap * dims * 2;
+-        n += cap * dims * 2 + cap * (dims / 32) * 4 + cap * wide * 2 + cap * dims * 2 + 4 * cap * dims * 4;
+-        n += cap * wide * 2 * 2 + cap * streams * 4 + vocab * 2 + head_rows * vocab + half * 4 + 4096;
++        n += cap * dims * 2 + cap * (dims / 32) * 4 + cap * dims * 2 + 4 * cap * dims * 4 + if (sizes.pleInY(cap, z.slots)) 0 else 2 * cap * wide * 2;
++        n += cap * wide * 2 + cap * streams * 4 + vocab * 2 + head_rows * vocab + half * 4 + 4096;
+         n += (cap + 1) * dims * 4 + cap * pocket_stride * 4;
+-        n += cap * out_k * 4 + cap * dims * 6;
++        if (z.ranks) n += cap * out_k * 4 + cap * dims * 6;
+         return n;
+     }
+ 
+@@ -434,10 +434,10 @@ pub const Scratch = struct {
+         s.mixed = try s.add(gpa, d, cap * dims * 2);
+         s.xsm = try s.add(gpa, d, cap * (dims / 32) * 4);
+         s.proj = try s.add(gpa, d, cap * proj_row * 2);
+-        s.rank_input = try s.add(gpa, d, cap * out_k * 2);
+-        s.rank_gather = try s.add(gpa, d, cap * out_k * 2);
+-        s.rank_output = try s.add(gpa, d, cap * dims * 2);
+-        s.rank_result = try s.add(gpa, d, cap * dims * 4);
++        if (z.ranks) s.rank_input = try s.add(gpa, d, cap * out_k * 2); // tensor parallel only
++        if (z.ranks) s.rank_gather = try s.add(gpa, d, cap * out_k * 2);
++        if (z.ranks) s.rank_output = try s.add(gpa, d, cap * dims * 2);
++        if (z.ranks) s.rank_result = try s.add(gpa, d, cap * dims * 4);
+         s.part = try s.add(gpa, d, partRows(cap) * dims * 4);
+         try s.bufs.items[s.bufs.items.len - 1].fill8(0, stream.handle);
+         s.part_zero = true;
+@@ -480,10 +480,10 @@ pub const Scratch = struct {
+         s.pocket_act = try s.add(gpa, d, cap * pocket_stride * 4);
+         s.ple_emb = try s.add(gpa, d, cap * dims * 2);
+         s.ple_xs = try s.add(gpa, d, cap * (dims / 32) * 4);
+-        s.ple_keys = try s.add(gpa, d, cap * wide * 2);
++        s.ple_keys = if (sizes.pleInY(cap, z.slots)) s.y else try s.add(gpa, d, cap * wide * 2); // in y (pleInY)
+         s.ple_vals = try s.add(gpa, d, cap * dims * 2);
+         s.ple_part = try s.add(gpa, d, 4 * cap * dims * 4);
+-        s.ple_gated = try s.add(gpa, d, cap * wide * 2);
++        s.ple_gated = if (sizes.pleInY(cap, z.slots)) s.y + cap * wide * 2 else try s.add(gpa, d, cap * wide * 2);
+         s.ple_pss = try s.add(gpa, d, cap * streams * 4);
+         s.ple_nrow = try s.add(gpa, d, cap * wide * 2);
+         s.logits = try s.add(gpa, d, vocab * 2);
+diff --git a/zig/src/families/flashnext/cuda_lanes_load.zig b/zig/src/families/flashnext/cuda_lanes_load.zig
+index e3d8b9b..a993014 100644
+--- a/zig/src/families/flashnext/cuda_lanes_load.zig
++++ b/zig/src/families/flashnext/cuda_lanes_load.zig
+@@ -134,8 +134,9 @@ pub fn open(comptime F: type, gpa: std.mem.Allocator, io: std.Io, ctx: *const cu
+     } else if (o.drafts and o.tp == 2) stream_bytes += mtp.Draft.bytes(window, 1, own.engine.chunk, own.engine.heads);
+     if (o.vision) |v| stream_bytes += @as(usize, v.image_tokens) * @import("cuda_prompt_wt.zig").dims * 2 + 16 * o.context;
+     if (page_tokens > 0) {
+-        // the lane's head runs at the engine's chunk: its cache on the stream's pages, its buffers in the run
+-        own.kv.head = if (own.head) |h| .{ .draft_n = h.ids.len, .rows = own.engine.chunk } else null;
++        // the head's cache on pages, its run at a window's rows; prompt chunks stream through one engine buffer
++        own.kv.head = if (own.head) |h| .{ .draft_n = h.ids.len, .rows = 0 } else null;
++        if (own.head != null and own.engine.chunk > mtp.bufferRows()) own.engine.prompt_streams = try cuda.DeviceBuffer.alloc(driver, own.engine.chunk * @import("cuda_prompt_wt.zig").wide * 2);
+         const head_bytes = if (own.head) |h| mtp.Draft.bytes(window, h.ids.len, own.engine.chunk, own.engine.heads) else 0;
+         own.kv.layout = @import("cuda_kv_lanes.zig").layout(o.context, page_tokens, own.kv.head, stream_bytes - own_seq_bytes - head_bytes);
+         own.kv.paged_only = @import("cuda_kv_lanes.zig").enginePaged(page_tokens);
+diff --git a/zig/src/families/flashnext/cuda_mtp_ops.zig b/zig/src/families/flashnext/cuda_mtp_ops.zig
+index de41850..4acf80d 100644
+--- a/zig/src/families/flashnext/cuda_mtp_ops.zig
++++ b/zig/src/families/flashnext/cuda_mtp_ops.zig
+@@ -132,14 +132,28 @@ pub fn Ops(comptime Tri: type) type {
+ 
+         /// Prompt rows [at, stop): the pass (keeping `marks` on its way) and its streams, then the head over the rows.
+         pub fn prefillChunk(o: Self, seq: *prompt.Seq, d: *Draft, ids: []const u32, at: usize, stop: usize, marks: [parts.max_marks]parts.Mark) !void {
+-            if (stop > d.cap or stop <= at or stop - at > d.rows_cap) return error.PromptTooLong;
++            if (stop > d.cap or stop <= at or stop - at > o.chunkRows(d)) return error.PromptTooLong;
+             if (seq.fed != at or d.len != at or d.drafted != 0 or d.pending != 0) return error.PositionMismatch;
+             d.media = if (seq.media) |*m| m.view() else null;
+             const last = stop == ids.len;
+-            try o.forwardMain(seq, ids[at..stop], .{ .logits = if (last) .last else .none, .streams = d.streams.ptr, .prompt = true, .marks = marks });
++            // past the head's own rows (a pool lane's window), the streams go through the engine's buffer
++            const through = stop - at > d.rows_cap;
++            const rows = if (through) o.e.prompt_streams.?.ptr else d.streams.ptr;
++            try o.forwardMain(seq, ids[at..stop], .{ .logits = if (last) .last else .none, .streams = rows, .prompt = true, .marks = marks });
+             const head_to = @min(stop, ids.len - 1);
+-            if (head_to > at) try o.forwardPrefill(d, ids[at + 1 .. head_to + 1], d.streams.ptr);
+-            if (last) d.prompt_last = d.streams.ptr + (stop - 1 - at) * wide * 2;
++            if (head_to > at) try o.forwardPrefill(d, ids[at + 1 .. head_to + 1], rows);
++            if (!last) return;
++            d.prompt_last = rows + (stop - 1 - at) * wide * 2;
++            if (!through) return;
++            // other lanes' chunks may refill the buffer before the first draft: the last row moves into the head's
++            try copyAsync(o.stream(), d.streams.ptr, d.prompt_last, wide * 2);
++            d.prompt_last = d.streams.ptr;
++        }
++
++        /// Rows a prompt chunk of the head `d` takes at most: its own rows, or the engine's buffer's when wider.
++        fn chunkRows(o: Self, d: *const Draft) usize {
++            const buffer = if (o.e.prompt_streams) |b| b.len / (wide * 2) else 0;
++            return @max(d.rows_cap, buffer);
+         }
+ 
+         /// The whole prompt a chunk of the engine's rows at a time, from an empty head cache.
+@@ -147,7 +161,7 @@ pub fn Ops(comptime Tri: type) type {
+             d.reset();
+             var at: usize = 0;
+             while (at < ids.len) {
+-                const stop = @min(ids.len, at + @min(o.e.chunk, d.rows_cap));
++                const stop = @min(ids.len, at + @min(o.e.chunk, o.chunkRows(d)));
+                 try o.prefillChunk(seq, d, ids, at, stop, .{ .{}, .{} });
+                 at = stop;
+             }
+diff --git a/zig/src/families/flashnext/cuda_prompt.zig b/zig/src/families/flashnext/cuda_prompt.zig
+index 9104bfd..f741bab 100644
+--- a/zig/src/families/flashnext/cuda_prompt.zig
++++ b/zig/src/families/flashnext/cuda_prompt.zig
+@@ -106,6 +106,8 @@ pub const Engine = struct {
+     batch_s: ?batch.Scratch = null,
+     /// Block scores for the sparse rows of an attention block, grown to the longest sequence's need.
+     scores: ?cuda.DeviceBuffer = null,
++    /// A pool lane's prompt chunk's streams [chunk, wide] for its head; the lanes' runs hold a window's rows.
++    prompt_streams: ?cuda.DeviceBuffer = null,
+     /// Rows a batched chunk takes at most: TF_FLASHNEXT_CHUNK_SOLO if set, else TF_FLASHNEXT_CHUNK (cuda_chunk.zig).
+     chunk: usize,
+     /// Rows a lane's prompt pass takes while another stream decodes: TF_FLASHNEXT_CHUNK.
+@@ -219,6 +221,7 @@ pub const Engine = struct {
+         e.batch_k.native_lane.fuse_split_n = fuse_split_n;
+         e.batch_s = null;
+         e.scores = null;
++        e.prompt_streams = null;
+         e.kept = null;
+         e.chunk = chunk;
+         e.busy_chunk = busy;
+@@ -232,6 +235,7 @@ pub const Engine = struct {
+         e.pockets.deinit();
+         if (e.batch_s) |*bs| bs.free(e.gpa);
+         if (e.scores) |*b| b.free();
++        if (e.prompt_streams) |*b| b.free();
+         e.batch_k.deinit();
+         e.ngram.deinit();
+         for (e.layers[0..e.n_layers]) |*l| l.free(e.gpa);
+@@ -384,7 +388,7 @@ pub const Engine = struct {
+         }
+         // head_local: the draft head's lanes on one GPU, a pass's rows split; native_part only where the lane reduces
+         const parts = @import("cuda_batch_state.zig");
+-        const z: parts.Sizes = .{ .head_rows = if (e.collective != null) @max(rows, parts.head_rows_one) else parts.head_rows_one, .lane_reduce = !e.batch_k.native_lane.clusters, .slots = e.widths.slots(), .shared = e.widths.shared };
++        const z: parts.Sizes = .{ .head_rows = if (e.collective != null) @max(rows, parts.head_rows_one) else parts.head_rows_one, .lane_reduce = !e.batch_k.native_lane.clusters, .slots = e.widths.slots(), .shared = e.widths.shared, .ranks = e.collective != null };
+         e.batch_s = try batch.Scratch.alloc(e.gpa, e.driver, e.stream.*, rows, z);
+         return &e.batch_s.?;
+     }
+diff --git a/zig/src/families/flashnext/cuda_scratch_sizes.zig b/zig/src/families/flashnext/cuda_scratch_sizes.zig
+index 9522b7d..feec55c 100644
+--- a/zig/src/families/flashnext/cuda_scratch_sizes.zig
++++ b/zig/src/families/flashnext/cuda_scratch_sizes.zig
+@@ -10,8 +10,13 @@ const att_rows = @import("cuda_batch_state.zig").att_rows;
+ /// head_local's rows on one GPU: the draft head's lanes (<= 16) times its ids; a split head needs a pass's rows.
+ pub const head_rows_one: usize = 32;
+ 
+-/// head_local's rows, the lane's K-slice reduce, a row's expert slots and the widest shared expert (cuda_widths.zig).
+-pub const Sizes = struct { head_rows: usize = head_rows_one, lane_reduce: bool = true, slots: usize = wt.slots, shared: usize = wt.moe_w };
++/// head_local's rows, K-slice reduce, expert slots, widest shared expert (cuda_widths.zig), rank buffers (--tp 2).
++pub const Sizes = struct { head_rows: usize = head_rows_one, lane_reduce: bool = true, slots: usize = wt.slots, shared: usize = wt.moe_w, ranks: bool = true };
++
++/// Whether the n-gram keys and gated rows fit in y: the block runs after the write-back read y, as GDN's work does.
++pub fn pleInY(cap: usize, slots: usize) bool {
++    return (cap + 1) * slots * wt.dims * 4 >= 2 * cap * wt.wide * 2;
++}
+ 
+ /// hc_part's rows of (low + 4) floats: hc_sk slices below 64 rows (legacy kernel), <= 8 below 256 (lane), one beyond.
+ pub fn hcPartRows(cap: usize) usize {
+diff --git a/zig/src/families/flashnext/cuda_widths.zig b/zig/src/families/flashnext/cuda_widths.zig
+index 856f91a..c75a0e0 100644
+--- a/zig/src/families/flashnext/cuda_widths.zig
++++ b/zig/src/families/flashnext/cuda_widths.zig
+@@ -120,6 +120,15 @@ test "the scratch is sized by the shape: a wider shared expert's three buffers,
+     try std.testing.expect(Scratch.bytes(cap, .{ .slots = supported[1].slots(), .shared = default.shared }) < base);
+ }
+ 
++test "one GPU's scratch leaves out the rank buffers, and the n-gram block's rows sit in y at every supported shape" {
++    const Scratch = @import("cuda_batch_state.zig").Scratch;
++    const sizes = @import("cuda_scratch_sizes.zig");
++    const cap = 8192;
++    try std.testing.expectEqual(Scratch.bytes(cap, .{ .ranks = false }) + cap * (wt.out_k * 4 + wt.dims * 6), Scratch.bytes(cap, .{}));
++    for (supported) |w| for ([_]usize{ 1, 32, 3072, cap, 16384 }) |c| try std.testing.expect(sizes.pleInY(c, w.slots()));
++    try std.testing.expect(!sizes.pleInY(cap, 3));
++}
++
+ test "the MTP head takes the widths the engine read, so config.json has one reader of the shape" {
+     const head = @embedFile("cuda_mtp.zig");
+     try std.testing.expect(std.mem.indexOf(u8, head, "main: engine_widths.Widths,") != null);
+-- 
+2.43.0
+
