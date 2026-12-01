@@ -504,6 +504,9 @@ gather. About 43 ms remain at layer 1: the gather's reads miss the page cache an
 `patches/tpx` cuts one shard a rank at load (heads, value heads, experts, the shared expert, vocabulary columns) for any
 `--tp`; on one GPU it is the whole model, every launch unchanged, and the load code it changes links after `.text` so
 decode code keeps the base build's addresses ([docs/PERFORMANCE.md](docs/PERFORMANCE.md#one-shard-a-rank)).
+Its 0003 adds the all-reduce shards need: a BF16 sum in fixed rank order, the same bits on every rank and run, one-shot
+over peer buffers up to 256 KiB (4.5 us a row on two 6000s, graph-replayed) and NCCL above (1.15 ms for 42 MB). One
+GPU never calls it; N=2 and N=3 over two GPUs are exact ([numbers](docs/PERFORMANCE.md#n-rank-all-reduce)).
 
 ## The `moe-fp4` profile
 
@@ -569,20 +572,18 @@ limits exact; all 6 `ck swiglu` kernels pass unchanged). Not yet measured on a 6
   with 11.5 GiB (87,267 MiB in use). Three 30-minute soaks of `moe-fp4` with the prompt cache on ran at 2.75 GiB and
   came back STABLE. The 16384 x 12 shape is unchanged. No other profile sets the reserve: `agent` (262,144 x 8)
   boots on the same card with the default, 13.95 GiB of K/V pages after a 3.0 GiB reserve (83,711 MiB in use).
-  The recipe's hardware is `rtx6000x1`; a copy run on a unified-memory part should drop this setting.
-  `fast` (the same levers in the pack's own math) is refused the same way at the default: 11.36 GiB needed, 11.29
-  left. At 2.75 GiB it boots with 11.5 GiB for its streams. `default`, `optimised` and `agent` boot at the default
-  reserve (79,869 / 82,563 / 83,711 MiB in use).
+  The recipe's hardware is `rtx6000x1`; a copy run on a unified-memory part should drop this setting. `fast` (the
+  same levers in the pack's own math) is refused the same way at the default (11.36 GiB needed, 11.29 left) and boots
+  at 2.75 GiB with 11.5 GiB; `default`, `optimised` and `agent` boot at the default (79,869 / 82,563 / 83,711 MiB).
 
 ## Gates
 
-`gates/hashes.json` holds the shipped pack's token hashes on one 6000 (`*`, and the `w4a4`, `fast` and `moe-fp4`
-rows) and the cold 8K row the bench's `cold.*` cell needs; `gates/spark.hashes.json` holds the same prompts' hashes on a GB10 (equal), and
-`gates/control.hashes.json` the earlier reference on the control pack, which this pin reproduces.
-`gates/conformance.json` is the conformance profile upstream's `tools/conformance.py` runs against the served
-window. The refusal and quality side has its own harness in [`eval/`](eval/README.md): deterministic suites scored
-against any served endpoint, both packs with identical flags, aggregates only in the committed
-[report](eval/REPORT.md).
+`gates/hashes.json` holds the shipped pack's token hashes on one 6000 (`*`, and the `w4a4`, `fast` and `moe-fp4` rows)
+and the cold 8K row the bench's `cold.*` cell needs; `gates/spark.hashes.json` holds the same prompts' hashes on a
+GB10 (equal), and `gates/control.hashes.json` the earlier reference on the control pack, which this pin reproduces.
+`gates/conformance.json` is the conformance profile upstream's `tools/conformance.py` runs against the served window.
+The refusal and quality side has its own harness in [`eval/`](eval/README.md): deterministic suites scored against any
+served endpoint, both packs with identical flags, aggregates only in the committed [report](eval/REPORT.md).
 
 ## Run
 

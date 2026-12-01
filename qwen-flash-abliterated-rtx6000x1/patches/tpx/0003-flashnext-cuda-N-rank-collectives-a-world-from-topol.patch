@@ -1,0 +1,2155 @@
+From f32216cf3761d0933ca00458a22ae8d219bf70bb Mon Sep 17 00:00:00 2001
+From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
+Date: Tue, 1 Dec 2026 17:13:06 +0000
+Subject: [PATCH 3/4] flashnext: cuda: N-rank collectives, a world from
+ topology and an exact one-shot peer all-reduce
+
+A world comes from topology: each rank reports its host boot id and device UUID over a star of control links
+(rank 0 accepts the others in rank order), and every rank agrees on the same table. NCCL serves the world when
+every device is distinct; peers serve it when every rank is on one host. A BF16 all-reduce goes to the peers at or
+below 256 KiB, or whenever NCCL cannot serve (two ranks on one device), and to NCCL above.
+
+Both paths sum in fixed rank order: FP32 from rank 0 up, rounded once to BF16, so every rank gets the same bits on
+every run. The peer path is one graph-capturable kernel: IPC-mapped buffers, each block pushes its units to every
+peer and waits on per-block release/acquire flags, the epoch lives on the device, and two parities let the next call
+start before a slow peer has read. The NCCL path (sumOrdered) sends each rank its share of every rank's terms, sums
+them in rank order (tf_rank_sum_bf16), then gathers the summed shares in place: ring traffic at any N.
+
+Collective holds world-1 links; the served engine still runs two ranks that replay the leader. tf-cuda-test
+tpx-allreduce RANK WORLD PORT is the device contract (exact sums, 5 runs bit-identical, 100 graph replays, timings).
+load_place moves to cuda/ for the disk identity; the peer kernel image links in tf_images after .data, so .rodata
+and .text keep base addresses, and the functions changed keep their base footprint in .text.
+---
+ zig/build/cuda_kernels.zig                    |   1 +
+ zig/kernels/cuda/peer_reduce.cu               | 100 +++++++
+ zig/src/core/contract/peer_reduce_records.zig |  14 +
+ zig/src/core/contract/registry_joins.zig      |   2 +
+ zig/src/cuda/kernels.zig                      |  14 +
+ .../load_place.zig}                           |   2 +-
+ zig/src/cuda/peer_reduce.zig                  | 172 +++++++++++
+ zig/src/cuda/root.zig                         |   4 +
+ .../families/flashnext/cuda_collective.zig    | 122 ++++++--
+ .../flashnext/cuda_collective_test.zig        | 234 +++++++++++++++
+ .../families/flashnext/cuda_lanes_load.zig    |   6 +-
+ zig/src/families/flashnext/cuda_launch.zig    |   6 +
+ .../flashnext/cuda_modelopt_experts.zig       |   4 +-
+ .../flashnext/cuda_moe_exchange_test.zig      |   3 +-
+ zig/src/families/flashnext/cuda_mtp.zig       |   4 +-
+ zig/src/families/flashnext/cuda_prompt.zig    |   4 +-
+ .../families/flashnext/cuda_prompt_load.zig   |   4 +-
+ .../families/flashnext/cuda_rank_engine.zig   |  11 +-
+ .../flashnext/cuda_rank_media_test.zig        |   4 +-
+ .../flashnext/cuda_rank_start_test.zig        |   4 +-
+ zig/src/families/flashnext/cuda_rank_wire.zig | 216 +++++++++++---
+ zig/src/families/flashnext/cuda_reduce.zig    |  49 ++++
+ .../flashnext/cuda_split_lane_test.zig        |   3 +-
+ zig/src/families/flashnext/cuda_world.zig     | 134 +++++++++
+ .../families/flashnext/cuda_world_test.zig    | 147 ++++++++++
+ zig/src/native/cuda_disk.zig                  |   7 +-
+ zig/tests/cuda/contract_limits.zig            |   2 +-
+ zig/tests/cuda/flashnext_fidelity_tests.zig   |   2 +-
+ zig/tests/cuda/flashnext_model_rank_tests.zig |   2 +-
+ zig/tests/cuda/flashnext_rank_tests.zig       |   4 +-
+ zig/tests/cuda/flashnext_window_tests.zig     |   2 +-
+ zig/tests/cuda/main.zig                       |   1 +
+ zig/tests/cuda/main_usage.zig                 |   1 +
+ zig/tests/cuda/tpx_allreduce_tests.zig        | 266 ++++++++++++++++++
+ 34 files changed, 1459 insertions(+), 92 deletions(-)
+ create mode 100644 zig/kernels/cuda/peer_reduce.cu
+ create mode 100644 zig/src/core/contract/peer_reduce_records.zig
+ rename zig/src/{families/flashnext/cuda_load_place.zig => cuda/load_place.zig} (98%)
+ create mode 100644 zig/src/cuda/peer_reduce.zig
+ create mode 100644 zig/src/families/flashnext/cuda_collective_test.zig
+ create mode 100644 zig/src/families/flashnext/cuda_reduce.zig
+ create mode 100644 zig/src/families/flashnext/cuda_world.zig
+ create mode 100644 zig/src/families/flashnext/cuda_world_test.zig
+ create mode 100644 zig/tests/cuda/tpx_allreduce_tests.zig
+
+diff --git a/zig/build/cuda_kernels.zig b/zig/build/cuda_kernels.zig
+index f3b1030c..3db53dea 100644
+--- a/zig/build/cuda_kernels.zig
++++ b/zig/build/cuda_kernels.zig
+@@ -109,6 +109,7 @@ pub const kernels = [_]Kernel{
+     .{ .name = "nvfp4_experts", .flags = &.{"-O3"} }, // nvfp4/experts.cu's device code, the NVFP4 expert kernels
+     .{ .name = "nvfp4_experts32", .flags = &.{"-O3"} }, // ours: GLM's routed experts at block 32 with csf0 scales
+     .{ .name = "rank_sum", .flags = &.{"-O3"} }, // ours: the rank-order sum of a reduce-scatter (rank_scatter.zig)
++    .{ .name = "peer_reduce", .flags = &.{"-O3"} }, // ours: the N-rank BF16 all-reduce's rank-order sums (peer_reduce.zig)
+     .{ .name = "lane_gemv", .flags = &.{"-O3"} }, // ours: qmm_group's arithmetic, a column tile's K slices in one CTA
+     .{ .name = "sample", .flags = &.{ "-O3", "--fmad=false", "--ftz=false" } }, // ours: the Metal engine's keyed draws
+     .{ .name = "train", .flags = &.{"-O3"} }, // ours: Sliding Weights' learning step (train.metal's kernels)
+diff --git a/zig/kernels/cuda/peer_reduce.cu b/zig/kernels/cuda/peer_reduce.cu
+new file mode 100644
+index 00000000..bf3fcd78
+--- /dev/null
++++ b/zig/kernels/cuda/peer_reduce.cu
+@@ -0,0 +1,100 @@
++// N-rank BF16 all-reduce (peer_reduce.zig): every rank's terms added in FP32 rank 0 first, rounded to BF16 once.
++#include <cuda_bf16.h>
++#include <stdint.h>
++
++namespace tf_peer {
++
++constexpr int max_world = 8;  // a launch takes at most 64 blocks (peer_reduce.zig's max_blocks)
++constexpr long long ptrs_at = 0;     // the ranks' buffer bases as this rank maps them, own at its rank
++constexpr long long epoch_at = 64;   // the last finished call's epoch
++constexpr long long done_at = 128;   // blocks finished in the running call
++constexpr long long flags_at = 256;  // [64 blocks][max_world]: the epoch each sender's block last raised here
++constexpr long long data_at = 4096;  // [2 parities][world][cap]: each sender's terms
++
++// Eight BF16 terms added into eight FP32 sums.
++__device__ __forceinline__ void add8(float* acc, uint4 v, bool first) {
++    const __nv_bfloat162* h = reinterpret_cast<const __nv_bfloat162*>(&v);
++#pragma unroll
++    for (int j = 0; j < 4; ++j) {
++        const float2 f = __bfloat1622float2(h[j]);
++        acc[2 * j] = first ? f.x : __fadd_rn(acc[2 * j], f.x);
++        acc[2 * j + 1] = first ? f.y : __fadd_rn(acc[2 * j + 1], f.y);
++    }
++}
++
++__device__ __forceinline__ uint4 round8(const float* acc) {
++    uint4 out;
++    __nv_bfloat162* h = reinterpret_cast<__nv_bfloat162*>(&out);
++#pragma unroll
++    for (int j = 0; j < 4; ++j) h[j] = __floats2bfloat162_rn(acc[2 * j], acc[2 * j + 1]);
++    return out;
++}
++
++__device__ __forceinline__ void store_release(unsigned* p, unsigned v) {
++    asm volatile("st.release.sys.global.u32 [%0], %1;" ::"l"(p), "r"(v) : "memory");
++}
++
++__device__ __forceinline__ unsigned load_acquire(const unsigned* p) {
++    unsigned v;
++    asm volatile("ld.acquire.sys.global.u32 %0, [%1];" : "=r"(v) : "l"(p) : "memory");
++    return v;
++}
++
++}  // namespace tf_peer
++
++// A block's units to slot `rank` at each peer, its flag raised there, the peers' awaited, then summed into out.
++extern "C" __global__ void __launch_bounds__(256)
++    tf_peer_sum_bf16(const uint4* in, uint4* out, long long units, char* local, int world, int rank, long long cap) {
++    using namespace tf_peer;
++    char* const* bases = reinterpret_cast<char* const*>(local + ptrs_at);
++    unsigned* epoch_word = reinterpret_cast<unsigned*>(local + epoch_at);
++    const unsigned epoch = *epoch_word + 1u;
++    const long long parity = static_cast<long long>(epoch & 1u) * world * cap;
++    const long long per = (units + gridDim.x - 1) / gridDim.x;
++    const long long lo = per * blockIdx.x;
++    const long long hi = lo + per < units ? lo + per : units;
++    for (int r = 0; r < world; ++r) {
++        if (r == rank) continue;
++        uint4* slot = reinterpret_cast<uint4*>(bases[r] + data_at + parity + rank * cap);
++        for (long long i = lo + threadIdx.x; i < hi; i += blockDim.x) slot[i] = in[i];
++    }
++    __threadfence_system();
++    __syncthreads();
++    const int t = threadIdx.x;
++    if (t < world && t != rank)
++        store_release(reinterpret_cast<unsigned*>(bases[t] + flags_at) + blockIdx.x * max_world + rank, epoch);
++    if (t < world && t != rank) {
++        const unsigned* flag = reinterpret_cast<const unsigned*>(local + flags_at) + blockIdx.x * max_world + t;
++        const long long start = clock64();
++        while (static_cast<int>(load_acquire(flag) - epoch) < 0)
++            if (clock64() - start > (1ll << 35)) __trap();  // about 15 s: a peer is gone, fail rather than hang
++    }
++    __syncthreads();
++    const char* mine = local + data_at + parity;
++    for (long long i = lo + threadIdx.x; i < hi; i += blockDim.x) {
++        float acc[8];
++        for (int r = 0; r < world; ++r) {
++            const uint4 v = r == rank ? in[i] : __ldcg(reinterpret_cast<const uint4*>(mine + r * cap) + i);
++            add8(acc, v, r == 0);
++        }
++        out[i] = round8(acc);
++    }
++    __syncthreads();
++    if (t == 0) {
++        unsigned* done = reinterpret_cast<unsigned*>(local + done_at);
++        if (atomicAdd(done, 1u) + 1u == gridDim.x) {  // the last block: every block has read the old epoch
++            *done = 0u;
++            *epoch_word = epoch;
++        }
++    }
++}
++
++// The NCCL path's sum of this rank's share: peers' terms from slot r of `peers` (n units apart), its own from `own`.
++extern "C" __global__ void __launch_bounds__(256)
++    tf_rank_sum_bf16(const uint4* __restrict__ peers, const uint4* own, int world, int me, long long n, uint4* out) {
++    for (long long i = blockIdx.x * 256LL + threadIdx.x; i < n; i += static_cast<long long>(gridDim.x) * 256) {
++        float acc[8];
++        for (int r = 0; r < world; ++r) tf_peer::add8(acc, r == me ? own[i] : peers[r * n + i], r == 0);
++        out[i] = tf_peer::round8(acc);
++    }
++}
+diff --git a/zig/src/core/contract/peer_reduce_records.zig b/zig/src/core/contract/peer_reduce_records.zig
+new file mode 100644
+index 00000000..59e80024
+--- /dev/null
++++ b/zig/src/core/contract/peer_reduce_records.zig
+@@ -0,0 +1,14 @@
++//! The N-rank BF16 all-reduce's kernels (peer_reduce.cu): the one-shot peer sum and the NCCL path's share sum.
++const registry = @import("registry.zig");
++const limits = @import("limits.zig");
++
++fn usage(regs: [5]u32) [limits.sms.len]limits.Usage {
++    var out: [limits.sms.len]limits.Usage = undefined;
++    for (&out, regs) |*u, r| u.* = .{ .regs = r, .static = 0, .bound = 256 };
++    return out;
++}
++
++pub const records = [_]registry.CudaRecord{
++    .{ .launch = .{ .name = "peer_reduce tf_peer_sum_bf16", .symbol = "tf_peer_sum_bf16", .image = "peer_reduce", .threads = 256 }, .usage = usage(.{ 48, 40, 40, 40, 40 }) },
++    .{ .launch = .{ .name = "peer_reduce tf_rank_sum_bf16", .symbol = "tf_rank_sum_bf16", .image = "peer_reduce", .threads = 256 }, .usage = usage(.{ 32, 37, 37, 34, 34 }) },
++};
+diff --git a/zig/src/core/contract/registry_joins.zig b/zig/src/core/contract/registry_joins.zig
+index f82fced7..44bfe0fe 100644
+--- a/zig/src/core/contract/registry_joins.zig
++++ b/zig/src/core/contract/registry_joins.zig
+@@ -160,6 +160,7 @@ pub const all_cuda = @import("qmmf_prompt_records.zig").records ++
+     @import("flashnext_qsa_tc_records.zig").records ++
+     @import("flashnext_dense_tma_records.zig").records ++
+     @import("flashnext_attn_splitkv_records.zig").records ++
++    @import("peer_reduce_records.zig").records ++
+     landed_cuda ++
+     dsv41_pending ++
+     @import("inc4_pending.zig").trees ++
+@@ -180,6 +181,7 @@ test {
+     _ = @import("flashnext_qsa_tc_records.zig");
+     _ = @import("flashnext_dense_tma_records.zig");
+     _ = @import("flashnext_attn_splitkv_records.zig");
++    _ = @import("peer_reduce_records.zig");
+     _ = @import("inkling2_cuda_records.zig");
+     _ = @import("inkling2_attention_metal_records.zig");
+     _ = @import("inkling2_glue_metal_records.zig");
+diff --git a/zig/src/cuda/kernels.zig b/zig/src/cuda/kernels.zig
+index ef6d4d1a..1550c332 100644
+--- a/zig/src/cuda/kernels.zig
++++ b/zig/src/cuda/kernels.zig
+@@ -9,6 +9,19 @@ fn Blob(comptime import_name: []const u8) type {
+     };
+ }
+ 
++/// tf_images on ELF: after .data, so .text and every section before it keep the base build's addresses.
++const late = if (@import("builtin").object_format == .elf) "tf_images" else if (@import("builtin").object_format == .macho) "__DATA,__data" else ".data";
++
++/// An image the tpx series adds, in `late` and padded to whole pages so the sections after it move by whole pages.
++fn LateBlob(comptime import_name: []const u8) type {
++    return struct {
++        const raw = @embedFile(import_name);
++        const pad = std.mem.alignForward(usize, raw.len, 4096) - raw.len;
++        var padded: [raw.len + pad]u8 align(16) linksection(late) = raw.* ++ @as([pad]u8, @splat(0));
++        pub const bytes: []const u8 = padded[0..raw.len];
++    };
++}
++
+ /// False in host-only builds (no nvcc, no prebuilt fatbins); every image is then empty.
+ pub const available = options.with_kernels;
+ /// The one SM (10 * major + minor) every image is built for (-Dgpu), or null for a build that holds several.
+@@ -84,6 +97,7 @@ pub const experts_mxfp4: []const u8 = if (available) &Blob("fatbin_experts_mxfp4
+ pub const nvfp4_experts: []const u8 = if (available) &Blob("fatbin_nvfp4_experts").bytes else &.{};
+ pub const nvfp4_experts32: []const u8 = if (available) &Blob("fatbin_nvfp4_experts32").bytes else &.{};
+ pub const rank_sum: []const u8 = if (available) &Blob("fatbin_rank_sum").bytes else &.{};
++pub const peer_reduce: []const u8 = if (available) LateBlob("fatbin_peer_reduce").bytes else &.{};
+ pub const sample: []const u8 = if (available) &Blob("fatbin_sample").bytes else &.{};
+ pub const train: []const u8 = if (available) &Blob("fatbin_train").bytes else &.{};
+ pub const qwen35: []const u8 = if (available) &Blob("fatbin_qwen35").bytes else &.{};
+diff --git a/zig/src/families/flashnext/cuda_load_place.zig b/zig/src/cuda/load_place.zig
+similarity index 98%
+rename from zig/src/families/flashnext/cuda_load_place.zig
+rename to zig/src/cuda/load_place.zig
+index f57d86a6..d447a456 100644
+--- a/zig/src/families/flashnext/cuda_load_place.zig
++++ b/zig/src/cuda/load_place.zig
+@@ -11,7 +11,7 @@ pub const section = if (placed) "tf_load" else switch (builtin.object_format) {
+ };
+ 
+ /// Pads tf_load to whole pages, so .plt and the data keep base's page offsets: 4096 less its size past a page.
+-const tail = 3216;
++const tail = 1920;
+ 
+ comptime {
+     if (placed) asm (std.fmt.comptimePrint(".pushsection tf_load,\"ax\",@progbits\n.skip {d}, 0xcc\n.popsection", .{tail}));
+diff --git a/zig/src/cuda/peer_reduce.zig b/zig/src/cuda/peer_reduce.zig
+new file mode 100644
+index 00000000..4a7102f5
+--- /dev/null
++++ b/zig/src/cuda/peer_reduce.zig
+@@ -0,0 +1,172 @@
++//! A one-shot BF16 all-reduce over IPC-mapped peer buffers: ranks on one host, a peer on the same device too.
++const std = @import("std");
++const platform = @import("sys");
++const driver = @import("driver.zig");
++const module = @import("module.zig");
++const launch_ = @import("launch.zig");
++const stream_ = @import("stream.zig");
++const kernels = @import("kernels.zig");
++
++const Driver = driver.Driver;
++const Stream = stream_.Stream;
++
++/// Ranks a buffer serves at most (peer_reduce.cu's max_world).
++pub const max_world = 8;
++/// Blocks a launch takes at most: each owns one flag a sender (peer_reduce.cu's max_blocks).
++pub const max_blocks = 64;
++const threads = 256;
++const ptrs_at = 0; // peer_reduce.cu's layout: the bases, the epoch and done words, the flags, then the slots
++const flags_at = 256;
++const data_at = 4096;
++comptime {
++    std.debug.assert(flags_at + max_blocks * max_world * 4 <= data_at and ptrs_at + max_world * 8 <= 64);
++}
++
++/// The bytes one launch reduces at most, a sender's slot: a decode round's rows and short prompts in one call.
++pub const slot_bytes: usize = 256 << 10;
++
++/// A rank's buffer: the header and flags, then two parities of `world` slots of `cap` bytes.
++pub fn bufferBytes(world: usize, cap: usize) usize {
++    return data_at + 2 * world * cap;
++}
++
++/// Blocks for `units` 16-byte units: a unit a thread, at least one block and at most max_blocks.
++pub fn blocks(units: usize) u32 {
++    return @intCast(std.math.clamp((units + threads - 1) / threads, 1, max_blocks));
++}
++
++/// Launches a call of `bytes` takes: whole slots of `cap`, then the rest; none for an empty call.
++pub fn launches(bytes: usize, cap: usize) usize {
++    return (bytes + cap - 1) / cap;
++}
++
++/// CUipcMemHandle and the three driver calls, looked up apart from `abi.Api` as the P2P report's are.
++pub const Handle = extern struct { reserved: [64]u8 };
++const Ipc = struct {
++    cuIpcGetMemHandle: *const fn (*Handle, u64) callconv(.c) c_int,
++    cuIpcOpenMemHandle_v2: *const fn (*u64, Handle, c_uint) callconv(.c) c_int,
++    cuIpcCloseMemHandle: *const fn (u64) callconv(.c) c_int,
++};
++const lazy_peer_access: c_uint = 1; // CU_IPC_MEM_LAZY_ENABLE_PEER_ACCESS
++
++/// tf_peer_sum_bf16 and tf_rank_sum_bf16 (peer_reduce.cu).
++pub const Kernels = struct {
++    mod: module.Module,
++    sum: module.Function,
++    rank_sum: module.Function,
++
++    pub fn load(d: *const Driver) !Kernels {
++        if (!kernels.available) return error.BuiltWithoutKernels;
++        var mod = try module.Module.load(d, kernels.peer_reduce);
++        errdefer mod.unload();
++        return .{ .mod = mod, .sum = try mod.function("tf_peer_sum_bf16"), .rank_sum = try mod.function("tf_rank_sum_bf16") };
++    }
++
++    pub fn unload(k: *Kernels) void {
++        k.mod.unload();
++    }
++
++    /// out[i] of `count` BF16: the ranks' terms in FP32 rank 0 first, `peers`' slot r (count apart), `own` for `me`.
++    pub fn rankSum(k: *const Kernels, s: Stream, peers: u64, own: u64, world: usize, me: usize, count: usize, out: u64) !void {
++        if (count % 8 != 0 or world == 0 or world > max_world or me >= world) return error.Invalid;
++        if (count == 0) return;
++        const units = count / 8;
++        var a: launch_.Args = .{};
++        for ([_]u64{ peers, own }) |v| a.add(v);
++        a.add(@as(c_int, @intCast(world)));
++        a.add(@as(c_int, @intCast(me)));
++        a.add(@as(i64, @intCast(units)));
++        a.add(out);
++        const grid: u32 = @intCast(@min((units + 255) / 256, 4096));
++        try launch_.launch(k.rank_sum, .{ .grid = .{ .x = grid, .y = 1, .z = 1 }, .block = .{ .x = 256, .y = 1, .z = 1 } }, s, &a);
++    }
++};
++
++pub const PeerReduce = struct {
++    d: *const Driver,
++    lib: platform.DynLib,
++    ipc: Ipc,
++    /// Kernels.sum, from a module the caller keeps loaded while this lives.
++    sum_fn: module.Function,
++    local: u64,
++    /// Each rank's buffer as this rank maps it; its own at `rank`.
++    bases: [max_world]u64 = @splat(0),
++    rank: usize,
++    world: usize,
++    cap: usize,
++
++    /// A zeroed buffer for `world` slots of `cap` bytes; `open` maps the peers' once every rank holds one.
++    pub fn init(d: *const Driver, sum_fn: module.Function, rank: usize, world: usize, cap: usize) !PeerReduce {
++        if (world == 0 or world > max_world or rank >= world or cap == 0 or cap % 16 != 0) return error.BadRank;
++        var lib = platform.DynLib.open(platform.cuda_driver) catch return error.MissingSymbol;
++        errdefer lib.close();
++        var ipc: Ipc = undefined;
++        const info = @typeInfo(Ipc).@"struct";
++        inline for (info.field_names, info.field_types) |name, T| @field(ipc, name) = lib.lookup(T, name) orelse return error.MissingSymbol;
++        const bytes = bufferBytes(world, cap);
++        var local: u64 = 0;
++        try d.check(d.api.cuMemAlloc_v2(&local, bytes), "cuMemAlloc_v2"); // its own allocation, so its handle maps it whole
++        errdefer _ = d.api.cuMemFree_v2(local);
++        try d.check(d.api.cuMemsetD8_v2(local, 0, bytes), "cuMemsetD8_v2");
++        var p: PeerReduce = .{ .d = d, .lib = lib, .ipc = ipc, .sum_fn = sum_fn, .local = local, .rank = rank, .world = world, .cap = cap };
++        p.bases[rank] = local;
++        return p;
++    }
++
++    pub fn handle(p: *const PeerReduce) !Handle {
++        var h: Handle = undefined;
++        try p.d.check(p.ipc.cuIpcGetMemHandle(&h, p.local), "cuIpcGetMemHandle");
++        return h;
++    }
++
++    /// Maps every other rank's buffer from `handles` (rank order) and records the bases where the kernel reads them.
++    pub fn open(p: *PeerReduce, handles: []const Handle) !void {
++        if (handles.len != p.world) return error.BadRank;
++        for (handles, 0..) |h, r| {
++            if (r == p.rank or p.bases[r] != 0) continue;
++            try p.d.check(p.ipc.cuIpcOpenMemHandle_v2(&p.bases[r], h, lazy_peer_access), "cuIpcOpenMemHandle_v2");
++        }
++        try p.d.check(p.d.api.cuMemcpyHtoD_v2(p.local + ptrs_at, &p.bases, @sizeOf(@TypeOf(p.bases))), "cuMemcpyHtoD_v2");
++    }
++
++    pub fn deinit(p: *PeerReduce) void {
++        for (p.bases[0..p.world], 0..) |b, r| if (r != p.rank and b != 0) {
++            _ = p.ipc.cuIpcCloseMemHandle(b);
++        };
++        _ = p.d.api.cuMemFree_v2(p.local);
++        p.lib.close();
++    }
++
++    /// `count` BF16 at `in` summed over the ranks into `out` (may be `in`); every rank makes the same calls in order.
++    pub fn sum(p: *const PeerReduce, s: Stream, in: u64, out: u64, count: usize) !void {
++        if (count % 8 != 0 or in % 16 != 0 or out % 16 != 0) return error.Invalid;
++        const bytes = count * 2;
++        var at: usize = 0;
++        while (at < bytes) : (at += p.cap) try p.once(s, in + at, out + at, @min(p.cap, bytes - at) / 16);
++    }
++
++    fn once(p: *const PeerReduce, s: Stream, in: u64, out: u64, units: usize) !void {
++        var a: launch_.Args = .{};
++        a.add(in);
++        a.add(out);
++        a.add(@as(i64, @intCast(units)));
++        a.add(p.local);
++        a.add(@as(c_int, @intCast(p.world)));
++        a.add(@as(c_int, @intCast(p.rank)));
++        a.add(@as(i64, @intCast(p.cap)));
++        try launch_.launch(p.sum_fn, .{ .grid = .{ .x = blocks(units), .y = 1, .z = 1 }, .block = .{ .x = threads, .y = 1, .z = 1 } }, s, &a);
++    }
++};
++
++test "a call's launches cover it in whole slots, each launch's blocks within the flags" {
++    try std.testing.expectEqual(@as(usize, 0), launches(0, slot_bytes));
++    try std.testing.expectEqual(@as(usize, 1), launches(16 * 2560 * 2, slot_bytes)); // a 16-row decode round
++    try std.testing.expectEqual(@as(usize, 1), launches(slot_bytes, slot_bytes));
++    try std.testing.expectEqual(@as(usize, 2), launches(slot_bytes + 16, slot_bytes));
++    try std.testing.expectEqual(@as(usize, 160), launches(8192 * 2560 * 2, slot_bytes)); // a cold 8K pass's reduce
++    try std.testing.expectEqual(@as(u32, 1), blocks(1));
++    try std.testing.expectEqual(@as(u32, 2), blocks(2560 * 2 / 16)); // one row: 320 units
++    try std.testing.expectEqual(@as(u32, max_blocks), blocks(slot_bytes / 16));
++    try std.testing.expectEqual(@as(u32, max_blocks), blocks(1 << 30));
++    try std.testing.expectEqual(@as(usize, 4096 + 2 * 3 * slot_bytes), bufferBytes(3, slot_bytes));
++}
+diff --git a/zig/src/cuda/root.zig b/zig/src/cuda/root.zig
+index e28ab33c..dc492f47 100644
+--- a/zig/src/cuda/root.zig
++++ b/zig/src/cuda/root.zig
+@@ -65,6 +65,9 @@ pub const experts32 = @import("experts32.zig");
+ pub const experts_waves = @import("experts_waves.zig");
+ pub const sample = @import("sample.zig");
+ pub const rank_scatter = @import("rank_scatter.zig");
++pub const peer_reduce = @import("peer_reduce.zig");
++/// tf_load: load-only code linked after .text, so decode code keeps the base build's addresses.
++pub const load_place = @import("load_place.zig");
+ pub const relay_plan = @import("relay_plan.zig");
+ pub const tp_group = @import("tp_group.zig");
+ pub const tp_watch = @import("tp_watch.zig");
+@@ -136,6 +139,7 @@ test {
+     _ = @import("roce_pairs.zig");
+     _ = @import("roce_pair_rule.zig");
+     _ = @import("rank_scatter.zig");
++    _ = @import("peer_reduce.zig");
+     _ = @import("relay_plan.zig");
+     _ = launch;
+     _ = abi;
+diff --git a/zig/src/families/flashnext/cuda_collective.zig b/zig/src/families/flashnext/cuda_collective.zig
+index b24d45d3..83a9c007 100644
+--- a/zig/src/families/flashnext/cuda_collective.zig
++++ b/zig/src/families/flashnext/cuda_collective.zig
+@@ -1,7 +1,9 @@
+-//! One two-rank NCCL owner. Nonblocking initialization and collectives observe the control peer and a deadline.
++//! The ranks' NCCL owner. Nonblocking initialization and collectives observe the control peers and a deadline.
+ const std = @import("std");
+ const cuda = @import("cuda");
++const place = cuda.load_place;
+ const wire = @import("cuda_rank_wire.zig");
++const world_ = @import("cuda_world.zig");
+ const nccl = cuda.nccl;
+ 
+ const Advanced = struct {
+@@ -15,30 +17,32 @@ pub const Collective = struct {
+     lib: nccl.Library,
+     api: Advanced,
+     comm: nccl.Comm = null,
+-    link: wire.Link,
++    /// Rank 0's link to each other rank in rank order, or another rank's one link to rank 0 (wire.starLinks).
++    links: [wire.max_ranks - 1]wire.Link = undefined,
++    world: usize = 2,
+     timeout_ms: u64,
+     rank: usize = 0,
+     failed: bool = false,
+ 
+-    /// `link` has completed the source/settings handshake; it stays owned by the caller.
+-    pub fn init(link: wire.Link, rank: usize, timeout_ms: u64) !Collective {
+-        if (rank > 1 or timeout_ms == 0) return error.BadRank;
+-        var c: Collective = .{ .lib = try nccl.Library.open(), .api = undefined, .link = link, .timeout_ms = timeout_ms, .rank = rank };
++    /// `links` have completed the source/settings handshake and stay the caller's; `world` is the topology's.
++    pub fn init(links: []const wire.Link, world: usize, rank: usize, timeout_ms: u64) !Collective {
++        if (world < 2 or world > wire.max_ranks or rank >= world or timeout_ms == 0) return error.BadRank;
++        if (links.len != wire.starLinks(rank, world)) return error.BadRank;
++        var c: Collective = .{ .lib = try nccl.Library.open(), .api = undefined, .world = world, .timeout_ms = timeout_ms, .rank = rank };
++        @memcpy(c.links[0..links.len], links);
+         errdefer c.lib.close();
+         try c.lib.requireSupportedVersion();
+         const info = @typeInfo(Advanced).@"struct";
+         inline for (info.field_names, info.field_types) |name, T| @field(c.api, name) = c.lib.lib.lookup(T, name) orelse return error.MissingSymbol;
+-        var diag = cuda.p2p_report.begin(rank, 2);
++        var diag = cuda.p2p_report.begin(rank, world);
+         defer diag.end();
+         var id: nccl.UniqueId = undefined;
+         const until = wire.deadline(timeout_ms);
+-        if (rank == 0) {
+-            try c.lib.check(c.lib.api.ncclGetUniqueId(&id), "ncclGetUniqueId");
+-            try link.send(std.mem.asBytes(&id), until);
+-        } else try link.receive(std.mem.asBytes(&id), until);
++        if (rank == 0) try c.lib.check(c.lib.api.ncclGetUniqueId(&id), "ncclGetUniqueId");
++        try shareId(links, rank, &id, until);
+         var config: nccl.Config = .{};
+         errdefer c.abort();
+-        try c.submitted(c.api.ncclCommInitRankConfig(&c.comm, 2, id, @intCast(rank), &config));
++        try c.submitted(c.api.ncclCommInitRankConfig(&c.comm, @intCast(world), id, @intCast(rank), &config));
+         try c.wait(null, until);
+         cuda.p2p_report.afterInit(&diag, .{ .lib = &c.lib, .comm = c.comm }); // no driver here: no probe
+         return c;
+@@ -63,10 +67,20 @@ pub const Collective = struct {
+         return c.lib.check(result, "NCCL nonblocking operation");
+     }
+ 
+-    fn wait(c: *Collective, stream: ?cuda.Stream, until: u64) !void {
++    /// The links this rank holds: rank 0's to every other rank, any other rank's to rank 0.
++    pub fn peerLinks(c: *const Collective) []const wire.Link {
++        return c.links[0..wire.starLinks(c.rank, c.world)];
++    }
++
++    inline fn checkPeers(c: *const Collective) !void {
++        for (c.peerLinks()) |l| try l.checkPeer();
++    }
++
++    fn wait(c: *Collective, stream: ?cuda.Stream, until: u64) linksection(place.section) !void {
++        place.hold(1136); // the bytes it took in .text before the series (cuda/load_place.zig)
+         errdefer c.abort();
+         while (true) {
+-            try c.link.checkPeer();
++            try c.checkPeers();
+             if (wire.now() >= until) return error.RankTimeout;
+             var state: nccl.Result = 0;
+             try c.lib.check(c.api.ncclCommGetAsyncError(c.comm, &state), "ncclCommGetAsyncError");
+@@ -89,7 +103,7 @@ pub const Collective = struct {
+     pub fn benchmarkShape(c: *Collective) !nccl.Shape {
+         if (c.failed or c.comm == null) return error.RankDisconnected;
+         const actual = try c.lib.shape(c.comm);
+-        if (actual.world != 2) return error.BadRank;
++        if (actual.world != c.world) return error.BadRank;
+         return actual;
+     }
+ 
+@@ -101,7 +115,7 @@ pub const Collective = struct {
+         defer dev.free();
+         errdefer c.abort();
+         try dev.uploadAsync(shape.rank * size, std.mem.asBytes(&mine), stream.handle);
+-        try c.link.checkPeer();
++        try c.checkPeers();
+         try c.submitted(c.lib.api.ncclAllGather(dev.ptr + shape.rank * size, dev.ptr, size, .u8, c.comm, stream.handle));
+         try c.wait(null, wire.deadline(c.timeout_ms));
+         try c.finish(stream);
+@@ -118,19 +132,21 @@ pub const Collective = struct {
+         return c.gatherType(stream, local, out, count, .f32);
+     }
+ 
+-    fn gatherType(c: *Collective, stream: cuda.Stream, local: u64, out: u64, count: usize, dtype: nccl.DataType) !void {
++    fn gatherType(c: *Collective, stream: cuda.Stream, local: u64, out: u64, count: usize, dtype: nccl.DataType) linksection(place.section) !void {
++        place.hold(608); // the bytes it took in .text before the series (cuda/load_place.zig)
+         if (c.failed or c.comm == null) return error.RankDisconnected;
+         if (count == 0) return;
+         errdefer c.abort();
+-        try c.link.checkPeer();
++        try c.links[0].checkPeer(); // as sum's
+         try c.submitted(c.lib.api.ncclAllGather(local, out, count, dtype, c.comm, stream.handle));
+         try c.wait(null, wire.deadline(c.timeout_ms));
+     }
+ 
+-    pub fn broadcast(c: *Collective, stream: cuda.Stream, values: u64, bytes: usize) !void {
++    pub fn broadcast(c: *Collective, stream: cuda.Stream, values: u64, bytes: usize) linksection(place.section) !void {
++        place.hold(592); // the bytes it took in .text before the series (cuda/load_place.zig)
+         if (c.failed or c.comm == null) return error.RankDisconnected;
+         errdefer c.abort();
+-        try c.link.checkPeer();
++        try c.links[0].checkPeer(); // as sum's
+         try c.submitted(c.lib.api.ncclBroadcast(values, values, bytes, .u8, 0, c.comm, stream.handle));
+         try c.wait(null, wire.deadline(c.timeout_ms));
+     }
+@@ -140,7 +156,7 @@ pub const Collective = struct {
+         if (c.failed or c.comm == null) return error.RankDisconnected;
+         if (count == 0) return;
+         errdefer c.abort();
+-        try c.link.checkPeer();
++        try c.links[0].checkPeer(); // early check on one link; wait checks every link (decode code kept as before)
+         try c.submitted(c.lib.api.ncclAllReduce(values, values, count, .f32, .sum, c.comm, stream.handle));
+         try c.wait(null, wire.deadline(c.timeout_ms));
+     }
+@@ -150,8 +166,70 @@ pub const Collective = struct {
+         if (c.failed or c.comm == null) return error.RankDisconnected;
+         if (count == 0) return;
+         errdefer c.abort();
+-        try c.link.checkPeer();
++        try c.links[0].checkPeer(); // as sum's
+         try c.submitted(c.api.ncclReduceScatter(values, values + c.rank * count * 4, count, .f32, .sum, c.comm, stream.handle));
+         try c.wait(null, wire.deadline(c.timeout_ms));
+     }
++    /// BF16 `values` summed over the ranks in rank order (FP32, rounded once), left in place on every rank.
++    pub fn sumOrdered(c: *Collective, k: *const cuda.peer_reduce.Kernels, stream: cuda.Stream, values: u64, count: usize, scratch: u64) !void {
++        if (c.failed or c.comm == null) return error.RankDisconnected;
++        if (count % world_.share_unit != 0) return error.UnexpectedTensor;
++        if (count == 0) return;
++        const mine = world_.share(count, c.world, c.rank);
++        const at = values + mine[0] * 2;
++        try c.group(Posts{ .c = c, .stream = stream, .values = values, .count = count, .scratch = scratch, .gather = false }, Posts.post);
++        errdefer c.abort();
++        if (mine[1] > mine[0]) try k.rankSum(stream, scratch, at, c.world, c.rank, mine[1] - mine[0], at);
++        try c.group(Posts{ .c = c, .stream = stream, .values = values, .count = count, .scratch = scratch, .gather = true }, Posts.post);
++    }
++
++    /// `post(ctx)`'s sends and receives as one group on the communicator, its end polled as a collective's.
++    fn group(c: *Collective, ctx: anytype, comptime post: fn (@TypeOf(ctx)) anyerror!void) !void {
++        if (c.failed or c.comm == null) return error.RankDisconnected;
++        errdefer c.abort();
++        try c.checkPeers();
++        try c.lib.check(c.lib.api.ncclGroupStart(), "ncclGroupStart");
++        post(ctx) catch |err| {
++            _ = c.lib.api.ncclGroupEnd();
++            return err;
++        };
++        try c.submitted(c.lib.api.ncclGroupEnd());
++        try c.wait(null, wire.deadline(c.timeout_ms));
++    }
++
++    /// sumOrdered's sends and receives: shares of terms into `scratch` (slot r: rank r's), or summed shares in place.
++    const Posts = struct {
++        c: *Collective,
++        stream: cuda.Stream,
++        values: u64,
++        count: usize,
++        scratch: u64,
++        gather: bool,
++
++        fn post(t: Posts) anyerror!void {
++            const c = t.c;
++            const mine = world_.share(t.count, c.world, c.rank);
++            const n = mine[1] - mine[0];
++            for (0..c.world) |peer| {
++                if (peer == c.rank) continue;
++                const theirs = world_.share(t.count, c.world, peer);
++                const to: c_int = @intCast(peer);
++                const send = if (t.gather) mine else theirs;
++                const recv_at = if (t.gather) t.values + theirs[0] * 2 else t.scratch + peer * n * 2;
++                const recv_n = if (t.gather) theirs[1] - theirs[0] else n;
++                if (send[1] > send[0]) try c.submitted(c.lib.api.ncclSend(t.values + send[0] * 2, send[1] - send[0], .bf16, to, c.comm, t.stream.handle));
++                if (recv_n > 0) try c.submitted(c.lib.api.ncclRecv(recv_at, recv_n, .bf16, to, c.comm, t.stream.handle));
++            }
++        }
++    };
+ };
++
++/// Rank 0's NCCL unique id to every other rank over its links; any other rank's from its link to rank 0.
++pub fn shareId(links: []const wire.Link, rank: usize, id: *nccl.UniqueId, until: u64) !void {
++    if (rank != 0) return links[0].receive(std.mem.asBytes(id), until);
++    for (links) |l| try l.send(std.mem.asBytes(id), until);
++}
++
++test {
++    if (@import("builtin").os.tag != .windows) _ = @import("cuda_collective_test.zig"); // over Unix socket pairs
++}
+diff --git a/zig/src/families/flashnext/cuda_collective_test.zig b/zig/src/families/flashnext/cuda_collective_test.zig
+new file mode 100644
+index 00000000..3993cab1
+--- /dev/null
++++ b/zig/src/families/flashnext/cuda_collective_test.zig
+@@ -0,0 +1,234 @@
++//! The N-rank collective over a faked NCCL and driver: world refusals, the id fan-out, the rank-order sum calls.
++const std = @import("std");
++const cuda = @import("cuda");
++const wire = @import("cuda_rank_wire.zig");
++const world_ = @import("cuda_world.zig");
++const collective_ = @import("cuda_collective.zig");
++const Collective = collective_.Collective;
++const nccl = cuda.nccl;
++const abi = cuda.abi;
++const expect = std.testing.expect;
++const expectEqual = std.testing.expectEqual;
++
++// Each NCCL call and launch in order, with an asynchronous state the waits read.
++const Fake = struct {
++    const Kind = enum { start, end, send, recv, launch };
++    const Call = struct { kind: Kind, ptr: u64 = 0, count: usize = 0, peer: c_int = -1, args: [6]u64 = @splat(0) };
++    var calls: [64]Call = undefined;
++    var len: usize = 0;
++    var state: nccl.Result = 0;
++    var aborts: usize = 0;
++
++    fn reset() void {
++        len = 0;
++        state = 0;
++        aborts = 0;
++    }
++    fn record(c: Call) void {
++        calls[len] = c;
++        len += 1;
++    }
++    fn start() callconv(.c) nccl.Result {
++        record(.{ .kind = .start });
++        return 0;
++    }
++    fn end() callconv(.c) nccl.Result {
++        record(.{ .kind = .end });
++        return nccl.in_progress; // a nonblocking communicator's group runs on
++    }
++    fn send(ptr: abi.DevicePtr, count: usize, t: nccl.DataType, peer: c_int, _: nccl.Comm, _: abi.Stream) callconv(.c) nccl.Result {
++        if (t != .bf16) return 4;
++        record(.{ .kind = .send, .ptr = ptr, .count = count, .peer = peer });
++        return 0;
++    }
++    fn recv(ptr: abi.DevicePtr, count: usize, t: nccl.DataType, peer: c_int, _: nccl.Comm, _: abi.Stream) callconv(.c) nccl.Result {
++        if (t != .bf16) return 4;
++        record(.{ .kind = .recv, .ptr = ptr, .count = count, .peer = peer });
++        return 0;
++    }
++    fn read(comptime T: type, args: ?[*]?*anyopaque, i: usize) T {
++        return @as(*const T, @ptrCast(@alignCast(args.?[i].?))).*;
++    }
++    fn launch(_: abi.Function, _: c_uint, _: c_uint, _: c_uint, _: c_uint, _: c_uint, _: c_uint, _: c_uint, _: abi.Stream, args: ?[*]?*anyopaque, _: ?[*]?*anyopaque) callconv(.c) abi.Result {
++        var c: Call = .{ .kind = .launch };
++        c.args = .{ read(u64, args, 0), read(u64, args, 1), @intCast(read(c_int, args, 2)), @intCast(read(c_int, args, 3)), @intCast(read(i64, args, 4)), read(u64, args, 5) };
++        record(c);
++        return 0;
++    }
++    fn asyncError(_: nccl.Comm, out: *nccl.Result) callconv(.c) nccl.Result {
++        out.* = state;
++        return 0;
++    }
++    fn abort(_: nccl.Comm) callconv(.c) nccl.Result {
++        aborts += 1;
++        return 0;
++    }
++};
++
++/// Socket pairs for the links of `rank` of `world`: live peers that send nothing.
++const Ends = struct {
++    fds: [wire.max_ranks - 1][2]c_int = undefined,
++    n: usize = 0,
++
++    fn open(rank: usize, world: usize) !Ends {
++        var e: Ends = .{};
++        for (0..wire.starLinks(rank, world)) |i| {
++            if (std.c.socketpair(std.posix.AF.UNIX, std.posix.SOCK.STREAM, 0, &e.fds[i]) != 0) return error.SocketPair;
++            e.n += 1;
++        }
++        return e;
++    }
++    fn links(e: *const Ends, out: *[wire.max_ranks - 1]wire.Link) []const wire.Link {
++        for (e.fds[0..e.n], 0..) |fd, i| out[i] = .{ .fd = fd[0] };
++        return out[0..e.n];
++    }
++    fn close(e: *const Ends) void {
++        for (e.fds[0..e.n]) |fd| for (fd) |x| {
++            _ = std.c.close(x);
++        };
++    }
++};
++
++/// Rank `rank` of `world`, its links the given ends, its NCCL faked.
++fn rig(links: []const wire.Link, world: usize, rank: usize) Collective {
++    var c: Collective = undefined;
++    c.failed = false;
++    c.comm = @ptrFromInt(0x1000);
++    c.world = world;
++    c.rank = rank;
++    c.timeout_ms = 200;
++    @memcpy(c.links[0..links.len], links);
++    c.lib.api.ncclGroupStart = Fake.start;
++    c.lib.api.ncclGroupEnd = Fake.end;
++    c.lib.api.ncclSend = Fake.send;
++    c.lib.api.ncclRecv = Fake.recv;
++    c.api.ncclCommGetAsyncError = Fake.asyncError;
++    c.api.ncclCommAbort = Fake.abort;
++    return c;
++}
++
++test "a collective's world is two to eight ranks, with the star's links for its rank" {
++    const l: wire.Link = .{ .fd = -1 };
++    try std.testing.expectError(error.BadRank, Collective.init(&.{l}, 1, 0, 1000));
++    try std.testing.expectError(error.BadRank, Collective.init(&.{l}, wire.max_ranks + 1, 1, 1000));
++    try std.testing.expectError(error.BadRank, Collective.init(&.{l}, 3, 3, 1000));
++    try std.testing.expectError(error.BadRank, Collective.init(&.{l}, 3, 0, 1000)); // rank 0 of 3 holds two links
++    try std.testing.expectError(error.BadRank, Collective.init(&.{ l, l }, 3, 1, 1000));
++    try std.testing.expectError(error.BadRank, Collective.init(&.{l}, 2, 1, 0));
++}
++
++fn receiveId(link: wire.Link, out: *nccl.UniqueId) void {
++    collective_.shareId(&.{link}, 1, out, wire.deadline(2000)) catch {
++        out.internal[0] = 0;
++    };
++}
++
++test "rank 0's unique id reaches every other rank of three" {
++    var fds: [2][2]c_int = undefined;
++    for (&fds) |*fd| try expect(std.c.socketpair(std.posix.AF.UNIX, std.posix.SOCK.STREAM, 0, fd) == 0);
++    defer for (fds) |fd| for (fd) |x| {
++        _ = std.c.close(x);
++    };
++    var id: nccl.UniqueId = undefined;
++    for (&id.internal, 0..) |*b, i| b.* = @truncate(i * 7 + 1);
++    var got: [2]nccl.UniqueId = undefined;
++    var threads: [2]std.Thread = undefined;
++    for (&threads, 0..) |*t, i| t.* = try std.Thread.spawn(.{}, receiveId, .{ wire.Link{ .fd = fds[i][1] }, &got[i] });
++    try collective_.shareId(&.{ .{ .fd = fds[0][0] }, .{ .fd = fds[1][0] } }, 0, &id, wire.deadline(2000));
++    for (threads) |t| t.join();
++    for (got) |g| try expect(std.mem.eql(u8, &g.internal, &id.internal));
++}
++
++const values: u64 = 0x1000_0000;
++const scratch: u64 = 0x2000_0000;
++
++/// sumOrdered's calls at `rank` of `world` for `count` BF16, into `out`.
++fn ordered(world: usize, rank: usize, count: usize, out: []Fake.Call) ![]Fake.Call {
++    var d: cuda.Driver = undefined;
++    d.api.cuLaunchKernel = Fake.launch;
++    var k: cuda.peer_reduce.Kernels = undefined;
++    k.rank_sum = .{ .d = &d, .handle = @ptrFromInt(1) };
++    const ends = try Ends.open(rank, world);
++    defer ends.close();
++    var links: [wire.max_ranks - 1]wire.Link = undefined;
++    var c = rig(ends.links(&links), world, rank);
++    Fake.reset();
++    try c.sumOrdered(&k, .{ .d = &d, .handle = null }, values, count, scratch);
++    try expect(!c.failed and Fake.aborts == 0);
++    @memcpy(out[0..Fake.len], Fake.calls[0..Fake.len]);
++    return out[0..Fake.len];
++}
++
++test "the rank-order sum sends each peer its share, sums this rank's share, then sends that share to every rank" {
++    const count = 8 * 1001; // shares uneven by a unit
++    for (2..5) |world| for (0..world) |rank| {
++        var buf: [64]Fake.Call = undefined;
++        const calls = try ordered(world, rank, count, &buf);
++        const mine = world_.share(count, world, rank);
++        const n = mine[1] - mine[0];
++        try expectEqual(4 * (world - 1) + 5, calls.len);
++        try expect(calls[0].kind == .start and calls[2 * world - 1].kind == .end);
++        var at: usize = 1;
++        for (0..world) |peer| if (peer != rank) { // each peer's share of these terms out, this rank's share in
++            const theirs = world_.share(count, world, peer);
++            try expectEqual(Fake.Call{ .kind = .send, .ptr = values + theirs[0] * 2, .count = theirs[1] - theirs[0], .peer = @intCast(peer) }, calls[at]);
++            try expectEqual(Fake.Call{ .kind = .recv, .ptr = scratch + peer * n * 2, .count = n, .peer = @intCast(peer) }, calls[at + 1]);
++            at += 2;
++        };
++        at += 1;
++        try expectEqual(Fake.Kind.launch, calls[at].kind);
++        try expectEqual([6]u64{ scratch, values + mine[0] * 2, world, rank, n / 8, values + mine[0] * 2 }, calls[at].args);
++        at += 1;
++        try expect(calls[at].kind == .start and calls[calls.len - 1].kind == .end);
++        at += 1;
++        for (0..world) |peer| if (peer != rank) { // the summed share out, each peer's summed share in place
++            const theirs = world_.share(count, world, peer);
++            try expectEqual(Fake.Call{ .kind = .send, .ptr = values + mine[0] * 2, .count = n, .peer = @intCast(peer) }, calls[at]);
++            try expectEqual(Fake.Call{ .kind = .recv, .ptr = values + theirs[0] * 2, .count = theirs[1] - theirs[0], .peer = @intCast(peer) }, calls[at + 1]);
++            at += 2;
++        };
++    };
++}
++
++test "every send of the rank-order sum meets a receive of the same count at its peer, in the same order" {
++    const count = 8192 * 2560;
++    const world = 3;
++    var bufs: [world][64]Fake.Call = undefined;
++    var calls: [world][]Fake.Call = undefined;
++    for (0..world) |r| calls[r] = try ordered(world, r, count, &bufs[r]);
++    for (0..world) |a| for (0..world) |b| if (a != b) {
++        var sends: [8]usize = undefined;
++        var recvs: [8]usize = undefined;
++        var ns: usize = 0;
++        var nr: usize = 0;
++        for (calls[a]) |c| if (c.kind == .send and c.peer == b) {
++            sends[ns] = c.count;
++            ns += 1;
++        };
++        for (calls[b]) |c| if (c.kind == .recv and c.peer == a) {
++            recvs[nr] = c.count;
++            nr += 1;
++        };
++        try std.testing.expectEqualSlices(usize, sends[0..ns], recvs[0..nr]);
++    };
++}
++
++test "the rank-order sum refuses a count off the 16-byte unit; an empty one calls nothing; a failure aborts for good" {
++    var d: cuda.Driver = undefined;
++    d.api.cuLaunchKernel = Fake.launch;
++    var k: cuda.peer_reduce.Kernels = undefined;
++    k.rank_sum = .{ .d = &d, .handle = @ptrFromInt(1) };
++    const stream: cuda.Stream = .{ .d = &d, .handle = null };
++    const ends = try Ends.open(1, 2);
++    defer ends.close();
++    var links: [wire.max_ranks - 1]wire.Link = undefined;
++    var c = rig(ends.links(&links), 2, 1);
++    Fake.reset();
++    try std.testing.expectError(error.UnexpectedTensor, c.sumOrdered(&k, stream, values, 12, scratch));
++    try c.sumOrdered(&k, stream, values, 0, scratch);
++    try expectEqual(@as(usize, 0), Fake.len);
++    Fake.state = 3; // ncclInternalError, reported while the group runs
++    try std.testing.expectError(error.NcclFailed, c.sumOrdered(&k, stream, values, 2560, scratch));
++    try expect(c.failed and c.comm == null and Fake.aborts == 1);
++    try std.testing.expectError(error.RankDisconnected, c.sumOrdered(&k, stream, values, 2560, scratch));
++}
+diff --git a/zig/src/families/flashnext/cuda_lanes_load.zig b/zig/src/families/flashnext/cuda_lanes_load.zig
+index a9930140..3e1a0dd4 100644
+--- a/zig/src/families/flashnext/cuda_lanes_load.zig
++++ b/zig/src/families/flashnext/cuda_lanes_load.zig
+@@ -1,13 +1,15 @@
+ //! Family startup kept separate from the request lifecycle.
+ const std = @import("std");
+ const cuda = @import("cuda");
++const place = cuda.load_place;
+ const prompt = @import("cuda_prompt.zig");
+ const mtp = @import("cuda_mtp.zig");
+ const ranks = @import("cuda_rank_engine.zig");
+ const config = @import("cuda_config.zig");
+ const Glue = @import("cuda_glue.zig").Glue;
+ const images = @import("cuda_images.zig");
+-pub fn open(comptime F: type, gpa: std.mem.Allocator, io: std.Io, ctx: *const cuda.Context, dir: []const u8, captured: ?[]const u8, o: F.Options) !F.Loaded {
++pub fn open(comptime F: type, gpa: std.mem.Allocator, io: std.Io, ctx: *const cuda.Context, dir: []const u8, captured: ?[]const u8, o: F.Options) linksection(place.section) !F.Loaded {
++    place.hold(8224); // the bytes it took in .text before the series (cuda/load_place.zig)
+     try @import("env_validate.zig").startup();
+     if (o.vision) |v| try @import("qwen_vision").media.checkLimits(v);
+     // --vision on a checkpoint without a tower refuses by name (core's gate) before a stream or a weight loads
+@@ -66,7 +68,7 @@ pub fn open(comptime F: type, gpa: std.mem.Allocator, io: std.Io, ctx: *const cu
+             id.image_tokens = v.image_tokens;
+             id.max_images = v.max_images;
+         }
+-        own.ranks = try ranks.Session.init(gpa, io, o.master orelse "127.0.0.1", o.master_port, o.rank, id, ranks.linkWait());
++        own.ranks = try ranks.Session.init(gpa, io, o.master orelse "127.0.0.1", o.master_port, o.tp, o.rank, id, ranks.linkWait());
+     }
+     errdefer if (own.ranks) |r| {
+         r.poison();
+diff --git a/zig/src/families/flashnext/cuda_launch.zig b/zig/src/families/flashnext/cuda_launch.zig
+index fc3ba773..e766e81e 100644
+--- a/zig/src/families/flashnext/cuda_launch.zig
++++ b/zig/src/families/flashnext/cuda_launch.zig
+@@ -12,6 +12,9 @@ pub const projection_load = @import("cuda_projection_load.zig");
+ pub const rank_engine = @import("cuda_rank_engine.zig");
+ pub const collective = @import("cuda_collective.zig");
+ pub const rank_wire = @import("cuda_rank_wire.zig");
++/// The ranks' world from the topology and the BF16 all-reduce it selects, which tpx-allreduce runs on real ranks.
++pub const rank_world = @import("cuda_world.zig");
++pub const all_reduce = @import("cuda_reduce.zig");
+ pub const modelopt_experts = @import("cuda_modelopt_experts.zig");
+ /// The MoE pass's native routed experts (NVFP4, block FP8), whose FP8 call a device test takes.
+ pub const moe_native = @import("cuda_moe_native.zig");
+@@ -492,6 +495,9 @@ test {
+     _ = @import("cuda_round_graph.zig");
+     _ = @import("cuda_rank_memory.zig");
+     _ = @import("cuda_rank_wire.zig");
++    _ = @import("cuda_world.zig");
++    _ = @import("cuda_reduce.zig");
++    _ = @import("cuda_collective.zig");
+     _ = @import("cuda_moe_exchange.zig");
+     _ = @import("cuda_modelopt_experts.zig");
+     _ = @import("cuda_modelopt_threads.zig");
+diff --git a/zig/src/families/flashnext/cuda_modelopt_experts.zig b/zig/src/families/flashnext/cuda_modelopt_experts.zig
+index 51ce4f33..8ee2df79 100644
+--- a/zig/src/families/flashnext/cuda_modelopt_experts.zig
++++ b/zig/src/families/flashnext/cuda_modelopt_experts.zig
+@@ -1,6 +1,6 @@
+ //! Routed experts: NVFP4 (whole experts a rank at --tp), or block FP8 at world 1; the shared expert keeps its format.
+ const std = @import("std");
+-const place = @import("cuda_load_place.zig");
++const place = @import("cuda").load_place;
+ const core = @import("core");
+ const cuda = @import("cuda");
+ const wt = @import("cuda_prompt_wt.zig");
+@@ -99,7 +99,7 @@ pub fn loadShape(a: std.mem.Allocator, d: *const cuda.Driver, store: anytype, pr
+ 
+ /// The `own` experts of a layer of `count` on one of `world` ranks.
+ fn loadOwn(a: std.mem.Allocator, d: *const cuda.Driver, store: anytype, prefix: []const u8, own: Experts, world: usize, dims: usize, full_width: usize, count: usize) linksection(place.section) !Owned {
+-    place.hold(26080); // the bytes it took in .text before the series (cuda_load_place.zig)
++    place.hold(26080); // the bytes it took in .text before the series (cuda/load_place.zig)
+     const cut = try Cut.init(full_width, 1, 0); // every expert whole: --tp splits experts, not their channels
+     if (dims == 0 or dims % 32 != 0 or count == 0) return error.UnexpectedTensor;
+     // fused BF16 experts (a head kept at checkpoint precision) quantize at load to the block-FP8 form below
+diff --git a/zig/src/families/flashnext/cuda_moe_exchange_test.zig b/zig/src/families/flashnext/cuda_moe_exchange_test.zig
+index efb56d64..6d80c51d 100644
+--- a/zig/src/families/flashnext/cuda_moe_exchange_test.zig
++++ b/zig/src/families/flashnext/cuda_moe_exchange_test.zig
+@@ -80,7 +80,8 @@ fn collective(pair: *[2]c_int, rank: usize, timeout_ms: u64) !Collective {
+     var c: Collective = undefined;
+     c.failed = false;
+     c.comm = @ptrFromInt(0x1000);
+-    c.link = .{ .fd = pair[0] };
++    c.links[0] = .{ .fd = pair[0] };
++    c.world = 2;
+     c.timeout_ms = timeout_ms;
+     c.rank = rank;
+     c.lib.api.ncclAllReduce = Fake.reduce;
+diff --git a/zig/src/families/flashnext/cuda_mtp.zig b/zig/src/families/flashnext/cuda_mtp.zig
+index 9d6d1658..fba24506 100644
+--- a/zig/src/families/flashnext/cuda_mtp.zig
++++ b/zig/src/families/flashnext/cuda_mtp.zig
+@@ -1,7 +1,7 @@
+ //! Flash Next's MTP drafts on CUDA (Python qwen4_exp/cuda/mtp.py): the head, its draft chains and verify windows.
+ 
+ const std = @import("std");
+-const place = @import("cuda_load_place.zig");
++const place = @import("cuda").load_place;
+ const cuda = @import("cuda");
+ const lanes = @import("lanes");
+ const wt = @import("cuda_prompt_wt.zig");
+@@ -284,7 +284,7 @@ pub const Head = struct {
+         dir: []const u8,
+         main: engine_widths.Widths,
+     ) linksection(place.section) !*Head {
+-        place.hold(19152); // the bytes it took in .text before the series (cuda_load_place.zig)
++        place.hold(19152); // the bytes it took in .text before the series (cuda/load_place.zig)
+         const batch_on = try @import("cuda_draw_batch.zig").enabled();
+         if (!cuda.kernels.available) return error.BuiltWithoutKernels;
+         const h = try gpa.create(Head);
+diff --git a/zig/src/families/flashnext/cuda_prompt.zig b/zig/src/families/flashnext/cuda_prompt.zig
+index 225aee62..b3d74e44 100644
+--- a/zig/src/families/flashnext/cuda_prompt.zig
++++ b/zig/src/families/flashnext/cuda_prompt.zig
+@@ -1,6 +1,6 @@
+ //! The loaded engine and one stream's caches: prompts and windows on the batched pass, decode rounds over streams.
+ const std = @import("std");
+-const place = @import("cuda_load_place.zig");
++const place = @import("cuda").load_place;
+ const cuda = @import("cuda");
+ const embed = @import("cuda_embed.zig");
+ const ple = @import("cuda_ple.zig");
+@@ -131,7 +131,7 @@ pub const Engine = struct {
+         return initRank(gpa, io, driver, stream, model_dir, 1, 0, false);
+     }
+     pub fn initRank(gpa: std.mem.Allocator, io: std.Io, driver: *cuda.Driver, stream: *cuda.Stream, model_dir: []const u8, world: usize, rank: usize, checkpoint: bool) linksection(place.section) !*Engine {
+-        place.hold(28384); // the bytes it took in .text before the series (cuda_load_place.zig)
++        place.hold(28384); // the bytes it took in .text before the series (cuda/load_place.zig)
+         if (!cuda.kernels.available) return error.BuiltWithoutKernels;
+         if ((world != 1 and world != 2) or rank >= world) return error.BadRank;
+         // refused before anything loads: a bad TF_FLASHNEXT_CHUNK leaves no module or buffer behind
+diff --git a/zig/src/families/flashnext/cuda_prompt_load.zig b/zig/src/families/flashnext/cuda_prompt_load.zig
+index d8cc7a45..a0a3babd 100644
+--- a/zig/src/families/flashnext/cuda_prompt_load.zig
++++ b/zig/src/families/flashnext/cuda_prompt_load.zig
+@@ -1,7 +1,7 @@
+ //! One resident copy of every decoder layer. The prompt forward reads these, it does not reload them.
+ 
+ const std = @import("std");
+-const place = @import("cuda_load_place.zig");
++const place = @import("cuda").load_place;
+ const cuda = @import("cuda");
+ const embed = @import("cuda_embed.zig");
+ const gdn = @import("cuda_gdn.zig");
+@@ -282,7 +282,7 @@ pub fn loadLayerAt(gpa: std.mem.Allocator, driver: *cuda.Driver, stream: *cuda.S
+ }
+ 
+ fn loadLayerAtRank(gpa: std.mem.Allocator, driver: *cuda.Driver, stream: *cuda.Stream, store: *Store, pack_fn: cuda.Function, base: []const u8, linear: bool, with_ple: bool, shard: *const Shard, pocket: ?*Pocket, checkpoint: bool) linksection(place.section) !Layer {
+-    place.hold(55136); // the bytes it took in .text before the series (cuda_load_place.zig)
++    place.hold(55136); // the bytes it took in .text before the series (cuda/load_place.zig)
+     // world 2's dense split keeps its own cuts (heads_cut.zig, the out rows), which the shard's ranges match
+     const world = shard.world;
+     const rank = shard.rank;
+diff --git a/zig/src/families/flashnext/cuda_rank_engine.zig b/zig/src/families/flashnext/cuda_rank_engine.zig
+index 2f6d80ac..c8c4327f 100644
+--- a/zig/src/families/flashnext/cuda_rank_engine.zig
++++ b/zig/src/families/flashnext/cuda_rank_engine.zig
+@@ -1,6 +1,7 @@
+ //! Leader-owned operations replayed on the other CUDA rank; sequence and cache identities survive map relocation.
+ const std = @import("std");
+ const cuda = @import("cuda");
++const place = cuda.load_place;
+ const prompt = @import("cuda_prompt.zig");
+ const snaps = @import("cuda_snap.zig");
+ const wire = @import("cuda_rank_wire.zig");
+@@ -71,8 +72,9 @@ pub const Session = struct {
+     available: std.atomic.Value(bool) = .init(true),
+ 
+     /// `wait_ms` bounds the link and the hello: the peer may still be reading every byte for its digest (`linkWait`).
+-    pub fn init(a: std.mem.Allocator, io: std.Io, host: []const u8, port: u16, rank: usize, mine: Identity, wait_ms: u64) !*Session {
+-        if (rank > 1) return error.BadRank;
++    pub fn init(a: std.mem.Allocator, io: std.Io, host: []const u8, port: u16, world: usize, rank: usize, mine: Identity, wait_ms: u64) linksection(place.section) !*Session {
++        place.hold(6096); // the bytes it took in .text before the series (cuda/load_place.zig)
++        if (world != 2 or rank > 1) return error.BadRank; // two ranks replay the leader's commands
+         const s = try a.create(Session);
+         errdefer a.destroy(s);
+         if (wait_ms > 60_000) std.log.info("flashnext: rank {d} waits up to {d} min for rank {d} and its checkpoint digest", .{ rank, wait_ms / 60_000, 1 - rank });
+@@ -95,7 +97,7 @@ pub const Session = struct {
+             try link.send(std.mem.asBytes(&mine), until);
+         }
+         if (!sameIdentity(mine, peer)) return error.RankIdentity;
+-        s.* = .{ .gpa = a, .rank = rank, .link = link, .collective = try Collective.init(link, rank, 30_000), .drafting = mine.mtp == 1 };
++        s.* = .{ .gpa = a, .rank = rank, .link = link, .collective = try Collective.init(&.{link}, world, rank, 30_000), .drafting = mine.mtp == 1 };
+         return s;
+     }
+ 
+@@ -153,7 +155,8 @@ pub const Session = struct {
+     }
+ 
+     /// The first collective once the peer has loaded: the load-ready exchange bounds the wait; a closed link ends it.
+-    pub fn afterLoad(s: *Session, io: std.Io, ctx: *const cuda.Context, stream: cuda.Stream) !void {
++    pub fn afterLoad(s: *Session, io: std.Io, ctx: *const cuda.Context, stream: cuda.Stream) linksection(place.section) !void {
++        place.hold(1776); // the bytes it took in .text before the series (cuda/load_place.zig)
+         _ = try s.room(std.math.maxInt(u64));
+         s.benchmark_group = try @import("core").benchmark_group.cuda(s.gpa, io, ctx, &s.collective, stream);
+     }
+diff --git a/zig/src/families/flashnext/cuda_rank_media_test.zig b/zig/src/families/flashnext/cuda_rank_media_test.zig
+index 77c2d54c..8ec5d930 100644
+--- a/zig/src/families/flashnext/cuda_rank_media_test.zig
++++ b/zig/src/families/flashnext/cuda_rank_media_test.zig
+@@ -92,7 +92,9 @@ fn session(engine: *prompt.Engine, rank: usize, pair: *[2]c_int) !ranks.Session
+     var s: ranks.Session = .{ .gpa = std.testing.allocator, .rank = rank, .link = .{ .fd = pair[0] }, .collective = undefined, .engine = engine };
+     s.collective.failed = false;
+     s.collective.comm = @ptrFromInt(0x1000);
+-    s.collective.link = .{ .fd = pair[0] };
++    s.collective.links[0] = .{ .fd = pair[0] };
++    s.collective.world = 2;
++    s.collective.rank = rank;
+     s.collective.timeout_ms = 1000;
+     s.collective.lib.api.ncclBroadcast = Fake.broadcast;
+     s.collective.api.ncclCommGetAsyncError = Fake.asyncError;
+diff --git a/zig/src/families/flashnext/cuda_rank_start_test.zig b/zig/src/families/flashnext/cuda_rank_start_test.zig
+index 50f9a2b0..28042d14 100644
+--- a/zig/src/families/flashnext/cuda_rank_start_test.zig
++++ b/zig/src/families/flashnext/cuda_rank_start_test.zig
+@@ -47,7 +47,9 @@ fn session(rank: usize, pair: *[2]c_int) !ranks.Session {
+     var s: ranks.Session = .{ .gpa = std.testing.allocator, .rank = rank, .link = .{ .fd = pair[0] }, .collective = undefined };
+     s.collective.failed = false;
+     s.collective.comm = @ptrFromInt(0x1000);
+-    s.collective.link = .{ .fd = pair[0] };
++    s.collective.links[0] = .{ .fd = pair[0] };
++    s.collective.world = 2;
++    s.collective.rank = rank;
+     s.collective.timeout_ms = 50;
+     s.collective.lib.api.ncclCommCount = Fake.count;
+     s.collective.api.ncclCommAbort = Fake.abort;
+diff --git a/zig/src/families/flashnext/cuda_rank_wire.zig b/zig/src/families/flashnext/cuda_rank_wire.zig
+index 145bf552..bd6eb6ff 100644
+--- a/zig/src/families/flashnext/cuda_rank_wire.zig
++++ b/zig/src/families/flashnext/cuda_rank_wire.zig
+@@ -97,52 +97,47 @@ pub const Link = struct {
+     pub fn open(io: std.Io, host: []const u8, port: u16, rank: usize, timeout_ms: u64) !Link {
+         if (builtin.os.tag != .linux) return error.RankPlatform;
+         if (rank > 1 or port == 0) return error.BadRank;
+-        const address = net.IpAddress.parse(host, port) catch try net.IpAddress.resolve(io, host, port);
+-        var storage: std.Io.Threaded.PosixAddress = undefined;
+-        const len = std.Io.Threaded.addressToPosix(&address, &storage);
+-        const family: u32 = if (address == .ip4) p.AF.INET else p.AF.INET6;
++        const at = try Address.resolve(io, host, port);
+         const until = deadline(timeout_ms);
+-        if (rank == 0) {
+-            const fd = try socket(family);
+-            defer _ = std.c.close(fd);
+-            const one: c_int = 1;
+-            try p.setsockopt(fd, p.SOL.SOCKET, p.SO.REUSEADDR, std.mem.asBytes(&one));
+-            if (std.c.bind(fd, &storage.any, len) != 0) return error.RankBind;
+-            if (std.c.listen(fd, 1) != 0) return error.RankListen;
+-            while (true) {
+-                try wait(fd, p.POLL.IN, until);
+-                const peer = std.c.accept4(fd, null, null, p.SOCK.NONBLOCK | p.SOCK.CLOEXEC);
+-                switch (p.errno(peer)) {
+-                    .SUCCESS => {
+-                        errdefer _ = std.c.close(peer);
+-                        try noDelay(peer);
+-                        return .{ .fd = peer };
+-                    },
+-                    .INTR, .AGAIN => continue,
+-                    else => return error.RankAccept,
+-                }
+-            }
++        if (rank == 1) return at.dial(until);
++        const fd = try at.listen(1);
++        defer _ = std.c.close(fd);
++        return accept(fd, until);
++    }
++
++    /// `world` ranks as a star: rank 0 takes the others' links into `out` in rank order, any other dials rank 0.
++    pub fn openRanks(io: std.Io, host: []const u8, port: u16, rank: usize, world: usize, timeout_ms: u64, out: []Link) !void {
++        if (builtin.os.tag != .linux) return error.RankPlatform;
++        if (world < 2 or world > max_ranks or rank >= world or port == 0) return error.BadRank;
++        if (out.len != starLinks(rank, world)) return error.BadRank;
++        const at = try Address.resolve(io, host, port);
++        const until = deadline(timeout_ms);
++        if (rank != 0) {
++            out[0] = try at.dial(until);
++            errdefer out[0].close();
++            return out[0].send(&starHello(rank, world), until);
+         }
+-        while (now() < until) {
+-            const fd = try socket(family);
+-            const rc = std.c.connect(fd, &storage.any, len);
+-            if (rc == 0) return .{ .fd = fd };
+-            const e = p.errno(rc);
+-            if (e == .INPROGRESS or e == .INTR) {
+-                wait(fd, p.POLL.OUT, until) catch |err| {
+-                    _ = std.c.close(fd);
+-                    if (err == error.RankTimeout) return err;
+-                    pause();
+-                    continue;
+-                };
+-                var status: c_int = 0;
+-                var size: p.socklen_t = @sizeOf(c_int);
+-                if (std.c.getsockopt(fd, p.SOL.SOCKET, p.SO.ERROR, &status, &size) == 0 and status == 0) return .{ .fd = fd };
+-            }
+-            _ = std.c.close(fd);
+-            pause();
++        const fd = try at.listen(@intCast(world - 1));
++        defer _ = std.c.close(fd);
++        var seen: u32 = 0;
++        errdefer for (out, 1..) |l, r| {
++            if (seen & (@as(u32, 1) << @intCast(r)) != 0) l.close();
++        };
++        for (1..world) |_| {
++            const l = try accept(fd, until);
++            const peer = l.starPeer(world, seen, until) catch |err| {
++                l.close();
++                return err;
++            };
++            seen |= @as(u32, 1) << @intCast(peer);
++            out[peer - 1] = l;
+         }
+-        return error.RankTimeout;
++    }
++
++    fn starPeer(l: Link, world: usize, seen: u32, until: u64) !usize {
++        var raw: [12]u8 = undefined;
++        try l.receive(&raw, until);
++        return starRank(raw, world, seen);
+     }
+ 
+     pub fn send(l: Link, bytes: []const u8, until: u64) !void {
+@@ -220,6 +215,95 @@ fn noDelay(fd: p.socket_t) !void {
+     try p.setsockopt(fd, p.IPPROTO.TCP, p.TCP.NODELAY, std.mem.asBytes(&one));
+ }
+ 
++/// Ranks a star of links serves at most.
++pub const max_ranks = 8;
++
++/// Links a rank holds in a star of `world`: rank 0 one to every other rank, any other one to rank 0.
++pub fn starLinks(rank: usize, world: usize) usize {
++    return if (rank == 0) world - 1 else 1;
++}
++
++/// The first bytes a rank sends on its star link: its rank and the world it was given.
++pub fn starHello(rank: usize, world: usize) [12]u8 {
++    var out: [12]u8 = undefined;
++    @memcpy(out[0..4], "TFS1");
++    std.mem.writeInt(u32, out[4..8], @intCast(rank), .little);
++    std.mem.writeInt(u32, out[8..12], @intCast(world), .little);
++    return out;
++}
++
++/// The rank a star hello names: another rank of the same world, not among `seen` (a bit a rank).
++pub fn starRank(raw: [12]u8, world: usize, seen: u32) !usize {
++    const r = std.mem.readInt(u32, raw[4..8], .little);
++    if (!std.mem.eql(u8, raw[0..4], "TFS1") or std.mem.readInt(u32, raw[8..12], .little) != world) return error.BadRankFrame;
++    if (r == 0 or r >= world or seen & (@as(u32, 1) << @intCast(r)) != 0) return error.BadRankFrame;
++    return r;
++}
++
++/// A resolved rank address: rank 0 listens on it, the others dial it.
++const Address = struct {
++    storage: std.Io.Threaded.PosixAddress,
++    len: p.socklen_t,
++    family: u32,
++
++    fn resolve(io: std.Io, host: []const u8, port: u16) !Address {
++        const address = net.IpAddress.parse(host, port) catch try net.IpAddress.resolve(io, host, port);
++        var at: Address = .{ .storage = undefined, .len = 0, .family = if (address == .ip4) p.AF.INET else p.AF.INET6 };
++        at.len = std.Io.Threaded.addressToPosix(&address, &at.storage);
++        return at;
++    }
++
++    fn listen(at: *const Address, backlog: c_uint) !p.socket_t {
++        const fd = try socket(at.family);
++        errdefer _ = std.c.close(fd);
++        const one: c_int = 1;
++        try p.setsockopt(fd, p.SOL.SOCKET, p.SO.REUSEADDR, std.mem.asBytes(&one));
++        if (std.c.bind(fd, &at.storage.any, at.len) != 0) return error.RankBind;
++        if (std.c.listen(fd, backlog) != 0) return error.RankListen;
++        return fd;
++    }
++
++    /// Retries only connection establishment until `until`.
++    fn dial(at: *const Address, until: u64) !Link {
++        while (now() < until) {
++            const fd = try socket(at.family);
++            const rc = std.c.connect(fd, &at.storage.any, at.len);
++            if (rc == 0) return .{ .fd = fd };
++            const e = p.errno(rc);
++            if (e == .INPROGRESS or e == .INTR) {
++                wait(fd, p.POLL.OUT, until) catch |err| {
++                    _ = std.c.close(fd);
++                    if (err == error.RankTimeout) return err;
++                    pause();
++                    continue;
++                };
++                var status: c_int = 0;
++                var size: p.socklen_t = @sizeOf(c_int);
++                if (std.c.getsockopt(fd, p.SOL.SOCKET, p.SO.ERROR, &status, &size) == 0 and status == 0) return .{ .fd = fd };
++            }
++            _ = std.c.close(fd);
++            pause();
++        }
++        return error.RankTimeout;
++    }
++};
++
++fn accept(fd: p.socket_t, until: u64) !Link {
++    while (true) {
++        try wait(fd, p.POLL.IN, until);
++        const peer = std.c.accept4(fd, null, null, p.SOCK.NONBLOCK | p.SOCK.CLOEXEC);
++        switch (p.errno(peer)) {
++            .SUCCESS => {
++                errdefer _ = std.c.close(peer);
++                try noDelay(peer);
++                return .{ .fd = peer };
++            },
++            .INTR, .AGAIN => continue,
++            else => return error.RankAccept,
++        }
++    }
++}
++
+ test "rank frames are versioned, bounded and exact" {
+     const h: Header = .{ .kind = .forward, .sequence = 700, .object = 19, .arg = 42, .bytes = max_payload, .flags = 3 };
+     var raw = try h.encode();
+@@ -274,3 +358,49 @@ test "a link wait polls briefly, then blocks, and still ends at its data, its de
+     defer t.join();
+     try std.testing.expectError(error.RankDisconnected, l.receive(&byte, deadline(1000)));
+ }
++
++test "a star hello names another rank of the same world once" {
++    try std.testing.expectEqual(@as(usize, 2), try starRank(starHello(2, 3), 3, 0));
++    try std.testing.expectError(error.BadRankFrame, starRank(starHello(2, 3), 3, 1 << 2)); // rank 2 twice
++    try std.testing.expectError(error.BadRankFrame, starRank(starHello(0, 3), 3, 0)); // rank 0 dials no one
++    try std.testing.expectError(error.BadRankFrame, starRank(starHello(3, 3), 3, 0));
++    try std.testing.expectError(error.BadRankFrame, starRank(starHello(1, 2), 3, 0)); // another world
++    var raw = starHello(1, 3);
++    raw[0] = 'X';
++    try std.testing.expectError(error.BadRankFrame, starRank(raw, 3, 0));
++    try std.testing.expectEqual(@as(usize, 2), starLinks(0, 3));
++    try std.testing.expectEqual(@as(usize, 1), starLinks(2, 3));
++}
++
++fn dialStar(io: std.Io, port: u16, rank: usize, world: usize, out: *[1]Link, result: *anyerror!void) void {
++    const ts: platform.c.timespec = .{ .sec = 0, .nsec = @intCast((world - rank) * 20 * std.time.ns_per_ms) };
++    _ = platform.c.nanosleep(&ts, null); // the highest rank dials first: rank 0's links still come in rank order
++    result.* = Link.openRanks(io, "127.0.0.1", port, rank, world, 5000, out);
++}
++
++test "rank 0 of a star holds a link to each other rank in rank order, whatever order they dial" {
++    if (builtin.os.tag != .linux) return error.SkipZigTest;
++    const io = std.testing.io;
++    const port: u16 = @intCast(20000 + @as(u32, @intCast(std.c.getpid())) % 20000);
++    const world = 4;
++    var mine: [world - 1]Link = undefined;
++    var theirs: [world]Link = undefined;
++    var results: [world]anyerror!void = undefined;
++    var threads: [world]std.Thread = undefined;
++    for (1..world) |r| threads[r] = try std.Thread.spawn(.{}, dialStar, .{ io, port, r, world, theirs[r..][0..1], &results[r] });
++    const own = Link.openRanks(io, "127.0.0.1", port, 0, world, 5000, &mine);
++    for (1..world) |r| threads[r].join();
++    try own;
++    for (1..world) |r| try results[r];
++    defer for (1..world) |r| {
++        theirs[r].close();
++        mine[r - 1].close();
++    };
++    for (1..world) |r| {
++        try theirs[r].send(&.{@intCast(r)}, deadline(1000));
++        var got: [1]u8 = undefined;
++        try mine[r - 1].receive(&got, deadline(1000));
++        try std.testing.expectEqual(@as(u8, @intCast(r)), got[0]);
++    }
++    try std.testing.expectError(error.BadRank, Link.openRanks(io, "127.0.0.1", port, 0, world, 10, mine[0..1]));
++}
+diff --git a/zig/src/families/flashnext/cuda_reduce.zig b/zig/src/families/flashnext/cuda_reduce.zig
+new file mode 100644
+index 00000000..28a195d1
+--- /dev/null
++++ b/zig/src/families/flashnext/cuda_reduce.zig
+@@ -0,0 +1,49 @@
++//! The ranks' BF16 all-reduce: the one-shot peer sum for small calls, NCCL's rank-order sum past them, by the world.
++const std = @import("std");
++const cuda = @import("cuda");
++const wire = @import("cuda_rank_wire.zig");
++const world_ = @import("cuda_world.zig");
++const Collective = @import("cuda_collective.zig").Collective;
++
++const pr = cuda.peer_reduce;
++
++pub const Reduce = struct {
++    world: world_.World,
++    k: pr.Kernels,
++    peers: ?pr.PeerReduce = null,
++    scratch: ?cuda.DeviceBuffer = null,
++    max_count: usize,
++
++    /// Every rank at once, after `agree`: the peers' buffers mapped where they serve, NCCL's scratch where it may run.
++    pub fn open(d: *const cuda.Driver, links: []const wire.Link, w: world_.World, max_count: usize, timeout_ms: u64) !Reduce {
++        if (max_count % world_.share_unit != 0) return error.UnexpectedTensor;
++        var r: Reduce = .{ .world = w, .k = try pr.Kernels.load(d), .max_count = max_count };
++        errdefer r.deinit();
++        if (w.peersServe()) {
++            r.peers = try pr.PeerReduce.init(d, r.k.sum, w.rank, w.world, pr.slot_bytes);
++            var handles: [world_.max_world]pr.Handle = undefined;
++            const mine = try r.peers.?.handle();
++            const all = std.mem.sliceAsBytes(handles[0..w.world]);
++            try world_.allGather(links, w.rank, w.world, std.mem.asBytes(&mine), all, wire.deadline(timeout_ms));
++            try r.peers.?.open(handles[0..w.world]);
++        }
++        if (w.ncclServes() and (try w.path(max_count * 2)) == .nccl) r.scratch = try cuda.DeviceBuffer.alloc(d, world_.scratchBytes(max_count, w.world));
++        return r;
++    }
++
++    pub fn deinit(r: *Reduce) void {
++        if (r.scratch) |*s| s.free();
++        if (r.peers) |*p| p.deinit();
++        r.k.unload();
++    }
++
++    /// `count` BF16 at `values` summed over the ranks in place, rank 0's terms first; NCCL's path needs `c`.
++    pub fn sum(r: *Reduce, c: ?*Collective, stream: cuda.Stream, values: u64, count: usize) !void {
++        if (count > r.max_count) return error.UnexpectedTensor;
++        switch (try r.world.path(count * 2)) {
++            .none => {},
++            .peers => try r.peers.?.sum(stream, values, values, count),
++            .nccl => try (c orelse return error.RankDisconnected).sumOrdered(&r.k, stream, values, count, r.scratch.?.ptr),
++        }
++    }
++};
+diff --git a/zig/src/families/flashnext/cuda_split_lane_test.zig b/zig/src/families/flashnext/cuda_split_lane_test.zig
+index 5c879187..ac80a933 100644
+--- a/zig/src/families/flashnext/cuda_split_lane_test.zig
++++ b/zig/src/families/flashnext/cuda_split_lane_test.zig
+@@ -126,7 +126,8 @@ const Rig = struct {
+         r.c.rank = 0;
+         r.c.failed = false;
+         r.c.comm = @ptrFromInt(0x1000);
+-        r.c.link = .{ .fd = r.pair[0] };
++        r.c.links[0] = .{ .fd = r.pair[0] };
++        r.c.world = 2;
+         r.c.timeout_ms = 1000;
+         r.c.lib.api.ncclAllReduce = Rec.allReduce;
+         r.c.lib.api.ncclAllGather = Rec.gather;
+diff --git a/zig/src/families/flashnext/cuda_world.zig b/zig/src/families/flashnext/cuda_world.zig
+new file mode 100644
+index 00000000..84a75e31
+--- /dev/null
++++ b/zig/src/families/flashnext/cuda_world.zig
+@@ -0,0 +1,134 @@
++//! The ranks' world from the topology: each rank's host and device, the transports that serve it, the sum's order.
++const std = @import("std");
++const builtin = @import("builtin");
++const cuda = @import("cuda");
++const wire = @import("cuda_rank_wire.zig");
++
++pub const max_world = wire.max_ranks;
++
++/// Where a rank runs: its host (the kernel's boot id) and its CUDA device (the device UUID).
++pub const Place = extern struct { host: [16]u8, device: [16]u8 };
++
++/// How an all-reduce of a size travels: nothing to do, the one-shot peer sum, or NCCL's rank-order sum.
++pub const Path = enum { none, peers, nccl };
++
++/// Bytes at or below which a call takes the one-shot peer sum where it serves: decode rounds and verify windows.
++pub const one_shot_max: usize = cuda.peer_reduce.slot_bytes;
++
++/// Elements a share of the NCCL path is cut in: 16 bytes of BF16, the kernels' unit.
++pub const share_unit: usize = 8;
++
++pub const World = struct {
++    rank: usize,
++    world: usize,
++    places: [max_world]Place = undefined,
++
++    /// `places` in rank order, as every rank holds them after `agree`.
++    pub fn init(rank: usize, places: []const Place) !World {
++        if (places.len == 0 or places.len > max_world or rank >= places.len) return error.BadRank;
++        var w: World = .{ .rank = rank, .world = places.len };
++        @memcpy(w.places[0..places.len], places);
++        return w;
++    }
++
++    /// NCCL refuses two ranks on one device ("Duplicate GPU detected"), so every rank needs its own.
++    pub fn ncclServes(w: *const World) bool {
++        for (w.places[0..w.world], 0..) |a, i| for (w.places[i + 1 .. w.world]) |b| {
++            if (std.mem.eql(u8, &a.device, &b.device)) return false;
++        };
++        return w.world > 1;
++    }
++
++    /// Every rank on one host: IPC maps each peer's buffer, on another device or on the same one.
++    pub fn peersServe(w: *const World) bool {
++        for (w.places[1..w.world]) |b| if (!std.mem.eql(u8, &w.places[0].host, &b.host)) return false;
++        return w.world > 1;
++    }
++
++    /// The other ranks in rank order, the order every rank adds their terms in (rank 0's first).
++    pub fn peers(w: *const World, out: *[max_world - 1]usize) []const usize {
++        var n: usize = 0;
++        for (0..w.world) |r| if (r != w.rank) {
++            out[n] = r;
++            n += 1;
++        };
++        return out[0..n];
++    }
++
++    /// The transport for a call of `bytes`: the peer sum up to one_shot_max, NCCL past it, the peer sum without NCCL.
++    pub fn path(w: *const World, bytes: usize) !Path {
++        if (w.world == 1 or bytes == 0) return .none;
++        if (bytes <= one_shot_max and w.peersServe()) return .peers;
++        if (w.ncclServes()) return .nccl;
++        if (w.peersServe()) return .peers;
++        return error.NoRankTransport;
++    }
++};
++
++/// Rank `rank`'s elements [lo, hi) of a `count`-element NCCL sum: whole units, the first ranks one more.
++pub fn share(count: usize, world: usize, rank: usize) [2]usize {
++    const s = cuda.rank_scatter.share(count / share_unit, world, rank);
++    return .{ s[0] * share_unit, s[1] * share_unit };
++}
++
++/// Scratch bytes NCCL's rank-order sum of `count` BF16 needs: a slot of the largest share for every rank.
++pub fn scratchBytes(count: usize, world: usize) usize {
++    const s = share(count, world, 0);
++    return world * (s[1] - s[0]) * 2;
++}
++
++/// This process's place: the boot id names the host, `device` is the CUDA device UUID.
++pub fn here(device: [16]u8) !Place {
++    if (builtin.os.tag != .linux) return error.RankPlatform;
++    var text: [64]u8 = undefined;
++    const fd = std.c.open("/proc/sys/kernel/random/boot_id", .{ .ACCMODE = .RDONLY, .CLOEXEC = true });
++    if (fd < 0) return error.NoBootId;
++    defer _ = std.c.close(fd);
++    const got = std.c.read(fd, &text, text.len);
++    if (got < 36) return error.NoBootId;
++    return .{ .host = try bootId(text[0..36]), .device = device };
++}
++
++/// The 16 bytes of a boot id's text (8-4-4-4-12 hex digits).
++fn bootId(text: *const [36]u8) ![16]u8 {
++    var hex: [32]u8 = undefined;
++    var n: usize = 0;
++    for (text) |ch| if (ch != '-') {
++        if (n == hex.len) return error.NoBootId;
++        hex[n] = ch;
++        n += 1;
++    };
++    if (n != hex.len) return error.NoBootId;
++    var out: [16]u8 = undefined;
++    _ = std.fmt.hexToBytes(&out, &hex) catch return error.NoBootId;
++    return out;
++}
++
++/// Every rank's `mine` (one size) in rank order on every rank, through rank 0: it gathers them, then sends them all.
++pub fn allGather(links: []const wire.Link, rank: usize, world: usize, mine: []const u8, out: []u8, until: u64) !void {
++    if (world == 0 or world > max_world or rank >= world or out.len != world * mine.len) return error.BadRank;
++    if (world == 1) return @memcpy(out, mine);
++    if (links.len != wire.starLinks(rank, world)) return error.BadRank;
++    const n = mine.len;
++    if (rank != 0) {
++        try links[0].send(mine, until);
++        try links[0].receive(out, until);
++        if (!std.mem.eql(u8, out[rank * n ..][0..n], mine)) return error.RankIdentity;
++        return;
++    }
++    @memcpy(out[0..n], mine);
++    for (links, 1..) |l, r| try l.receive(out[r * n ..][0..n], until);
++    for (links) |l| try l.send(out, until);
++}
++
++/// The world every rank's place makes, the same table on every rank (gathered over the star).
++pub fn agree(links: []const wire.Link, rank: usize, world: usize, mine: Place, until: u64) !World {
++    var all: [max_world]Place = undefined;
++    if (world == 0 or world > max_world) return error.BadRank;
++    try allGather(links, rank, world, std.mem.asBytes(&mine), std.mem.sliceAsBytes(all[0..world]), until);
++    return World.init(rank, all[0..world]);
++}
++
++test {
++    if (builtin.os.tag != .windows) _ = @import("cuda_world_test.zig"); // over Unix socket pairs
++}
+diff --git a/zig/src/families/flashnext/cuda_world_test.zig b/zig/src/families/flashnext/cuda_world_test.zig
+new file mode 100644
+index 00000000..503086a3
+--- /dev/null
++++ b/zig/src/families/flashnext/cuda_world_test.zig
+@@ -0,0 +1,147 @@
++//! The world from the topology: which transports serve which placements, the rank order, and the table's agreement.
++const std = @import("std");
++const world_ = @import("cuda_world.zig");
++const wire = @import("cuda_rank_wire.zig");
++const World = world_.World;
++const Place = world_.Place;
++const expect = std.testing.expect;
++const expectEqual = std.testing.expectEqual;
++
++fn place(host: u8, device: u8) Place {
++    return .{ .host = @splat(host), .device = @splat(device) };
++}
++
++const row = 2560 * 2; // one decode row of the hidden state, BF16
++const cold8k = 8192 * row; // a cold 8K pass's reduce, 42 MB
++
++test "two ranks on two devices of one host: the peer sum for decode sizes, NCCL past one_shot_max" {
++    const w = try World.init(1, &.{ place(1, 10), place(1, 11) });
++    try expect(w.ncclServes() and w.peersServe());
++    try expectEqual(world_.Path.peers, try w.path(row));
++    try expectEqual(world_.Path.peers, try w.path(16 * row));
++    try expectEqual(world_.Path.peers, try w.path(world_.one_shot_max));
++    try expectEqual(world_.Path.nccl, try w.path(world_.one_shot_max + 16));
++    try expectEqual(world_.Path.nccl, try w.path(cold8k));
++    try expectEqual(world_.Path.none, try w.path(0));
++}
++
++test "three ranks on two devices: NCCL refuses the shared device, the peer sum carries every size" {
++    for (0..3) |rank| {
++        const w = try World.init(rank, &.{ place(1, 10), place(1, 11), place(1, 11) });
++        try expect(!w.ncclServes() and w.peersServe());
++        try expectEqual(world_.Path.peers, try w.path(row));
++        try expectEqual(world_.Path.peers, try w.path(cold8k));
++    }
++}
++
++test "ranks on two hosts take NCCL at every size; neither transport serving is refused" {
++    const apart = try World.init(0, &.{ place(1, 10), place(2, 11) });
++    try expect(apart.ncclServes() and !apart.peersServe());
++    try expectEqual(world_.Path.nccl, try apart.path(row));
++    const neither = try World.init(2, &.{ place(1, 10), place(1, 10), place(2, 11) });
++    try std.testing.expectError(error.NoRankTransport, neither.path(row));
++    const one = try World.init(0, &.{place(1, 10)});
++    try expect(!one.ncclServes() and !one.peersServe());
++    try expectEqual(world_.Path.none, try one.path(cold8k));
++}
++
++test "a world is one to eight ranks and holds its rank" {
++    var many: [world_.max_world + 1]Place = @splat(place(1, 1));
++    try std.testing.expectError(error.BadRank, World.init(0, many[0..0]));
++    try std.testing.expectError(error.BadRank, World.init(0, &many));
++    try std.testing.expectError(error.BadRank, World.init(2, many[0..2]));
++    _ = try World.init(7, many[0..world_.max_world]);
++}
++
++test "each rank's peers are the others in rank order" {
++    var buf: [world_.max_world - 1]usize = undefined;
++    const places = [_]Place{ place(1, 0), place(1, 1), place(1, 2), place(1, 3) };
++    try std.testing.expectEqualSlices(usize, &.{ 1, 2, 3 }, (try World.init(0, &places)).peers(&buf));
++    try std.testing.expectEqualSlices(usize, &.{ 0, 2, 3 }, (try World.init(1, &places)).peers(&buf));
++    try std.testing.expectEqualSlices(usize, &.{ 0, 1, 2 }, (try World.init(3, &places)).peers(&buf));
++}
++
++test "NCCL's shares cover a sum in rank order, in whole 16-byte units, the first ranks one unit more" {
++    for ([_]usize{ 8, 2560, 16 * 2560, 8192 * 2560, 8 * 1001 }) |count| for (1..world_.max_world + 1) |world| {
++        var at: usize = 0;
++        var most: usize = 0;
++        for (0..world) |r| {
++            const s = world_.share(count, world, r);
++            try expectEqual(at, s[0]);
++            try expect(s[0] % world_.share_unit == 0 and s[1] % world_.share_unit == 0);
++            most = @max(most, s[1] - s[0]);
++            at = s[1];
++        }
++        try expectEqual(count, at);
++        try expectEqual(world * most * 2, world_.scratchBytes(count, world));
++    };
++    try expectEqual([2]usize{ 0, 6990512 }, world_.share(8192 * 2560, 3, 0));
++    try expectEqual([2]usize{ 13981016, 20971520 }, world_.share(8192 * 2560, 3, 2));
++}
++
++test "this host's place is the same on every call and keeps its device" {
++    const p = try world_.here(@splat(9));
++    try expect(std.mem.eql(u8, &p.host, &(try world_.here(@splat(9))).host));
++    try expectEqual(@as(u8, 9), p.device[15]);
++}
++
++const Rank = struct {
++    links: []const wire.Link,
++    rank: usize,
++    world: usize,
++    mine: Place,
++    got: anyerror!World = error.NotRun,
++
++    fn run(r: *Rank) void {
++        r.got = world_.agree(r.links, r.rank, r.world, r.mine, wire.deadline(2000));
++    }
++};
++
++fn pairs(n: usize, fds: [][2]c_int) !void {
++    for (fds[0..n]) |*fd| if (std.c.socketpair(std.posix.AF.UNIX, std.posix.SOCK.STREAM, 0, fd) != 0) return error.SocketPair;
++}
++
++fn closeAll(fds: []const [2]c_int) void {
++    for (fds) |fd| for (fd) |x| {
++        _ = std.c.close(x);
++    };
++}
++
++test "three ranks agree on one table over the star, each finding its own place at its rank" {
++    var fds: [2][2]c_int = undefined;
++    try pairs(2, &fds);
++    defer closeAll(&fds);
++    const zero = [_]wire.Link{ .{ .fd = fds[0][0] }, .{ .fd = fds[1][0] } };
++    const one = [_]wire.Link{.{ .fd = fds[0][1] }};
++    const two = [_]wire.Link{.{ .fd = fds[1][1] }};
++    var ranks = [_]Rank{
++        .{ .links = &zero, .rank = 0, .world = 3, .mine = place(1, 10) },
++        .{ .links = &one, .rank = 1, .world = 3, .mine = place(1, 11) },
++        .{ .links = &two, .rank = 2, .world = 3, .mine = place(1, 11) },
++    };
++    var threads: [3]std.Thread = undefined;
++    for (&threads, &ranks) |*t, *r| t.* = try std.Thread.spawn(.{}, Rank.run, .{r});
++    for (threads) |t| t.join();
++    for (ranks, 0..) |r, i| {
++        const w = try r.got;
++        try expectEqual(i, w.rank);
++        try expectEqual(@as(usize, 3), w.world);
++        for (ranks, 0..) |other, j| try expect(std.mem.eql(u8, std.mem.asBytes(&other.mine), std.mem.asBytes(&w.places[j])));
++        try expect(!w.ncclServes() and w.peersServe());
++    }
++}
++
++test "a rank whose own place comes back changed refuses the table" {
++    var fds: [1][2]c_int = undefined;
++    try pairs(1, &fds);
++    defer closeAll(&fds);
++    var r: Rank = .{ .links = &.{.{ .fd = fds[0][1] }}, .rank = 1, .world = 2, .mine = place(1, 11) };
++    const t = try std.Thread.spawn(.{}, Rank.run, .{&r});
++    const zero: wire.Link = .{ .fd = fds[0][0] };
++    var theirs: Place = undefined;
++    try zero.receive(std.mem.asBytes(&theirs), wire.deadline(2000));
++    const table = [_]Place{ place(1, 10), place(1, 12) };
++    try zero.send(std.mem.sliceAsBytes(&table), wire.deadline(2000));
++    t.join();
++    try std.testing.expectError(error.RankIdentity, r.got);
++}
+diff --git a/zig/src/native/cuda_disk.zig b/zig/src/native/cuda_disk.zig
+index 39f97786..735fc480 100644
+--- a/zig/src/native/cuda_disk.zig
++++ b/zig/src/native/cuda_disk.zig
+@@ -1,6 +1,7 @@
+ //! Nemotron's CUDA kept states on disk (--learn-conversations): their image, copies on the engine's stream, identity.
+ const std = @import("std");
+ const cuda = @import("cuda");
++const place = cuda.load_place;
+ const api = @import("engine_api");
+ const lanes = @import("lanes");
+ const nemotron = @import("nemotron");
+@@ -132,7 +133,8 @@ pub fn keptKey(comptime K: type, a: Allocator, io: std.Io, g: *const cuda.Contex
+ }
+ 
+ /// The identity's hash: the checkpoint, kernels, device, driver, a family's facts, then its probe's hash.
+-pub fn identityOf(a: Allocator, io: std.Io, g: *const cuda.Context, dir: []const u8, kernels: ?[]const u8, facts: []const u64, probed: u64, profile: disk_identity.Profile) !u64 {
++pub fn identityOf(a: Allocator, io: std.Io, g: *const cuda.Context, dir: []const u8, kernels: ?[]const u8, facts: []const u64, probed: u64, profile: disk_identity.Profile) linksection(place.section) !u64 {
++    place.hold(7776); // the bytes it took in .text before the series (cuda/load_place.zig)
+     var h = std.hash.Wyhash.init(0x6375);
+     const binary = try @import("sys").file_identity.running(a, io);
+     var name_buf: [256]u8 = undefined;
+@@ -160,7 +162,8 @@ pub const Components = struct {
+ };
+ 
+ /// The components in one order into any hasher with `update(bytes)`: a kept key's Wyhash, or a SHA-256.
+-pub fn components(h: anytype, a: Allocator, io: std.Io, c: Components) !void {
++pub fn components(h: anytype, a: Allocator, io: std.Io, c: Components) linksection(place.section) !void {
++    place.hold(if (@TypeOf(h) == *std.hash.Wyhash) 0 else 11536); // identityOf holds its inline copy
+     if (c.binary) |digest| @import("sys").file_identity.bind(h, digest);
+     if (c.checkpoint) |dir| try disk_identity.checkpoint(h, a, io, dir);
+     inline for (comptime std.meta.declarations(cuda.kernels)) |d| {
+diff --git a/zig/tests/cuda/contract_limits.zig b/zig/tests/cuda/contract_limits.zig
+index fe175edf..3ab7c9d3 100644
+--- a/zig/tests/cuda/contract_limits.zig
++++ b/zig/tests/cuda/contract_limits.zig
+@@ -47,7 +47,7 @@ pub fn image(name: []const u8) error{UnknownContractImage}![]const u8 {
+     if (std.mem.eql(u8, name, "h3_image_prompt")) return &h3_image_prompt.bytes;
+     inline for (.{ "qwen4_projection", "qwen4_hc", "qwen4_gdn", "qwen4_ple", "gemma4_ple" }) |n|
+         if (std.mem.eql(u8, name, n)) return @field(kk, n);
+-    inline for (.{ "tree_round", "act_rows", "gdn_prep", "qk_rows", "norms", "moe", "experts", "qwen36_mtp", "nemotron_attention", "nemotron_route", "nemotron_latent", "qmm_group", "qmm_prefill", "lane_gemv", "prompt16", "qmmf", "ck_experts", "nvfp4_experts", "nvfp4_experts_tile", "nvfp4_experts32", "rank_sum", "prefill_attention", "vit", "embed_rows", "route_rows", "flashnext_gdn", "flashnext_batch", "flashnext_hc", "flashnext_attn", "flashnext_mtp", "qwen_vision", "exl3_linear", "exl3_experts", "exl3_candidate", "experts3", "experts3_prefill", "drama3", "drama3_fp8", "drama3_codec", "glm_mm", "glm_dflash", "glm_glue", "glm_ops", "glm_index", "nemotron_mamba", "sample", "qwen35", "qwen35_bf16_rows", "qwen35_keep", "qwen35_kv8", "w4a8_prefill", "qwen35_draft", "ck_lane", "gdn_train", "train_q4", "train_attn", "flashnext_train", "train", "attn_train", "qwen27_train", "tree_attention", "block_attention", "topk_rows", "sparse_index", "window_attention", "window_pages", "moe_glue", "dense_rows", "qmm", "flashnext_fact", "flashnext_hcf", "flashnext_fexp", "experts_rows", "nemotron_ops", "minimax_m3", "minimax_m3_attn", "experts_bf16", "experts_mxfp4", "nemo_audio", "moss_image", "glm_vision", "idol", "idol_decoder", "lfm3", "lfm2_moe", "lfm2", "dots_mocr", "muse_glue", "muse_attention", "muse_linear", "muse_experts2", "muse_dflash", "muse_dflash2", "ricursive", "ricursive_prep" }) |n| if (std.mem.eql(u8, name, n)) return @field(kk, n);
++    inline for (.{ "tree_round", "act_rows", "gdn_prep", "qk_rows", "norms", "moe", "experts", "qwen36_mtp", "nemotron_attention", "nemotron_route", "nemotron_latent", "qmm_group", "qmm_prefill", "lane_gemv", "prompt16", "qmmf", "ck_experts", "nvfp4_experts", "nvfp4_experts_tile", "nvfp4_experts32", "rank_sum", "peer_reduce", "prefill_attention", "vit", "embed_rows", "route_rows", "flashnext_gdn", "flashnext_batch", "flashnext_hc", "flashnext_attn", "flashnext_mtp", "qwen_vision", "exl3_linear", "exl3_experts", "exl3_candidate", "experts3", "experts3_prefill", "drama3", "drama3_fp8", "drama3_codec", "glm_mm", "glm_dflash", "glm_glue", "glm_ops", "glm_index", "nemotron_mamba", "sample", "qwen35", "qwen35_bf16_rows", "qwen35_keep", "qwen35_kv8", "w4a8_prefill", "qwen35_draft", "ck_lane", "gdn_train", "train_q4", "train_attn", "flashnext_train", "train", "attn_train", "qwen27_train", "tree_attention", "block_attention", "topk_rows", "sparse_index", "window_attention", "window_pages", "moe_glue", "dense_rows", "qmm", "flashnext_fact", "flashnext_hcf", "flashnext_fexp", "experts_rows", "nemotron_ops", "minimax_m3", "minimax_m3_attn", "experts_bf16", "experts_mxfp4", "nemo_audio", "moss_image", "glm_vision", "idol", "idol_decoder", "lfm3", "lfm2_moe", "lfm2", "dots_mocr", "muse_glue", "muse_attention", "muse_linear", "muse_experts2", "muse_dflash", "muse_dflash2", "ricursive", "ricursive_prep" }) |n| if (std.mem.eql(u8, name, n)) return @field(kk, n);
+     inline for (.{ "inkling2_attn", "inkling2_pattn", "inkling2_ops", "inkling2_rows", "inkling2_experts", "inkling2_modelopt", "inkling2_loop_math", "inkling2_vision" }) |n| if (std.mem.eql(u8, name, n)) return @field(kk, n);
+     inline for (.{ "moss_image_decoder", "moss_image_encoder", "sparse_attention" }) |n| if (std.mem.eql(u8, name, n)) return @field(kk, n);
+     inline for (.{ "zonos3", "zonos3_codec", "zonos3_encoder", "zonos3_teacher" }) |n| if (std.mem.eql(u8, name, n)) return @field(kk, n);
+diff --git a/zig/tests/cuda/flashnext_fidelity_tests.zig b/zig/tests/cuda/flashnext_fidelity_tests.zig
+index f1d23745..5cf597bc 100644
+--- a/zig/tests/cuda/flashnext_fidelity_tests.zig
++++ b/zig/tests/cuda/flashnext_fidelity_tests.zig
+@@ -31,7 +31,7 @@ pub fn run(gpu: check.Gpu, model: []const u8, rank: usize, port: u16, fixture: [
+     defer glue.deinit();
+     const tri: flash.Tri = .{ .s = stream, .own = &glue };
+     const identity = try flash.rank_engine.identity(gpu.gpa, gpu.io, model, context, chunk);
+-    const session = try flash.rank_engine.Session.init(gpu.gpa, gpu.io, "127.0.0.1", port, rank, identity, flash.rank_engine.linkWait());
++    const session = try flash.rank_engine.Session.init(gpu.gpa, gpu.io, "127.0.0.1", port, 2, rank, identity, flash.rank_engine.linkWait());
+     const e = flash.prompt.Engine.initRank(gpu.gpa, gpu.io, @constCast(gpu.d), &stream, model, 2, rank, false) catch |err| {
+         session.poison();
+         session.deinit();
+diff --git a/zig/tests/cuda/flashnext_model_rank_tests.zig b/zig/tests/cuda/flashnext_model_rank_tests.zig
+index 7c854156..c254ed6a 100644
+--- a/zig/tests/cuda/flashnext_model_rank_tests.zig
++++ b/zig/tests/cuda/flashnext_model_rank_tests.zig
+@@ -23,7 +23,7 @@ pub fn run(gpu: check.Gpu, dir: []const u8, rank: usize, port: u16, ids_path: []
+     defer glue.deinit();
+     const tri: flash.Tri = .{ .s = stream, .own = &glue };
+     const identity = try ranks.identity(gpu.gpa, gpu.io, dir, context, chunk);
+-    const session = try ranks.Session.init(gpu.gpa, gpu.io, "127.0.0.1", port, rank, identity, ranks.linkWait());
++    const session = try ranks.Session.init(gpu.gpa, gpu.io, "127.0.0.1", port, 2, rank, identity, ranks.linkWait());
+     const engine = prompt.Engine.initRank(gpu.gpa, gpu.io, @constCast(gpu.d), &stream, dir, 2, rank, false) catch |err| {
+         session.poison();
+         session.deinit();
+diff --git a/zig/tests/cuda/flashnext_rank_tests.zig b/zig/tests/cuda/flashnext_rank_tests.zig
+index bfce347e..2145f4b5 100644
+--- a/zig/tests/cuda/flashnext_rank_tests.zig
++++ b/zig/tests/cuda/flashnext_rank_tests.zig
+@@ -44,7 +44,7 @@ pub fn run(gpu: check.Gpu, rank: usize, port: u16, mode_arg: []const u8) !void {
+         try check.sameBytes("fragmented control frame payload", &payload, "payload");
+         try link.sendHeader(.{ .kind = .ack, .sequence = 1 }, until);
+     }
+-    var collective = try flash.collective.Collective.init(link, rank, 30_000);
++    var collective = try flash.collective.Collective.init(&.{link}, 2, rank, 30_000);
+     defer collective.deinit();
+     // the peer's silence bounds the collective, not NCCL's initialization, which can take longer than this
+     if (std.mem.eql(u8, mode, "timeout")) collective.timeout_ms = 200;
+@@ -152,7 +152,7 @@ fn sleepSixTenths() void {
+ /// Rank 1 loads past the first collective's bound (`late`) or fails its load and leaves (`gone`) while rank 0 waits.
+ fn startWait(gpu: check.Gpu, rank: usize, port: u16, mode: []const u8) !void {
+     const late = std.mem.eql(u8, mode, "late");
+-    const s = try flash.rank_engine.Session.init(gpu.gpa, gpu.io, "127.0.0.1", port, rank, std.mem.zeroes(flash.rank_engine.Identity), 30_000);
++    const s = try flash.rank_engine.Session.init(gpu.gpa, gpu.io, "127.0.0.1", port, 2, rank, std.mem.zeroes(flash.rank_engine.Identity), 30_000);
+     var stream = try cuda.Stream.init(gpu.d, true);
+     defer stream.deinit();
+     const delay_ms = if (late) s.collective.timeout_ms + 5_000 else 1_000;
+diff --git a/zig/tests/cuda/flashnext_window_tests.zig b/zig/tests/cuda/flashnext_window_tests.zig
+index df3312e8..529c5262 100644
+--- a/zig/tests/cuda/flashnext_window_tests.zig
++++ b/zig/tests/cuda/flashnext_window_tests.zig
+@@ -22,7 +22,7 @@ pub fn run(gpu: check.Gpu, dir: []const u8, rank: usize, port: u16, ids_path: []
+     const tri: flash.Tri = .{ .s = stream, .own = &glue };
+     var identity = try flash.rank_engine.identity(gpu.gpa, gpu.io, dir, context, 32);
+     identity.mtp = 1;
+-    const session = try flash.rank_engine.Session.init(gpu.gpa, gpu.io, "127.0.0.1", port, rank, identity, flash.rank_engine.linkWait());
++    const session = try flash.rank_engine.Session.init(gpu.gpa, gpu.io, "127.0.0.1", port, 2, rank, identity, flash.rank_engine.linkWait());
+     const e = prompt.Engine.initRank(gpu.gpa, gpu.io, @constCast(gpu.d), &stream, dir, 2, rank, false) catch |err| {
+         session.poison();
+         session.deinit();
+diff --git a/zig/tests/cuda/main.zig b/zig/tests/cuda/main.zig
+index fef381be..c8350520 100644
+--- a/zig/tests/cuda/main.zig
++++ b/zig/tests/cuda/main.zig
+@@ -213,6 +213,7 @@ fn run(gpu: check.Gpu, cmd: []const u8, rest: []const [:0]const u8) !void {
+     if (std.mem.eql(u8, cmd, "flashnext-window-rank")) return flashnext_window_tests.run(gpu, try arg(rest, 0), try std.fmt.parseInt(usize, try arg(rest, 1), 10), try std.fmt.parseInt(u16, try arg(rest, 2), 10), try arg(rest, 3));
+     if (std.mem.eql(u8, cmd, "flashnext-model-rank")) return flashnext_model_rank_tests.run(gpu, try arg(rest, 0), try std.fmt.parseInt(usize, try arg(rest, 1), 10), try std.fmt.parseInt(u16, try arg(rest, 2), 10), try arg(rest, 3));
+     if (std.mem.eql(u8, cmd, "flashnext-rank")) return flashnext_rank_tests.run(gpu, try std.fmt.parseInt(usize, try arg(rest, 0), 10), try std.fmt.parseInt(u16, try arg(rest, 1), 10), if (rest.len > 2) rest[2] else "sum");
++    if (std.mem.eql(u8, cmd, "tpx-allreduce")) return @import("tpx_allreduce_tests.zig").run(gpu, try std.fmt.parseInt(usize, try arg(rest, 0), 10), try std.fmt.parseInt(usize, try arg(rest, 1), 10), try std.fmt.parseInt(u16, try arg(rest, 2), 10));
+     if (std.mem.eql(u8, cmd, "flashnext-draft-affine")) return flashnext_draft_affine_tests.run(gpu);
+     if (std.mem.eql(u8, cmd, "flashnext-shared")) return flashnext_shared_tests.run(gpu);
+     if (std.mem.eql(u8, cmd, "flashnext-snap-host")) return flashnext_snap_host_tests.run(gpu);
+diff --git a/zig/tests/cuda/main_usage.zig b/zig/tests/cuda/main_usage.zig
+index 09381979..f7590a69 100644
+--- a/zig/tests/cuda/main_usage.zig
++++ b/zig/tests/cuda/main_usage.zig
+@@ -15,6 +15,7 @@ pub const usage =
+     \\  flashnext-snap-host  kept states in pinned host memory: device copies both ways, byte for byte; spares reused
+     \\  flashnext-score MODEL IDS_FILE  decisions' label scores against a plain pass's last row
+     \\  flashnext-model-rank MODEL RANK PORT IDS_FILE  explicit full-model replay experiment (no drafts)
++    \\  tpx-allreduce RANK WORLD PORT  one rank of the N-rank BF16 all-reduce: exact sums a path, graph replay, timings
+     \\  flashnext-rank RANK PORT [sum|eof|timeout|missing|late|gone|eof-scatter|timeout-scatter|exchange]  two-process collectives, failures, start-up waits, the expert exchange
+     \\  flashnext-draft-affine    proposal-head affine projection against FP64 and row-count invariance
+     \\  flashnext-shared          separate MXFP8 shared expert and reserved-slot scatter against FP64
+diff --git a/zig/tests/cuda/tpx_allreduce_tests.zig b/zig/tests/cuda/tpx_allreduce_tests.zig
+new file mode 100644
+index 00000000..c1b6fa52
+--- /dev/null
++++ b/zig/tests/cuda/tpx_allreduce_tests.zig
+@@ -0,0 +1,266 @@
++//! The N-rank BF16 all-reduce on real ranks: exact rank-order sums on each path, graph replay, latency and bandwidth.
++const std = @import("std");
++const cuda = @import("cuda");
++const flash = @import("flashnext");
++const check = @import("check.zig");
++const wire = flash.rank_wire;
++const world_ = flash.rank_world;
++const Reduce = flash.all_reduce.Reduce;
++const Collective = flash.collective.Collective;
++
++const dims = 2560;
++const max_rows = 8192;
++/// Decode rounds (1 to 16 rows), the one-shot path's last fitting width (51), its first chunked one, prompt passes.
++const exact_rows = [_]usize{ 1, 2, 3, 4, 5, 8, 13, 16, 51, 52, 1024, max_rows };
++const repeats = 5;
++const replays = 100;
++
++/// How a case's sum travels: as the world picks, or forced to the peer sum, NCCL's rank-order sum or ncclAllReduce.
++const Via = enum { auto, peers, nccl, plain };
++
++fn mix(x: u64) u64 {
++    var z = x +% 0x9e3779b97f4a7c15;
++    z = (z ^ (z >> 30)) *% 0xbf58476d1ce4e5b9;
++    z = (z ^ (z >> 27)) *% 0x94d049bb133111eb;
++    return z ^ (z >> 31);
++}
++
++/// Rank `rank`'s BF16 term at element `i`: nine binades either sign, signed zeros, and rank 1 cancelling rank 0.
++fn term(seed: u64, rank: usize, i: usize) u16 {
++    const h = mix(seed *% 0x100000001b3 ^ mix(rank *% 0x1f3d5b79 +% i));
++    if (rank == 1 and (h >> 40) % 16 == 0) return term(seed, 0, i) ^ 0x8000;
++    return switch (h % 64) {
++        0 => 0x8000,
++        1 => 0,
++        else => @intCast(((h >> 8) & 1) << 15 | (127 - 4 + (h >> 9) % 9) << 7 | (h >> 16) & 0x7f),
++    };
++}
++
++fn f32of(b: u16) f32 {
++    return @bitCast(@as(u32, b) << 16);
++}
++
++/// FP32 to BF16, round to nearest even, as __float2bfloat16_rn (the terms are finite).
++fn bf16of(f: f32) u16 {
++    const u: u32 = @bitCast(f);
++    if (std.math.isNan(f)) return 0x7fc0;
++    return @intCast((u + 0x7fff + ((u >> 16) & 1)) >> 16);
++}
++
++/// Every element's terms added in FP32 rank 0 first and rounded once: the contract's sum.
++fn reference(out: []u16, seed: u64, world: usize) void {
++    for (out, 0..) |*o, i| {
++        var acc = f32of(term(seed, 0, i));
++        for (1..world) |r| acc += f32of(term(seed, r, i));
++        o.* = bf16of(acc);
++    }
++}
++
++fn fill(out: []u16, seed: u64, rank: usize) void {
++    for (out, 0..) |*o, i| o.* = term(seed, rank, i);
++}
++
++const Rig = struct {
++    gpu: check.Gpu,
++    rank: usize,
++    world: usize,
++    links: []const wire.Link,
++    w: world_.World,
++    c: ?*Collective,
++    r: *Reduce,
++    s: cuda.Stream,
++    a: cuda.DeviceBuffer, // max_rows of terms, summed in place
++    b: cuda.DeviceBuffer, // a graph's out-of-place result
++    own: []u16,
++    want: []u16,
++    got: []u16,
++
++    fn served(x: *const Rig, via: Via) bool {
++        return switch (via) {
++            .auto => true,
++            .peers => x.w.peersServe(),
++            .nccl => x.c != null,
++            .plain => x.c != null and x.world == 2, // ncclAllReduce sums in rank order only at two ranks
++        };
++    }
++
++    fn run(x: *Rig, via: Via, values: u64, count: usize) !void {
++        switch (via) {
++            .auto => try x.r.sum(x.c, x.s, values, count),
++            .peers => try x.r.peers.?.sum(x.s, values, values, count),
++            .nccl => try x.c.?.sumOrdered(&x.r.k, x.s, values, count, x.r.scratch.?.ptr),
++            .plain => {
++                const c = x.c.?;
++                const rc = c.lib.api.ncclAllReduce(values, values, count, .bf16, .sum, c.comm, x.s.handle);
++                try check.expect(rc == 0 or rc == cuda.nccl.in_progress, "ncclAllReduce: {d}", .{rc});
++                try c.finish(x.s);
++            },
++        }
++    }
++
++    fn meet(x: *const Rig) !void {
++        var all: [world_.max_world]u8 = undefined;
++        try world_.allGather(x.links, x.rank, x.world, &.{@intCast(x.rank)}, all[0..x.world], wire.deadline(120_000));
++    }
++};
++
++pub fn run(gpu: check.Gpu, rank: usize, world: usize, port: u16) !void {
++    var buf: [wire.max_ranks - 1]wire.Link = undefined;
++    const links = buf[0..wire.starLinks(rank, world)];
++    try wire.Link.openRanks(gpu.io, "127.0.0.1", port, rank, world, 120_000, links);
++    defer for (links) |l| l.close();
++    var uuid: [16]u8 = undefined;
++    try gpu.d.check(gpu.d.api.cuDeviceGetUuid_v2(&uuid, gpu.ctx.device), "cuDeviceGetUuid_v2");
++    const w = try world_.agree(links, rank, world, try world_.here(uuid), wire.deadline(120_000));
++    var held: Collective = undefined;
++    const c: ?*Collective = if (w.ncclServes()) blk: {
++        held = try Collective.init(links, world, rank, 120_000);
++        break :blk &held;
++    } else null;
++    defer if (c) |x| x.deinit();
++    var r = try Reduce.open(gpu.d, links, w, max_rows * dims, 120_000);
++    defer r.deinit();
++    var s = try cuda.Stream.init(gpu.d, true);
++    defer s.deinit();
++    const n = max_rows * dims;
++    var a = try cuda.DeviceBuffer.alloc(gpu.d, n * 2);
++    defer a.free();
++    var b = try cuda.DeviceBuffer.alloc(gpu.d, n * 2);
++    defer b.free();
++    const host = try gpu.gpa.alloc(u16, 3 * n);
++    defer gpu.gpa.free(host);
++    var x: Rig = .{ .gpu = gpu, .rank = rank, .world = world, .links = links, .w = w, .c = c, .r = &r, .s = s, .a = a, .b = b, .own = host[0..n], .want = host[n .. 2 * n], .got = host[2 * n ..] };
++    var devices: usize = 0;
++    for (w.places[0..world], 0..) |p, i| {
++        for (w.places[0..i]) |q| {
++            if (std.mem.eql(u8, &p.device, &q.device)) break;
++        } else devices += 1;
++    }
++    if (rank == 0) std.debug.print("tpx-allreduce: {d} ranks on {d} devices; NCCL {s}, peer sum {s}\n", .{ world, devices, if (w.ncclServes()) "serves" else "refused (a device holds two ranks)", if (w.peersServe()) "serves" else "refused" });
++    try exact(&x);
++    try x.meet();
++    if (w.peersServe()) try graph(&x);
++    try x.meet();
++    try timings(&x);
++    try x.meet();
++    check.pass("rank {d}: tpx-allreduce at {d} ranks on {d} devices", .{ rank, world, devices });
++}
++
++/// Each width on each path the world serves: equal to the rank-order reference, and the same bytes run after run.
++fn exact(x: *Rig) !void {
++    for (exact_rows) |rows| {
++        const count = rows * dims;
++        const path = try x.w.path(count * 2);
++        var first: ?[]u16 = null;
++        defer if (first) |f| x.gpu.gpa.free(f);
++        reference(x.want[0..count], rows, x.world);
++        var line: [160]u8 = undefined;
++        var at: usize = 0;
++        for ([_]Via{ .auto, .peers, .nccl, .plain }) |via| {
++            if (!x.served(via)) continue;
++            fill(x.own[0..count], rows, x.rank);
++            for (0..repeats) |rep| {
++                try x.a.upload(0, std.mem.sliceAsBytes(x.own[0..count]));
++                try x.run(via, x.a.ptr, count);
++                try x.s.synchronize();
++                try x.a.download(0, std.mem.sliceAsBytes(x.got[0..count]));
++                var what: [96]u8 = undefined;
++                const label = try std.fmt.bufPrint(&what, "rank {d}: {d} rows via {t}, run {d}", .{ x.rank, rows, via, rep });
++                try check.sameBytes(label, std.mem.sliceAsBytes(x.got[0..count]), std.mem.sliceAsBytes(x.want[0..count]));
++                if (first) |f| {
++                    try check.sameBytes(label, std.mem.sliceAsBytes(x.got[0..count]), std.mem.sliceAsBytes(f));
++                } else first = try x.gpu.gpa.dupe(u16, x.got[0..count]);
++            }
++            at += (try std.fmt.bufPrint(line[at..], " {t}", .{via})).len;
++        }
++        check.pass("rank {d}: {d} rows ({d} B, auto = {t}):{s} equal the rank-order sum, {d} runs each bit-identical", .{ x.rank, rows, count * 2, path, line[0..at], repeats });
++    }
++}
++
++/// Ends a capture that a failed call broke, so the stream is usable for the error's report.
++fn abandon(s: cuda.Stream, err: anyerror) anyerror {
++    var g = cuda.graph.endCapture(s) catch return err;
++    g.deinit();
++    return err;
++}
++
++/// The one-shot sum captured once and replayed with new terms each time, eager calls between: every result exact.
++fn graph(x: *Rig) !void {
++    const count = 16 * dims;
++    try x.s.synchronize();
++    try cuda.graph.beginCapture(x.s, .thread_local);
++    x.r.peers.?.sum(x.s, x.a.ptr, x.b.ptr, count) catch |err| return abandon(x.s, err);
++    var g = try cuda.graph.endCapture(x.s);
++    defer g.deinit();
++    var exec = try g.instantiate();
++    defer exec.deinit();
++    for (0..replays) |k| {
++        const seed = 1000 + k;
++        fill(x.own[0..count], seed, x.rank);
++        reference(x.want[0..count], seed, x.world);
++        try x.a.upload(0, std.mem.sliceAsBytes(x.own[0..count]));
++        if (k % 10 == 9) try x.r.peers.?.sum(x.s, x.a.ptr, x.b.ptr, count) else try exec.launchOn(x.s);
++        try x.s.synchronize();
++        try x.b.download(0, std.mem.sliceAsBytes(x.got[0..count]));
++        var what: [64]u8 = undefined;
++        try check.sameBytes(try std.fmt.bufPrint(&what, "rank {d}: graph replay {d}", .{ x.rank, k }), std.mem.sliceAsBytes(x.got[0..count]), std.mem.sliceAsBytes(x.want[0..count]));
++    }
++    check.pass("rank {d}: the 16-row one-shot sum captured once, {d} replays with new terms (every tenth eager) exact", .{ x.rank, replays });
++}
++
++/// Mean microseconds a call over `iters` calls, between events on the rank's stream (a graph: batches of 32 calls).
++fn timeCalls(x: *Rig, via: Via, graphed: bool, rows: usize, iters: usize) !f64 {
++    const count = rows * dims;
++    const batch = 32;
++    var exec: ?cuda.graph.Exec = null;
++    defer if (exec) |*e| e.deinit();
++    if (graphed) {
++        try cuda.graph.beginCapture(x.s, .thread_local);
++        for (0..batch) |_| x.r.peers.?.sum(x.s, x.a.ptr, x.b.ptr, count) catch |err| return abandon(x.s, err);
++        var g = try cuda.graph.endCapture(x.s);
++        defer g.deinit();
++        exec = try g.instantiate();
++    }
++    var start = try cuda.Event.init(x.gpu.d, true);
++    defer start.deinit();
++    var end = try cuda.Event.init(x.gpu.d, true);
++    defer end.deinit();
++    const launches = if (graphed) iters / batch else iters;
++    for (0..2) |round| { // a warm round, then the timed one
++        try x.s.synchronize();
++        try x.meet();
++        if (round == 1) try start.record(x.s);
++        for (0..launches) |_| {
++            if (exec) |e| {
++                try e.launchOn(x.s);
++            } else if (via == .peers) {
++                try x.r.peers.?.sum(x.s, x.a.ptr, x.b.ptr, count);
++            } else try x.run(via, x.a.ptr, count);
++        }
++        if (round == 1) try end.record(x.s);
++    }
++    try end.synchronize();
++    const calls: f64 = @floatFromInt(if (graphed) launches * batch else launches);
++    return @as(f64, try cuda.Event.elapsedMs(start, end)) * 1000.0 / calls;
++}
++
++fn report(x: *const Rig, via: Via, graphed: bool, rows: usize, us: f64) void {
++    const bytes: f64 = @floatFromInt(rows * dims * 2);
++    const n: f64 = @floatFromInt(x.world);
++    const alg = bytes / us / 1000.0; // GB/s
++    std.debug.print("RESULT tpx-allreduce N={d} rank={d} via={t}{s} rows={d} bytes={d:.0} us={d:.2} algbw={d:.2} busbw={d:.2}\n", .{ x.world, x.rank, via, if (graphed) "+graph" else "", rows, bytes, us, alg, alg * 2 * (n - 1) / n });
++}
++
++/// The peer sum eager and in a graph at decode widths; each path the world serves at prompt widths.
++fn timings(x: *Rig) !void {
++    fill(x.own, 7, x.rank);
++    try x.a.upload(0, std.mem.sliceAsBytes(x.own));
++    if (x.w.peersServe()) for ([_]usize{ 1, 2, 4, 8, 16, 51 }) |rows| {
++        report(x, .peers, false, rows, try timeCalls(x, .peers, false, rows, 512));
++        report(x, .peers, true, rows, try timeCalls(x, .peers, true, rows, 512));
++    };
++    for ([_]usize{ 1, 16, 64, 256, 1024, 4096, max_rows }) |rows| for ([_]Via{ .peers, .nccl, .plain }) |via| {
++        if (!x.served(via) or (via == .peers and rows <= 16)) continue;
++        report(x, via, false, rows, try timeCalls(x, via, false, rows, if (rows >= 1024) 20 else 200));
++    };
++}
+-- 
+2.43.0
+
