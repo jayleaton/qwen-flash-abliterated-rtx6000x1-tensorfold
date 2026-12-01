@@ -159,19 +159,19 @@ flags = { precision = "checkpoint" }
 # Opt-in, not shipped: optimised plus the prefill levers that change long-prompt tokens, each with an eval against
 # default as good as default's own (README.md#the-fast-profile). Its levers run on every prompt pass, so it has its
 # own 12 decode hashes (gates/hashes.json).
+# On a 6000 its levers leave 0.07 GiB too little for 12 streams at 16384 tokens at the engine's default memory reserve
+# (1/32 of the card, 3.06 GiB): the reserve is 2.75 GiB here, and moe-fp4 inherits it (README.md#defaults-taken).
 [profile.fast]
 inherits = "optimised"
-settings = { TF_FLASHNEXT_HC_SLOT16 = "1", TF_FLASHNEXT_GDN_WY = "1", TF_FLASHNEXT_QSA_TC = "1", TF_FLASHNEXT_DENSE_TMA = "1", TF_FLASHNEXT_ATTN_SPLITKV = "1" }
+settings = { TENSORFOLD_MEMORY_RESERVE_GIB = "2.75", TF_FLASHNEXT_HC_SLOT16 = "1", TF_FLASHNEXT_GDN_WY = "1", TF_FLASHNEXT_QSA_TC = "1", TF_FLASHNEXT_DENSE_TMA = "1", TF_FLASHNEXT_ATTN_SPLITKV = "1" }
 
 # Opt-in, not shipped: fast plus --precision checkpoint on the SM120/SM121 TMA warp-specialized persistent
 # FP4xFP4 routed MoE kernels (patches/moe-fp4). Its levers run on every prompt pass, so it has its own 12 decode
 # hashes (gates/hashes.json); HC_SLOT16 bf16 routed slots (README.md#the-moe-fp4-profile). It keeps fast's QSA_TC.
-# Its checkpoint weights take 79.55 GiB on a 6000, so 12 streams at 16384 tokens need the memory reserve at 2.75 GiB:
-# the engine's default (1/32 of the card, 3.06 GiB) leaves 11.29 GiB of the 11.36 they need (README.md#defaults-taken).
 [profile.moe-fp4]
 inherits = "fast"
 flags = { precision = "checkpoint" }
-settings = { TF_FLASHNEXT_MOE_FP4 = "1", TENSORFOLD_MEMORY_RESERVE_GIB = "2.75" }
+settings = { TF_FLASHNEXT_MOE_FP4 = "1" }
 
 # The one lever outside the ship profile: NVFP4 accepts fewer drafts than FP8, so 12 greedy drafts is
 # measured by its own arm before it joins anything.
@@ -285,7 +285,7 @@ hardware = ["rtx6000x1"]
 [[switch]]
 name = "TENSORFOLD_MEMORY_RESERVE_GIB"
 kind = "product"
-reason = "the moe-fp4 profile's 12 streams at 16384 tokens fit beside its 79.55 GiB checkpoint weights on one 6000 at a 2.75 GiB reserve; the default 3.06 GiB refuses the boot by 0.07 GiB. Every other profile keeps the engine's default, and agent's 262,144 x 8 boots with it"
+reason = "the fast profile (and moe-fp4, which inherits it) serves 12 streams at 16384 tokens on one 6000 at a 2.75 GiB reserve; at the default 3.06 GiB both refuse the boot by 0.07 GiB. default, optimised and agent (262,144 x 8) keep the engine default and boot with it"
 doc = "README.md#defaults-taken"
 hardware = ["rtx6000x1"]
 receipt = "README.md#defaults-taken"
