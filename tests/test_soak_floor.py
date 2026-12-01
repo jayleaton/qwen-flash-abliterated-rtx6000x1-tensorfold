@@ -4,7 +4,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from recipe_kit.soak import reserve_floor
+from recipe_kit.soak import _scrubbed, reserve_floor
 from tensorfold_testkit.soak import Floors
 
 BOOT = "[tensorfold] CUDA device 0: model 80.67 GiB; 8 streams at once, of 10.2 GiB left after a {} GiB reserve\n"
@@ -31,6 +31,14 @@ class ReserveFloorTest(unittest.TestCase):
         empty = Path(tempfile.mkdtemp())
         (empty / "rank0.log").write_text("no budget line\n")
         self.assertEqual(reserve_floor(Floors(memory_gib=4.0), False, empty).memory_gib, 4.0)
+
+
+class ScrubTest(unittest.TestCase):
+    def test_an_nvme_path_in_the_arm_args_is_redacted(self):
+        got = _scrubbed({"args": ["--context", "262144", "--prompt-cache-disk", "/data/nvme/tf"], "env": {"A": "1"}})
+        self.assertEqual(got["args"][3], "<redacted>")
+        self.assertEqual(got["args"][:3], ["--context", "262144", "--prompt-cache-disk"])
+        self.assertEqual(got["env"], {"A": "1"})
 
 
 if __name__ == "__main__":
