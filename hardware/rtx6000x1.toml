@@ -3,10 +3,13 @@
 arch = 120
 gpu = "sm_120"
 ranks = 1
+sku = "RTX PRO 6000 Blackwell"
+memory_gib = 96
 unified = false
 
 [comm]
 transport = "none"
+multi_card_env = { NCCL_P2P_LEVEL = "SYS" }
 
 [memory]
 # Free memory on the card.

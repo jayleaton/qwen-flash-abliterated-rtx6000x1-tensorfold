@@ -11,10 +11,10 @@ ships = ["default"]
 served_name = "flash"
 port = 8090
 
-# The kit revision this recipe runs with (git rev-parse HEAD in this repository's checkout); any other
-# refuses to run. A hosted run from a later checkout passes --kit-dev and stamps its receipts dev.
+# The kit revision this recipe runs with: "self" tracks this repository's clean kit checkout so users do not need
+# --kit-dev on clean runs. Profile simplification to default + beta (schema = 2) stays gated on the remaining soaks.
 [kit]
-rev = "49a083939974785c9b5ccdd899c7dd6e6ddd359c"
+rev = "self"
 testkit = ">=0.1,<1"
 
 # Upstream main plus seventeen series, applied in order: patches/loader reads the shipped pack's ModelOpt config
@@ -84,9 +84,24 @@ outputs = ["zig-out/native/lib/libtfgrammar.so"]
 [weights]
 rev = "be794b990578ef3031eccf9f28e675a289a09ee9"
 sha256 = "config/weights.sha256"
+blob = "config/weights.blob"
 
 [hardware]
-profile = "rtx6000x1"
+profiles = ["rtx6000x1", "gb10x1"]
+
+[topology]
+tp = [1]
+
+[model]
+quant = "nvfp4"
+layers = 48
+q_heads = 24
+kv_heads = 2
+gdn_value_heads = 48
+gdn_key_heads = 16
+experts = 512
+vocab = 248320
+sharding = { divisible_by = { q_heads = "tp", gdn_value_heads = "tp" }, replicate = ["kv_heads", "gdn_key_heads"], uneven = ["experts"], pad_multiple = { vocab = 128 } }
 
 # What recipe gate holds the server to: a conformance profile in upstream's tools/conformance_profiles format,
 # and the expected token hashes by prompt and profile ("*" for every profile without its own row), recorded on one
@@ -172,6 +187,11 @@ settings = { TF_FLASHNEXT_HC_SLOT16 = "1", TF_FLASHNEXT_GDN_WY = "1", TF_FLASHNE
 inherits = "fast"
 flags = { precision = "checkpoint" }
 settings = { TF_FLASHNEXT_MOE_FP4 = "1", TENSORFOLD_MEMORY_RESERVE_GIB = "2.75" }
+
+[profile.moe-fp4.on.gb10x1]
+context = 65536
+parallel = 4
+settings = { TENSORFOLD_MEMORY_RESERVE_GIB = false }
 
 # The one lever outside the ship profile: NVFP4 accepts fewer drafts than FP8, so 12 greedy drafts is
 # measured by its own arm before it joins anything.

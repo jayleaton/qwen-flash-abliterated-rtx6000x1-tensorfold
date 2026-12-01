@@ -3,11 +3,14 @@
 arch = 120
 gpu = "sm_120"
 ranks = 2
+sku = "RTX PRO 6000 Blackwell"
+memory_gib = 96
 unified = false
 
 [comm]
 transport = "pcie-p2p"
-# NCCL over PCIe peer to peer instead of shared host memory.
+numa = "same-node"
+# NCCL over PCIe peer to peer instead of shared host memory (+13% prefill at TP=2).
 env = { NCCL_P2P_LEVEL = "SYS" }
 
 [memory]

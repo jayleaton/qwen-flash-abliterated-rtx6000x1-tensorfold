@@ -7,7 +7,7 @@ from pathlib import Path
 
 SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "real_names.py"
 # Assembled at run time so this file never holds the name it scans for.
-REAL = "q" + "wen-flash"
+REAL = "q" + "wen-27b"
 
 
 class Scope(unittest.TestCase):

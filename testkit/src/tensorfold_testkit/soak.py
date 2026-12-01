@@ -13,7 +13,6 @@ from __future__ import annotations
 import json
 import random
 import statistics
-import subprocess
 import threading
 import time
 import urllib.error
@@ -21,7 +20,9 @@ import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
 
-from . import bench
+from . import bench, gpus
+from .client import Client
+from .gates import parity
 
 KINDS = [
     ("code", 22),
@@ -304,6 +305,9 @@ class Soak:
             "drained": drained,
             "drain_s": drain_s,
             "canary": None if self.rank_exit else canary(self.url, self.model),
+            "cache_parity": None
+            if self.rank_exit
+            else (lambda r: {"passed": r.passed, "line": r.line})(parity.cache_parity(Client(self.url, self.model))),
             "memory_min_gib": round(min(free), 2) if free else None,
             "temp_max_c": max(temps) if temps else None,
             "power_limit_w": min(limits) if limits else None,
@@ -363,27 +367,14 @@ def canary(url: str, model: str) -> str:
         return f"ERROR {type(err).__name__}"
 
 
-def meter(unified: bool):
+def meter(unified: bool, sysfs: Path = gpus.SYSFS, visible: str | None = None):
     """Free memory (host MemAvailable on unified memory, else the emptiest device's free memory) and the hottest
-    GPU, read here on the node; None where this node does not say."""
+    GPU, read here on the node (nvidia-smi, else AMD's sysfs or rocm-smi, on the HIP devices visible names);
+    None where this node does not say."""
 
     def read() -> dict:
         out: dict = {"free_gib": None, "temp_c": None, "power_limit_w": None}
-        try:
-            rows = subprocess.run(
-                [
-                    "nvidia-smi",
-                    "--query-gpu=memory.used,memory.total,temperature.gpu,power.limit",
-                    "--format=csv,noheader,nounits",
-                ],
-                capture_output=True,
-                text=True,
-                timeout=10,
-            ).stdout.splitlines()
-        except (OSError, subprocess.TimeoutExpired):
-            rows = []
-        cells = [[_num(v) for v in row.split(",")] for row in rows]
-        cells = [c for c in cells if len(c) == 4]
+        cells = gpus.devices(sysfs, visible)
         temps = [c[2] for c in cells if c[2] is not None]
         limits = [c[3] for c in cells if c[3] is not None]
         out["temp_c"], out["power_limit_w"] = (max(temps) if temps else None), (min(limits) if limits else None)
@@ -414,13 +405,6 @@ def mock_meter(url: str):
     return read
 
 
-def _num(value: str) -> float | None:
-    try:
-        return float(value)
-    except ValueError:
-        return None
-
-
 def verdict(record: dict, floors: Floors, expected: dict[str, str] | None = None) -> dict:
     """STABLE when nothing failed: no failed request, constant probe hashes (the expected ones where given), no
     rank exit or engine error, drained, the canary answered, free memory above the floor, below the hard limit."""
@@ -447,6 +431,9 @@ def verdict(record: dict, floors: Floors, expected: dict[str, str] | None = None
         unmeasured.append("canary")
     elif CANARY_ANSWER not in record["canary"]:
         problems.append(f"canary answered {record['canary']!r}")
+    cp = record.get("cache_parity")
+    if isinstance(cp, dict) and not cp.get("passed"):
+        problems.append(f"cache parity: {cp.get('line', 'resumed differs from fresh')}")
     for name, key in (("drain", "drained"), ("memory", "memory_min_gib")):
         if record.get(key) is None:
             unmeasured.append(name)
@@ -505,11 +492,11 @@ def from_soak_sh(directory: Path) -> dict:
         for field in row[2:]:
             name, _, value = field.partition("=")
             if name == "smi":
-                temps += [_num(g.split(",")[2]) for g in value.split(";") if g.count(",") == 3]
+                temps += [gpus.num(g.split(",")[2]) for g in value.split(";") if g.count(",") == 3]
             elif ":" in value:
                 tps, sha = value.rsplit(":", 1)
                 cell = names.get(name) or f"cold.{int(name.removeprefix('cold').removesuffix('K')) * 1024}"
-                probe["hashes"][cell], probe["metrics"][cell] = sha, _num(tps)
+                probe["hashes"][cell], probe["metrics"][cell] = sha, gpus.num(tps)
         probes.append(probe)
     rounds = _rows(directory / "soak.tsv")
     failed = [r for r in rounds if r[2] != "rc=0"]

@@ -1,0 +1,34 @@
+# RTX PRO 6000 Blackwell (96 GB): scales from 1 card to multi-card PCIe P2P on one NUMA node.
+[chip]
+arch = 120
+gpu = "sm_120"
+ranks = 1
+max_ranks = 8
+sku = "RTX PRO 6000 Blackwell"
+memory_gib = 96
+unified = false
+
+[comm]
+transport = "pcie-p2p"
+numa = "same-node"
+# Applied when ranks > 1: NCCL over PCIe peer-to-peer (+13% prefill at TP=2 on 2x RTX PRO 6000).
+multi_card_env = { NCCL_P2P_LEVEL = "SYS" }
+
+[memory]
+# Free memory on the emptiest card.
+floor_gib = 4.0
+gate_gib = "by-recipe"
+drop_caches = true
+
+[thermal]
+pause_c = 85
+resume_c = 75
+hard_c = 90
+hard_hold_s = 30
+
+[power]
+# Each card's board power limit; a capped card's numbers do not compare.
+limit_w = 600
+
+[bench]
+note = "numbers from one host do not predict another host's: publish same-host ABBA only"

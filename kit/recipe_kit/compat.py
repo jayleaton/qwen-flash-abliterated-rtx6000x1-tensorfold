@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import mmap
 import re
 import subprocess
 from pathlib import Path
@@ -13,11 +14,13 @@ from .manifest import Engine, ManifestError, Recipe
 from .profiles import Rendered
 
 KNOWN_SCHEMA = 1
-SCAN = 2  # how scan_names reads a tree; a cached scan from another way is redone
+SCAN = 3  # how scan_names reads a tree; a cached scan from another way is redone
 NAMES = "recipe-names.json"  # in a bundle's engine directory: the names its tree reads, for want of the tree
-# Rule rows in the pinned tree's environment table, and the names read with a bare getenv outside it.
+# Rule rows in the pinned tree's environment table, and the names read with a bare getenv or env.get outside it.
 RULE = re.compile(r'\.name = "([A-Z_][A-Z0-9_]*)"(?:[^\n]*?\.retire = "([0-9.]+)")?')
-GETENV = re.compile(r'getenv\("([A-Z_][A-Z0-9_]*)"\)')
+GETENV = re.compile(r'(?:getenv|\benv\.get)\("([A-Z_][A-Z0-9_]*)"\)')
+# The GPU targets a HIP binary embeds: the HSA code object target IDs, each with its gfx name.
+HSA_TARGET = re.compile(rb"amdgcn-amd-amdhsa--(gfx[0-9a-f]+)")
 # The switch registry newer trees read by name (core/profile.zig: pub const Switch = enum { NAME, ... }).
 REGISTRY = re.compile(r"pub const Switch = enum \{(?P<body>.*?)\n\};", re.DOTALL)
 
@@ -35,7 +38,18 @@ def capabilities(binary: Path) -> dict:
         raise ManifestError(f"{binary} capabilities --json did not print JSON") from None
     if not isinstance(caps, dict):
         raise ManifestError(f"{binary} capabilities --json is not an object")
+    if "hip" in caps.get("backends", []):  # a HIP build does not say its arch: read it from the code objects
+        caps["kernel_gfx"] = embedded_gfx(binary)
     return caps
+
+
+def embedded_gfx(binary: Path) -> list[str]:
+    """The gfx names of the code objects the binary embeds, sorted; the file is mapped, not read into memory."""
+    try:
+        with binary.open("rb") as file, mmap.mmap(file.fileno(), 0, access=mmap.ACCESS_READ) as data:
+            return sorted({m[1].decode() for m in HSA_TARGET.finditer(data)})
+    except (OSError, ValueError) as err:  # an empty file cannot be mapped
+        raise ManifestError(f"{binary}: cannot scan for GPU targets: {err}") from None
 
 
 def check(caps: dict, recipe: Recipe, spec: Engine, hardware: Hardware, rendered: Rendered | None) -> list[str]:
@@ -54,6 +68,12 @@ def check(caps: dict, recipe: Recipe, spec: Engine, hardware: Hardware, rendered
         problems.append(f"backend {backend} is not in this binary's {caps.get('backends')}")
     if isinstance(hardware.arch, int) and hardware.arch not in caps.get("kernel_sms", []):
         problems.append(f"hardware {hardware.name} is sm_{hardware.arch}; the kernels are for {caps.get('kernel_sms')}")
+    if isinstance(hardware.arch, str) and hardware.arch.startswith("gfx"):
+        built = caps.get("kernel_gfx", [])
+        if not built:
+            problems.append(f"hardware {hardware.name} is {hardware.arch}; the binary embeds no AMD GPU code objects")
+        elif hardware.arch not in built:
+            problems.append(f"hardware {hardware.name} is {hardware.arch}; the kernels are for {built}")
     if rendered is not None:
         flags = caps.get("serve", {}).get("flags", {})
         for arg in rendered.every_arg:
@@ -80,7 +100,7 @@ def engine_names(tree: Path) -> dict[str, str | None]:
 
 def scan_names(tree: Path) -> dict[str, str | None]:
     """Each env name the tree's rule table or switch registry registers (the table with its retire release), or
-    its code reads by bare getenv."""
+    its code reads by bare getenv or through an `env.get` lookup."""
     platform = tree / "zig" / "src" / "platform"
     rules = [p for p in platform.glob("environment*.zig") if not p.name.endswith("_test.zig")]
     if not rules:
@@ -90,7 +110,7 @@ def scan_names(tree: Path) -> dict[str, str | None]:
         for match in RULE.finditer(path.read_text()):
             names[match[1]] = match[2]
     found = subprocess.run(
-        ["git", "grep", "--no-index", "-h", "-o", "-E", r'getenv\("[A-Z_][A-Z0-9_]*"\)', "--", "*.zig"],
+        ["git", "grep", "--no-index", "-h", "-o", "-E", r'(getenv|\benv\.get)\("[A-Z_][A-Z0-9_]*"\)', "--", "*.zig"],
         cwd=tree / "zig" / "src",
         capture_output=True,
         text=True,

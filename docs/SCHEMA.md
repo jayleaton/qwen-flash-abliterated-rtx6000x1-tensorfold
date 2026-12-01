@@ -26,24 +26,28 @@ base fast engine --mock` run without a GPU (each with `--kit-dev`).
 | | `ships` | [string] | yes | the profiles a user is told to run |
 | | `served_name` | string | no | `--name`; default `name` |
 | | `port` | int | no | rank 0's port, rank N takes port + N; default 8080 |
-| `[kit]` | `rev` | 40 hex | yes | the one kit revision this recipe runs with |
+| `[kit]` | `rev` | 40 hex or `"self"` | yes | the kit revision this recipe runs with; `"self"` tracks the clean host kit checkout (for copy repos), and an ancestor commit whose kit files did not change is also accepted |
 | | `testkit` | string | yes | a version range, such as `>=0.1,<1` |
+| | `schema` | int | no | `1` (default) or `2` (enforces `default` + optional unshipped `beta` via C10) |
 | `[engine.NAME]` | `repo`, `rev`, `tree`, `series` | | yes | one table a pin; `series` lists `DIR` or `DIR:NNNN` |
 | | `inherits` | string | no | another engine; its keys fill these, tables (`build`, `vars`) key by key, and `false` drops one |
 | | `backend` | string | no | the `capabilities --json` backend its binary has; default `NAME` |
 | | `hardware`, `format` | string | no | this engine's hardware profile and weight format; default `[hardware]` and `[recipe]`'s |
 | `[engine.NAME.build]` | `vars`, `executables`, `steps`, `outputs`, `[[addon]]` | | no | the first output is the server binary |
-| `[weights]` | `rev`, `sha256` | string, path | yes | checkpoint revision and checksum file |
-| `[hardware]` | `profile` | string | yes | the kit's `hardware/NAME.toml` |
+| `[model]` | `quant`, `params_b`, `layers`, `hidden`, `q_heads`, `kv_heads`, `gdn_value_heads`, `gdn_key_heads`, `experts`, `vocab`, `sharding` | | no | model exacts interface: shapes and sharding divisibility rules (`divisible_by`, `replicate`, `uneven`, `pad_multiple`), checked against `[topology]` |
+| `[weights]` | `rev`, `sha256`, `blob` | string, path | yes (`blob` no) | checkpoint revision, sha256 checksum file and optional git blob hash file |
+| `[hardware]` | `profile`, `profiles` | string, [string] | one of | one or more `hardware/NAME.toml` targets; `prepare`/`serve` pick the matching host/binary target or `--hardware NAME` |
+| `[topology]` | `tp`, `pp` | [int] | no | supported TP and PP degrees (including uneven ones such as `tp = [1, 2, 3]`); checked at `recipe check` and runtime `--tp`/`--pp` |
 | `[profile.NAME]` | `engine` | string | when several | which `[engine.NAME]` it runs on |
 | | `inherits` | string | no | another profile; keys here override it, `flags`, `when_model_has`, `mode` and `settings` key by key, and `false` drops an inherited one |
-| | `topology` | table | yes | `{}`, `{ tensor = N }` or `{ pipeline = N }`: `--tp N` or `--pp N`, and N ranks |
+| | `topology` | table | yes | `{}`, `{ tensor = N }`, `{ pipeline = N }` or both: `--tp N` / `--pp N` when `> 1`, and `tp * pp` ranks; overridable at runtime with `--tp` and `--pp` |
+| | `on.<hw>` | table | no | per-hardware deployment overrides (`context`, `parallel`, `topology`, `flags`, `settings`) applied when serving on hardware `hw` |
 | | `context`, `parallel` | int | yes | `--context`, `--parallel` |
 | | `flags` | table | no | other serve flags by name without `--`; `true` passes the bare flag, `"{model}"` the model directory |
 | | `when_model_has` | table | no | `flag = "FILE"`: pass that flag only when the model directory holds FILE |
 | | `mode` | table | no | `slot = "value"`, each matching a `[[mode]]` row |
 | | `settings` | table | no | product switch names with values |
-| `[arm.NAME]` | `base`, `experiments` | string, table | no | a bench arm: a profile plus experiment switches |
+| `[arm.NAME]` | `base`, `experiments`, `flags` | string, table, table | no | a bench arm: a base profile plus experiment switches and/or serve flags (`false` drops a base flag) |
 | `[[mode]]` | `slot`, `value`, `applies`, `sets`, `receipt`, `expires` | | | an adapter value; `applies` is single, tensor, pipeline or any |
 | `[[switch]]` | `name`, `kind` | | | `product`: `reason`, `doc`, `hardware`, `receipt`; `experiment`: `owner`, `decides`, `added`, `expires` |
 | `[gates]` | `conformance` | path | yes | a profile in the format of upstream's `tools/conformance_profiles/` |
@@ -54,7 +58,7 @@ base fast engine --mock` run without a GPU (each with `--kit-dev`).
 | `[bench]` | `cells` | list | no | the cells `recipe bench` measures, the first deciding `better`; default `decode.code.x1`, `decode.chat.x1` |
 | | `rounds` | int | no | samples an arm, 1 or 2 (default 2) |
 | | `bar` | number | no | the share a cell must move to count (default 0.03) |
-| | `control` | bool | no | run the first shipped profile at both ends (default true) |
+| | `control` | bool | no | run a control at both ends: the first shipped profile on A's engine, else on A's hardware (default true) |
 | `[publish]` | `exclude` | [string] | no | paths `recipe publish` keeps private: `DIR/` and everything under it, or a glob over the whole path |
 | `[soak]` | `minutes` | number | no | how long `recipe soak` runs (default 30) |
 | | `workers` | int | no | client threads, 1 to this many at once (default 4) |
@@ -65,8 +69,8 @@ base fast engine --mock` run without a GPU (each with `--kit-dev`).
 `recipe serve TARGET` renders the profile, or the arm's base profile, as
 `serve MODEL --name N --context C --parallel P --tp|--pp N FLAGS... EXTRA... --master 127.0.0.1 --rank R
 --port PORT+R`, one process a rank, with no flag or setting the recipe does not render (a recipe that wants
-`--no-update-check` sets it); a single rank gets `--port PORT` and no `CUDA_VISIBLE_DEVICES` unless
-`--gpus` names one. The env is the hardware profile's `comm.env`, then each mode's `sets`,
+`--no-update-check` sets it); a single rank gets `--port PORT` and no `CUDA_VISIBLE_DEVICES` (`HIP_VISIBLE_DEVICES` on a `hip` backend)
+unless `--gpus` names one. The env is the hardware profile's `comm.env`, then each mode's `sets`,
 then `settings`, then the arm's `experiments`; a name set by two of them is refused. A variable already in the
 environment keeps its value, and an `@name` value is read on the node at launch ([hardware](../hardware/README.md));
 `--dry-run` prints it unread.
@@ -84,6 +88,7 @@ environment keeps its value, and an `@name` value is read on the node at launch 
 | C7 | a row no profile or arm uses |
 | C8 | a pinned tree neither registers nor reads a name its engine's profiles and arms set: each engine `recipe fetch` recorded, or `--tree DIR` (the engine whose pinned tree it is, or `--engine NAME`) |
 | C9 | a row is marked `exact = false` |
+| C10 | `beta` is listed in `ships`, or (under `schema = 2`) a profile outside `default`/`beta` exists or `default` is not the sole shipped profile |
 
 `recipe serve` runs the check against the engine tree, then the capabilities check against the binary (schema, family
 and format, backend, the hardware's SM, every rendered flag), and starts nothing if either fails.
@@ -108,7 +113,7 @@ Each request is upstream `tools/bench_openai.py`'s: streamed, `ignore_eos`, `max
 with `greedy_seed`, the sampled ones with `sampled` and one seed each. A `chat` prompt with `thinking` false sends
 `enable_thinking: false`. A hash is `tensorfold.token_sha256` (64 hex) or the 12-hex `token_sha` bench receipts
 print; a 12-hex hash matches a reply whose 64-hex one starts with it. `expected` is keyed by profile or arm, `*`
-for every one without its own row.
+for every prompt a profile's or arm's own row does not name.
 
 An optional `cold` table names the bench's `cold.SIZE` cells: `{"8192": {"prompt": "../prompts/ids-8192.json",
 "tokens": 16, "hash": "<64 hex>"}}`, the prompt a JSON list of token ids relative to this file, `tokens` the reply

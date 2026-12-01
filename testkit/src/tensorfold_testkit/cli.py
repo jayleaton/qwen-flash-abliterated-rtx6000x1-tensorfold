@@ -13,10 +13,10 @@ from pathlib import Path
 
 from . import bench, receipt, soak
 from .client import Client
-from .gates import GateResult, conformance, hashes, quality, skipped, timed
+from .gates import GateResult, conformance, hashes, parity, quality, skipped, timed
 from .mock.server import FAULTS, SOAK_FAULTS, Mock
 
-ORDER = ("conformance", "hashes", "nondeterminism", "canary", "mmlu", "tools")
+ORDER = ("conformance", "hashes", "cache_parity", "nondeterminism", "canary", "mmlu", "tools")
 QUICK = ("hashes",)
 SAMPLE_MMLU = [
     {
@@ -55,6 +55,8 @@ class Inputs:
     model: str | None = None
     quick: bool = False
     plants: bool = True
+    tp: int = 1
+    pp: int = 1
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -104,7 +106,7 @@ def parser() -> argparse.ArgumentParser:
     replay.add_argument("--bar", type=float, default=0.03, help="the share a cell must move to count (default 0.03)")
     replay.add_argument("--cells", default="decode.code.x1,decode.chat.x1,decode.code.x16,decode.chat.x16")
     replay.add_argument("--hashes", type=Path, help="the recipe's hashes table, for the expected tokens")
-    replay.add_argument("--profile")
+    replay.add_argument("--profile", action="append", default=[], help="a recipe profile for every arm, or ARM=PROFILE")
     soak_ = commands.add_parser("soak", help="Soak a running server (or --mock), or --replay a soak.sh log.")
     soak_.set_defaults(run=run_soak)
     _inputs(soak_)
@@ -128,6 +130,10 @@ def parser() -> argparse.ArgumentParser:
 def _inputs(sub: argparse.ArgumentParser) -> None:
     sub.add_argument("--hashes", type=Path, help="the recipe's gates/hashes.json")
     sub.add_argument("--profile", help="the recipe profile the server runs, for its row in the hashes table")
+    sub.add_argument("--tp", type=int, default=1, help="tensor-parallel degree for expected hash selection (default 1)")
+    sub.add_argument(
+        "--pp", type=int, default=1, help="pipeline-parallel degree for expected hash selection (default 1)"
+    )
     sub.add_argument("--conformance", type=Path, help="a conformance profile in upstream's format")
     sub.add_argument("--tree", type=Path, help="the pinned engine tree, for its tools/conformance.py")
     sub.add_argument("--repeats", type=int, default=8, help="copies a mode in the nondeterminism gate (default 8)")
@@ -142,8 +148,21 @@ def inputs(args, samples: bool = False) -> Inputs:
     chains = quality.load_chains(args.tool_chains) if args.tool_chains else SAMPLE_CHAINS if samples else None
     table = hashes.load(args.hashes) if args.hashes else None
     model, quick = getattr(args, "model", None), getattr(args, "quick", False)
+    tp, pp = getattr(args, "tp", 1), getattr(args, "pp", 1)
     return Inputs(
-        table, args.profile, args.conformance, args.tree, mmlu, args.mmlu_min, chains, args.repeats, model, quick
+        table,
+        args.profile,
+        args.conformance,
+        args.tree,
+        mmlu,
+        args.mmlu_min,
+        chains,
+        args.repeats,
+        model,
+        quick,
+        True,
+        tp,
+        pp,
     )
 
 
@@ -165,7 +184,9 @@ def _gate(name: str, given: Inputs, client: Client, fresh_url: str | None) -> Ga
     if name in ("hashes", "nondeterminism") and given.table is None:
         return skipped(name, "needs --hashes")
     if name == "hashes":
-        return timed(hash_gate, client, given.table, given.profile, given.quick)
+        return timed(hash_gate, client, given.table, given.profile, given.quick, given.tp, given.pp)
+    if name == "cache_parity":
+        return timed(parity.cache_parity, client)
     if name == "nondeterminism":
         return timed(hashes.nondeterminism, client, given.table, given.repeats)
     if name == "canary":
@@ -175,12 +196,12 @@ def _gate(name: str, given: Inputs, client: Client, fresh_url: str | None) -> Ga
     return timed(quality.tools, client, given.chains) if given.chains else skipped(name, "needs --tool-chains")
 
 
-def hash_gate(client, table, profile, quick) -> GateResult:
+def hash_gate(client, table, profile, quick, tp: int = 1, pp: int = 1) -> GateResult:
     """The hashes gate; a full run also moves every seed and must then go red, or the seed never reached sampling."""
-    result = hashes.hashes(client, table, profile, quick)
+    result = hashes.hashes(client, table, profile, quick, tp=tp, pp=pp)
     if quick or not result.passed:
         return result
-    if hashes.hashes(client, table, profile, plant=True).passed:
+    if hashes.hashes(client, table, profile, plant=True, tp=tp, pp=pp).passed:
         return GateResult("hashes", False, result.line + "; with every seed moved it stayed green", rows=result.rows)
     result.line += "; red with every seed moved"
     return result
@@ -194,10 +215,10 @@ def chosen(args) -> list[str]:
     return [n for n in names if n not in skip]
 
 
-def recorded(table: dict | None, profile: str | None) -> list[dict]:
+def recorded(table: dict | None, profile: str | None, tp: int = 1, pp: int = 1) -> list[dict]:
     """The table's expected hashes as the replies the stand-in replays."""
     out = []
-    for name, row in hashes.expected(table, profile).items() if table else ():
+    for name, row in hashes.expected(table, profile, tp, pp).items() if table else ():
         prompt, tokens = table["prompts"][name]["prompt"], table["tokens"]
         out.append({"prompt": prompt, "temperature": 0, "max_tokens": tokens, "token_sha": row["greedy"]})
         temperature = table["sampled"]["temperature"]
@@ -206,8 +227,6 @@ def recorded(table: dict | None, profile: str | None) -> list[dict]:
             for seed, sha in zip(table["seeds"], row.get("sampled", []), strict=False)
         ]
     for row in (table or {}).get("cold", {}).values():
-        if "hash" not in row:  # optional: a cold row recorded before its first GPU run names only its prompt
-            continue
         ids = json.dumps(json.loads(row["path"].read_text()))
         out.append({"prompt": ids, "temperature": 0, "max_tokens": row["tokens"], "token_sha": row["hash"]})
     return out
@@ -216,7 +235,7 @@ def recorded(table: dict | None, profile: str | None) -> list[dict]:
 @contextlib.contextmanager
 def stand_in(given: Inputs, fault=None, replies=None):
     """The stand-in with its prompt cache, and a second one without, for conformance's resumed and evict."""
-    replies = recorded(given.table, given.profile) if replies is None else replies
+    replies = recorded(given.table, given.profile, given.tp, given.pp) if replies is None else replies
     data = {"recorded": replies, "mmlu": given.mmlu or (), "chains": given.chains or (), "fault": fault}
     with Mock(**data) as warm, Mock(**data, cache_words=0) as fresh:
         yield warm, fresh
@@ -240,18 +259,9 @@ def run_gate(args) -> int:
     if args.output:
         args.output.write_text(json.dumps([r.__dict__ for r in results], indent=1) + "\n")
     if args.receipt:
-        receipt.write(
-            args.receipt, "gate", json.loads(args.head), {"mock": args.mock, "results": receipt_rows(results)}
-        )
+        rows = [{k: v for k, v in r.__dict__.items() if k != "rows"} for r in results]
+        receipt.write(args.receipt, "gate", json.loads(args.head), {"mock": args.mock, "results": rows})
     return 1 if failed else 0
-
-
-def receipt_rows(results: list[GateResult]) -> list[dict]:
-    """Each result without its rows, its text redacted: a gate's line may quote a path, a host or a URL."""
-    return [
-        {k: receipt.redact(v) if isinstance(v, str) else v for k, v in r.__dict__.items() if k != "rows"}
-        for r in results
-    ]
 
 
 def selftest(given: Inputs, replies=None):
@@ -304,7 +314,10 @@ def run_decide(args) -> int:
     cells = bench.parse_cells([c for c in args.cells.split(",") if c])
     dirs = sorted((d for d in args.cells_dir.iterdir() if d.is_dir()), key=lambda d: int(d.name.rsplit("-", 1)[1]))
     samples = [bench.read(d, cells, d.name.rsplit("-", 1)[0]) for d in dirs]
-    expected = hashes.bench_expected(hashes.load(args.hashes), args.profile) if args.hashes else {}
+    table = hashes.load(args.hashes) if args.hashes else None
+    named = dict(p.split("=", 1) for p in args.profile if "=" in p)
+    common = next((p for p in args.profile if "=" not in p), None)
+    expected = {s.arm: hashes.bench_expected(table, named.get(s.arm, common)) for s in samples} if table else {}
     verdict = bench.decide(samples, args.a, args.b, args.bar, args.control, expected)
     print(bench.table(verdict))
     return 0
@@ -312,7 +325,7 @@ def run_decide(args) -> int:
 
 def run_soak(args) -> int:
     table = hashes.load(args.hashes) if args.hashes else None
-    expected = hashes.bench_expected(table, args.profile) if table else {}
+    expected = hashes.bench_expected(table, args.profile, args.tp, args.pp) if table else {}
     floors = soak.Floors(args.floor_gib, args.hard_c)
     if args.replay:
         record = soak.from_soak_sh(args.replay)
@@ -324,7 +337,12 @@ def run_soak(args) -> int:
         out = Path(f"soak-{time.strftime('%m%d-%H%M%S')}")
         if args.mock:
             with Mock(
-                args.model, recorded(table, args.profile), fault=args.fault, cache_words=0, tps=2000, prefill_tps=1e5
+                args.model,
+                recorded(table, args.profile, args.tp, args.pp),
+                fault=args.fault,
+                cache_words=4000,
+                tps=2000,
+                prefill_tps=1e5,
             ) as m:
                 record = soak.run(m.url, args.model, args.tree / "tools", cold, out, options, soak.mock_meter(m.url))
         elif args.url:

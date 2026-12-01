@@ -45,7 +45,7 @@ def create(dest: Path, profile: str = "rtx6000x2", engines: list[str] | None = N
         text = _swap(text, "[profile.default]\n", f'[profile.default]\nengine = "{engines[0]}"\n')
         for other in engines[1:]:
             text += f"\n# {other} starts as {engines[0]}'s pin and build: set what differs.\n[engine.{other}]\n"
-            text += f'inherits = "{engines[0]}"\n\n[profile.{other}]\ninherits = "default"\nengine = "{other}"\n'
+            text += f'inherits = "{engines[0]}"\n'
         todo.append(f"[engine.{', '.join(engines[1:])}]: each one's backend, pin and build")
     dest.mkdir(parents=True, exist_ok=True)
     shutil.copytree(TEMPLATE, dest, dirs_exist_ok=True, ignore=shutil.ignore_patterns("__pycache__"))

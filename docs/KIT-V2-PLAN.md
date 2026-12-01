@@ -1,0 +1,58 @@
+# Recipe Kit v2 Plan
+
+The recipe kit is a **template**. Each recipe repository is a self-contained copy of the kit plus one model's recipe
+directory, carrying our best settings without pinning an external kit repository. Template improvements flow into
+copies through `recipe template-diff` and `recipe sync`.
+
+## Design rule: two core interfaces
+
+Every recipe splits its configuration cleanly into two interfaces and keeps toggles deployment-only:
+
+1. **Hardware** (speed and the device set): GPU arch or arches (`sm_120`, `sm_121`, `gfx1201`, `apple`), card count,
+   interconnect topology (PCIe P2P, NVLink, RoCE, NUMA), multi-card comm env (such as `NCCL_P2P_LEVEL=SYS`), memory
+   floor and board power cap. One recipe may list several hardware targets and build or serve for whichever machine it
+   runs on.
+2. **Model exacts** (the model and its weights): quantization, parameter count, layer and head shapes, weights revision
+   and checksums, and sharding rules (which dimensions must divide by TP/PP, which replicate across uneven cuts, which
+   split unevenly, and head padding multiples).
+
+**Deployment toggles only:** TP, PP, card count, context length, concurrent streams (`--parallel`), port, and prompt
+cache sizing/disk path. Speed levers are never user-facing toggles: every passing lever is always on in `default`;
+unmeasured candidates stay in expiring `[arm.*]` tables.
+
+## Alignment with TP=X engines
+
+An engine that shards by a runtime `Shard` description (balanced query/value heads, replicated KV/key heads across
+uneven cuts, uneven expert ranges, rotating shared expert, padded vocab head) makes TP and PP runtime topology settings
+on one recipe rather than separate 1x and Nx recipes or patch series:
+
+- At `tp = 1, pp = 1`, `recipe serve` emits no `--tp` or `--pp` flag, reproducing single-card launches verbatim.
+- At `tp > 1` or `pp > 1`, `recipe serve`, `gate`, `bench` and `soak` accept `--tp N` and `--pp M`, check them against
+  the recipe's declared `[topology]` and `[model.sharding]`, and pin `tp * pp` ranks.
+- Because `tp > 1` sums partials in fixed rank order, each topology degree carries its own expected rows in
+  `gates/hashes.json` (e.g. `default@tp2`, `default@tp3`, or `tp2`, `tp3`), falling back cleanly to `default` and `*`.
+
+## Pull request sequence
+
+Each work item lands in its own pull request with tests that fail without it and zero hot-path overhead.
+
+| # | Area | Schema / CLI / Behaviour |
+| --- | --- | --- |
+| 1 | **TP/PP topology on one recipe** | Add `[topology]` (`tp = [1, 2, 3]`, `pp = [1, 2]`). Allow runtime `--tp` / `--pp` on `serve`, `gate`, `bench` and `soak`; allow combined `{ tensor = T, pipeline = P }` (`ranks = T * P`); validate declared and runtime topology against `[topology]` (rule `C6`); support per-topology hash rows in `gates/hashes.json`. |
+| 2 | **Two core interfaces** | Add `[hardware] profiles = [...]` (multiple hardware targets per recipe) with host GPU detection and binary-capability fallback so `recipe prepare` injects `{GPU}` and `recipe serve` picks the matching hardware target (including per-hardware deployment overrides `[profile.<name>.on.<hw>]`) with no hand-written command. Add `[model]` exacts and `sharding` rules validated against `[topology]` by `recipe check`. Ship `hardware/rtx6000x1.toml`. |
+| 3 | **Profiles: `default` plus `beta`** | Keep `default` (the one shipped, fastest gated profile) and optional `beta` (early work not yet gated). Remove profile-zoo scaffolding from `templates/recipe/` and `recipe new`. Enforce rule `C10`: `beta` may never appear in `ships`, and v2 manifests (`[kit] schema = 2`) reject profile names outside `default` and `beta`; experiments stay in expiring `[arm.*]` tables. |
+| 4 | **Shipped prompt-cache gates and soak** | Never run gates, soak or bench with `--prompt-cache-gib 0`; refuse targets that disable the prompt cache. Always run a `resumed == fresh` cache-parity check on the single shipped server (new `cache_parity` gate with planted fault, soak parity check, and per-cold-size ABBA parity check). Wait for abandoned requests to drain in `soak.quiet()` before probing. |
+| 5 | **Receipt-generated README results** | Stamp every receipt with a redacted `machine` record (`gpu_sku`, `gpu_count`, `power_cap_w`, `topology`, `tp`, `pp`). Add `recipe results RECEIPTS... [--write README.md] [--check README.md]` to render verified bench, gate and soak tables between `<!-- recipe:results:start -->` and `<!-- recipe:results:end -->` so no number without a receipt can pass CI. |
+| 6 | **Multi-card hardware settings** | Support `[comm] multi_card_env` and `[chip] max_ranks` / `sku` / `memory_gib` on hardware profiles so one hardware entry (`rtx6000`, `gb10`, `r9700`, plus fixed-count entries including `rtx6000x3`) applies multi-card settings such as `NCCL_P2P_LEVEL=SYS` (+13% prefill at TP=2 on 2x RTX PRO 6000) automatically whenever `ranks > 1` and omits them at 1 rank. |
+| 7 | **Template sync** | Add `recipe template-diff [--from KIT] [DEST] [--patch]` and `recipe sync [--from KIT] [DEST] [--dry-run] [--prune]` to diff and apply template-owned files (`bin/`, `kit/`, `testkit/`, `hardware/`, `templates/`, `scripts/`, `tests/`, `Makefile`, `pyproject.toml`, `CONTRIBUTING.md`, kit docs, mapping `README.md` to `docs/KIT.md`) while preserving recipe-owned files and recording `.kit-sync.json`. |
+| 8 | **Subdirectory publish and self-pin** | Teach `recipe publish` to resolve `git rev-parse --show-toplevel`, check and archive a recipe stored in a subdirectory of a copy repo without clashing with the repo's `kit/`, and read repo-root and recipe-root scrub lists. Fix self-pinning in `revision.require`: accept `[kit] rev = "self"` on clean copy checkouts, and accept a 40-hex ancestor `[kit] rev` when the kit paths have no diff against `HEAD`. |
+| 9 | **R9700 copy fixes** | Fold in `env.get("NAME")` scanning for C8 (`SCAN = 3`), `[arm.*] flags` so experiment arms can set or drop serve flags, `Makefile` whitespace check fallback when `origin/main` is absent and `*.patch` exclusion, `scripts/real_names.py` scoped to template parts (`TEMPLATE_PARTS`), `.recipe/` in `.gitignore`, and `make test` running hosted recipe test suites. |
+
+## Verification contract
+
+Every PR in this plan must pass before merge:
+
+- `make check` and `make check-full` (ruff lint/format, shellcheck, unit tests, testkit tests, full stand-in gate/bench/soak/bundle tests, import boundary, publish-check scrub, real-names scan, 600-line limit, whitespace check);
+- `bin/recipe check` on the fixtures and template;
+- `bin/recipe publish-check .`;
+- `gitleaks` with zero leaks on the PR commits.

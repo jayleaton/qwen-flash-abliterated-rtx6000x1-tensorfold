@@ -22,8 +22,14 @@ An experiment switch exists only to test or bench a candidate.
 
 ## Not a switch
 
-Topology, such as tensor-parallel versus pipeline-parallel, is an interface adapter chosen by the profile, not an
+Topology, such as tensor-parallel versus pipeline-parallel, is a runtime deployment setting (`--tp` / `--pp`), not an
 environment toggle.
+
+## Profiles: `default` plus `beta`
+
+A v2 recipe ships one `default` profile: the fastest configuration that passes every gate, with every passing speed
+lever always on. An optional `beta` profile holds early work not yet gated and is never listed in `ships`. Candidate
+levers stay in expiring `[arm.*]` tables rather than multiplying named profiles.
 
 The kit spec sets the details: the manifest fields that carry a switch's kind, owner and expiry, and how gates
 enforce them.

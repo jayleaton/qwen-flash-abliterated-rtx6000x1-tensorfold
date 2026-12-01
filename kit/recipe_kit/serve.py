@@ -16,6 +16,9 @@ from .manifest import ManifestError, Recipe
 from .profiles import Rendered
 
 MASTER = "127.0.0.1"
+# The variable that pins a process to devices, by the engine's backend; CUDA's for any other.
+VISIBLE = {"hip": "HIP_VISIBLE_DEVICES"}
+DEFAULT_VISIBLE = "CUDA_VISIBLE_DEVICES"
 MODEL = "{model}"  # a flag value that is the MODEL argument, such as a drafter read from the checkpoint
 
 
@@ -27,6 +30,7 @@ class Rank:
     argv: list[str]
     env: dict[str, str]
     log: Path | None
+    visible: str = DEFAULT_VISIBLE
 
 
 def ranks(
@@ -55,6 +59,7 @@ def ranks(
     wrap = ["numactl", f"--cpunodebind={numa}", f"--preferred={numa}"] if numa else []
     common = [str(binary), "serve", str(model), "--name", recipe.served_name]
     common += [str(model) if arg == MODEL else arg for arg in rendered.for_model(model)] + extra
+    visible = VISIBLE.get(recipe.engine(rendered.profile.engine).backend, DEFAULT_VISIBLE)
     launches = []
     for rank in range(count):
         tail = (
@@ -63,8 +68,8 @@ def ranks(
             else ["--port", str(port)]
         )
         log = (log_dir or binary.parent) / f"rank{rank}.log" if rank else None
-        devices = {"CUDA_VISIBLE_DEVICES": gpus[rank]} if pinned else {}
-        launches.append(Rank(rank, wrap + common + tail, {**added, **devices}, log))
+        devices = {visible: gpus[rank]} if pinned else {}
+        launches.append(Rank(rank, wrap + common + tail, {**added, **devices}, log, visible))
     return launches
 
 
@@ -82,13 +87,13 @@ def run(launches: list[Rank], environ: Mapping[str, str] = os.environ) -> int:
             # As a shell does when it starts a command: _ is the command's resolved path.
             env = {**environ, **launch.env, "_": shutil.which(launch.argv[0]) or launch.argv[0]}
             if launch.log is None:
-                print(f"rank 0 on GPU {launch.env.get('CUDA_VISIBLE_DEVICES', '(the environment)')}", file=sys.stderr)
+                print(f"rank 0 on GPU {launch.env.get(launch.visible, '(the environment)')}", file=sys.stderr)
                 lead = subprocess.Popen(launch.argv, env=env)
             else:
                 with launch.log.open("w") as log:
                     proc = subprocess.Popen(launch.argv, env=env, stdout=log, stderr=subprocess.STDOUT)
                 background.append(proc)
-                gpu = launch.env["CUDA_VISIBLE_DEVICES"]
+                gpu = launch.env[launch.visible]
                 print(f"rank {launch.rank} on GPU {gpu} (pid {proc.pid}, log {launch.log})", file=sys.stderr)
         return lead.wait() if lead else 0
     except KeyboardInterrupt:

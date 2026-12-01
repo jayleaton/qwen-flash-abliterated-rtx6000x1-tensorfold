@@ -1,11 +1,4 @@
-# The recipe kit
-
-This repository hosts one recipe beside a copy of the kit, based on a recipe kit template. The recipe's `[kit] rev`
-names the commit of this repository that holds the recipe, so a run from any other checkout passes `--kit-dev` and
-stamps its receipts `dev:`; the clean runs are the ones a `recipe kit` bundle makes, which carries the `git archive`
-release of that commit's kit parts with a `REVISION` file. Because a real recipe is hosted here, the real-names scan
-covers the template parts only (`make names`, `TEMPLATE_PARTS` in the Makefile), and `make test` runs every hosted
-recipe's own tests with the kit's.
+# TensorFold recipe kit
 
 The shared kit for TensorFold recipes. A recipe is one `recipe.toml` plus only what is the model's own; the kit
 fetches and patches the engine, builds it, and (in later steps) serves, gates, benches, soaks and publishes it.
@@ -14,15 +7,16 @@ fetches and patches the engine, builds it, and (in later steps) serves, gates, b
 | --- | --- |
 | `kit/` | the `recipe` command |
 | `testkit/` | the shared test framework, its own package and version: the served gates, ABBA, soak, receipts and a stand-in server |
-| `hardware/` | shared hardware profiles; [the format](../hardware/README.md) |
-| `templates/recipe/` | [the starting recipe](../templates/recipe/README.md) that `recipe new` writes, pinned to upstream TensorFold main |
-| `docs/` | [the manifest schema](SCHEMA.md) and [the switch policy](switch-policy.md) |
+| `hardware/` | shared hardware profiles; [the format](hardware/README.md) |
+| `templates/recipe/` | [the starting recipe](templates/recipe/README.md) that `recipe new` writes, pinned to upstream TensorFold main |
+| `docs/` | [the manifest schema](docs/SCHEMA.md) and [the switch policy](docs/switch-policy.md) |
 | `tests/fixtures/` | two synthetic recipes the tests run: `example-single` (two cards, modes, arms, recorded ABBA, soak and replies) and `example-multi` (five engines on four backends) |
 
 ## Commands
 
-Run `bin/recipe` from a clean kit checkout at the revision the recipe's `[kit] rev` names; any other revision
-refuses to run unless `--kit-dev` is passed, and the output is then stamped `dev:`.
+Run `bin/recipe` from a clean kit checkout at the revision the recipe's `[kit] rev` names (or `"self"` in a recipe copy
+hosting a recipe beside the kit, or any later commit whose kit files did not change); any other revision refuses to run
+unless `--kit-dev` is passed, and the output is then stamped `dev:`.
 
 | Command | Does |
 | --- | --- |
@@ -39,6 +33,9 @@ refuses to run unless `--kit-dev` is passed, and the output is then stamped `dev
 | `recipe env FILE...` | print `export` lines for KEY=VALUE files; a variable already set wins |
 | `recipe publish DEST` | write the public recipe tree from this recipe's committed files (`--rev`, default HEAD): all but `[publish] exclude`, plus the pinned kit release with its sha256 and `kit/recipe`, which checks it before every run; any publish-check finding, in the tree or the release, writes nothing |
 | `recipe publish-check [ROOT]` | scan a repo, and with `--history` its commits, for private details and credentials |
+| `recipe results PATHS...` | render README results tables strictly from verified receipts (with machine SKU, power cap and topology); `--write` updates markers, `--check` fails on drift |
+| `recipe template-diff [DEST]` | diff template-owned kit files in a recipe copy against this kit (or `--from KIT`); exits 1 on drift, `--patch` prints unified diffs |
+| `recipe sync [DEST]` | update template-owned kit files in a recipe copy from this kit, preserving recipe-owned files and recording `.kit-sync.json`; `--dry-run`, `--prune` |
 
 `fetch`, `prepare` and `update-engine` take `--recipe DIR` (default `.`), `--engine NAME` when the recipe has
 several backends, `--kit-dev`, and `--source PATH` for a local TensorFold clone or bundle that holds the pin.
@@ -82,6 +79,7 @@ gate whose input is missing is skipped and says why.
 | --- | --- | --- |
 | `conformance` | the pinned tree's `tools/conformance.py` passes the recipe's profile, and each `--plant` turns its gate red; `resumed` and `evict` need `--fresh-url`, a server started with `--prompt-cache-gib 0` | drafted replies differ from plain ones |
 | `hashes` | each prompt's greedy and seeded reply carries the token hash in `gates/hashes.json`; with every seed moved by one it turns red | a recorded reply comes back with other tokens |
+| `cache_parity` | a fresh salted prompt and its immediate repeat resume from the shipped prompt cache (`cached_tokens > 0`) with identical token hashes (never `--prompt-cache-gib 0`) | a resumed reply returns different tokens |
 | `nondeterminism` | 8 copies of one greedy and 8 of one seeded request, sent at once and seen open together in `GET /v1/load`, return one output a mode | a request beside another returns one of two outputs |
 | `canary` | three nonced probes hold their answers and do not look broken | wrong answers |
 | `mmlu` | `--mmlu FILE` rows answered right reach `[gates] mmlu200_min` (default 0.7) | wrong letters |
@@ -98,7 +96,9 @@ group exactly as `recipe serve` starts it (an arm that needs the prompt cache of
 the upstream bench clients of the pinned tree run the cells; the receipt names each arm's prompt cache. A cell is `decode.SET.xN` (`bench_openai` at 1 stream, `bench_concurrent` above it) or `cold.SIZE` (a
 cold prefill of `gates/hashes.json`'s `cold` prompt, tok/s). Each cold sample puts a prefix no earlier request had
 before the prompt (16 of its own token ids, picked by a per-run salt), so it misses the cache without turning the
-cache off; the client requires the server to report it cold. A control equal to A or B runs as `NAME-control`.
+cache off; the client requires the server to report it cold. The control is the first shipped profile on A's engine,
+else the first on A's hardware, and the bench refuses when none is; `--control NAME` names another on that hardware,
+`--no-control` runs none. A control equal to A or B runs as `NAME-control`.
 
 | Verdict | When |
 | --- | --- |

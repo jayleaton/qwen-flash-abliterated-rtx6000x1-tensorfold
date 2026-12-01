@@ -37,12 +37,13 @@ PROBES = (
     ),
 )
 LETTERS = "ABCD"
+ROOM = 512  # tokens past each answer's own budget, for a model that reasons even with thinking off
 
 
 def greedy(messages: list, max_tokens: int, **extra) -> dict:
     return {
         "messages": messages,
-        "max_tokens": max_tokens,
+        "max_tokens": max_tokens + ROOM,
         "temperature": 0,
         "chat_template_kwargs": {"enable_thinking": False},
         **extra,

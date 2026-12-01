@@ -111,6 +111,14 @@ class Profiles_(unittest.TestCase):
         for name in ("optimised", "fast", "agent"):
             self.assertNotIn("TENSORFOLD_MEMORY_RESERVE_GIB", profiles.render(plan(), name, {}).env, name)
 
+    def test_moe_fp4_on_gb10x1_uses_64k_x4_without_6000_reserve(self):
+        recipe = manifest.load(ROOT)
+        self.assertEqual(recipe.hardware_profiles, ("rtx6000x1", "gb10x1"))
+        rendered = profiles.render(plan(), "moe-fp4", hardware.load("gb10x1").env, hw_name="gb10x1")
+        self.assertEqual(rendered.args, ["--context", "65536", "--parallel", "4", "--precision", "checkpoint"])
+        self.assertNotIn("TENSORFOLD_MEMORY_RESERVE_GIB", rendered.env)
+        self.assertEqual(rendered.env["TF_FLASHNEXT_MOE_FP4"], "1")
+
     def test_the_one_experiment_is_measured_by_its_own_arm(self):
         rendered = profiles.render(plan(), "drafts-greedy", {})
         self.assertEqual(rendered.experiments, {"TF_FLASHNEXT_DRAFTS_GREEDY": "12"})

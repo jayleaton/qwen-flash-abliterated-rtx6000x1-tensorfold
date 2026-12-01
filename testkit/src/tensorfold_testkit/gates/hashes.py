@@ -56,17 +56,44 @@ def load(path: Path) -> dict:
     return table
 
 
-def bench_expected(table: dict, profile: str | None) -> dict[str, str]:
+def topology_tag(tp: int = 1, pp: int = 1) -> str | None:
+    """The topology suffix for expected hash rows: None at 1x1, else tpN, ppN or tpN-ppM."""
+    if tp > 1 and pp > 1:
+        return f"tp{tp}-pp{pp}"
+    if tp > 1:
+        return f"tp{tp}"
+    if pp > 1:
+        return f"pp{pp}"
+    return None
+
+
+def bench_expected(table: dict, profile: str | None, tp: int = 1, pp: int = 1) -> dict[str, str]:
     """The hash each bench decode cell must carry: the greedy rows of upstream bench_openai's prompts."""
     sets = {"fibonacci-raw": "code", "gpu-chat-no-think": "chat"}
-    return {f"decode.{sets[name]}": row["greedy"] for name, row in expected(table, profile).items() if name in sets}
+    return {
+        f"decode.{sets[name]}": row["greedy"] for name, row in expected(table, profile, tp, pp).items() if name in sets
+    }
 
 
-def expected(table: dict, profile: str | None) -> dict:
-    rows = table["expected"].get(profile) if profile else None
-    if rows is None and "*" not in table["expected"]:
-        raise TableError(f"no expected hashes for profile {profile} and no '*' row")
-    return rows if rows is not None else table["expected"]["*"]
+def expected(table: dict, profile: str | None, tp: int = 1, pp: int = 1) -> dict:
+    """Each prompt's hashes for profile and topology: layers '*', profile, topology tag and 'profile@tag'."""
+    by = table["expected"]
+    tag = topology_tag(tp, pp)
+    keys = ["*"]
+    if profile:
+        keys.append(profile)
+    if tag:
+        keys.append(tag)
+        if profile:
+            keys.append(f"{profile}@{tag}")
+    found = [by[k] for k in keys if k in by]
+    if not found:
+        label = f"{profile or '*'}" + (f"@{tag}" if tag else "")
+        raise TableError(f"no expected hashes for profile {label} and no '*' row")
+    merged: dict = {}
+    for layer in found:
+        merged.update(layer)
+    return merged
 
 
 def request(table: dict, name: str, seed: int, sampled: bool) -> tuple[str, dict]:
@@ -84,9 +111,17 @@ def request(table: dict, name: str, seed: int, sampled: bool) -> tuple[str, dict
     return PATHS[prompt["kind"]], body
 
 
-def hashes(client: Client, table: dict, profile: str | None, quick: bool = False, plant: bool = False) -> GateResult:
+def hashes(
+    client: Client,
+    table: dict,
+    profile: str | None,
+    quick: bool = False,
+    plant: bool = False,
+    tp: int = 1,
+    pp: int = 1,
+) -> GateResult:
     """Greedy then seeded hashes against the table. quick: greedy only. plant: every seed moves by one."""
-    want, rows, bad = expected(table, profile), [], []
+    want, rows, bad = expected(table, profile, tp, pp), [], []
     for name, row in want.items():
         cases = [("greedy", table["greedy_seed"], False, row["greedy"])]
         if not quick:

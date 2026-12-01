@@ -20,7 +20,7 @@ KINDS = {
 }
 HEAD = ("schema", "kind", "testkit", "kit", "dev", "recipe", "written")
 PRIVATE = (
-    (re.compile(r"(?<![\w.])(?:/|~/)[A-Za-z0-9._-]+/[A-Za-z0-9._/-]*"), "a filesystem path"),
+    (re.compile(r"(?<![\w.])(?:/(?!v\d+/)|~/)[A-Za-z0-9._-]+/"), "a filesystem path"),  # /v1/... is an endpoint
     (re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b"), "an IP address"),
     (re.compile(r"[\w.+-]+@[\w-]+\.[\w.]+"), "an e-mail address"),
     (re.compile(r"\bhttps?://"), "a URL"),
@@ -64,6 +64,10 @@ def check(doc: dict) -> None:
     missing = [k for k in (*HEAD, *KINDS.get(doc.get("kind"), ())) if k not in doc]
     if missing:
         problems.append(f"missing {', '.join(missing)}")
+    if "machine" in doc:
+        m = doc["machine"]
+        if not isinstance(m, dict) or not {"gpu_sku", "gpu_count", "card_topology"} <= set(m):
+            problems.append("machine must be an object with gpu_sku, gpu_count and card_topology")
     problems += [f"{where}: {what}" for where, what in private(doc)]
     if problems:
         raise ReceiptError("receipt: " + "; ".join(problems[:6]))

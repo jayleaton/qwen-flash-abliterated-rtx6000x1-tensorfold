@@ -1,7 +1,8 @@
 # make check: the fast checks every commit passes (the pre-commit hook). make check-full: those and the slow
 # tests (every selftest, the mock bench, bundle and soak), before a pull request.
 RUFF ?= uvx ruff@0.17.6
-BASE ?= origin/main
+# The branch the whitespace check diffs against; a checkout with no origin/main diffs against HEAD.
+BASE ?= $(if $(shell git rev-parse --verify -q origin/main),origin/main,HEAD)
 MAX_LINES := 600
 SHELL_SCRIPTS := bin/recipe $(wildcard scripts/*.sh)
 # The template parts a hosted recipe does not own: the real-names scan covers these and passes the rest; the credits

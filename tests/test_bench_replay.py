@@ -20,7 +20,8 @@ class Replay(unittest.TestCase):
     def setUp(self):
         dirs = sorted((SINGLE / "abba").iterdir(), key=lambda d: int(d.name.rsplit("-", 1)[1]))
         self.samples = [bench.read(d, CELLS, d.name.rsplit("-", 1)[0]) for d in dirs]
-        self.expected = hashes.bench_expected(hashes.load(SINGLE / "gates" / "hashes.json"), None)
+        want = hashes.bench_expected(hashes.load(SINGLE / "gates" / "hashes.json"), None)
+        self.expected = {arm: want for arm in MEANS}
 
     def test_the_window_replays_to_its_numbers_and_verdict(self):
         verdict = bench.decide(self.samples, "PF", "PK", 0.015, "R", self.expected)
@@ -34,7 +35,8 @@ class Replay(unittest.TestCase):
         verdict = bench.decide(self.samples, "PF", "PK", 0.015, "R", self.expected)
         self.assertEqual(verdict["verdict"], "tokens differ")
         self.assertEqual(
-            verdict["problems"], [f"PK decode.code.x16: tokens {'0' * 12}, expected {self.expected['decode.code']}"]
+            verdict["problems"],
+            [f"PK decode.code.x16: tokens {'0' * 12}, expected {self.expected['PK']['decode.code']}"],
         )
 
 

@@ -14,6 +14,7 @@ port = 8080
 [kit]
 rev = "0000000000000000000000000000000000000000"
 testkit = ">=0.1,<1"
+schema = 2
 
 # One [engine.NAME] per backend. series lists patch directories applied in order (DIR, or DIR:NNNN to stop at
 # NNNN); leave it empty while the family is upstream.
@@ -50,7 +51,7 @@ sha256 = "config/weights.sha256"
 profile = "rtx6000x2"          # hardware/NAME.toml in the kit
 
 # What recipe gate holds the server to: a conformance profile in upstream's tools/conformance_profiles format, and
-# the expected token hashes by prompt and profile ("*" for every profile without its own row).
+# the expected token hashes by prompt and profile ("*" for each prompt a profile's own row does not name).
 [gates]
 conformance = "gates/conformance.json"
 hashes = "gates/hashes.json"
@@ -69,8 +70,10 @@ minutes = 30
 workers = 4
 probe_min = 5
 
-# A profile: topology, window and streams, serve flags, adapter modes and product settings. Others may inherit it, and
-# a false value there drops an inherited flag, mode slot or setting. The kit passes only what a profile renders.
+# Profiles: `default` is the one shipped, fastest profile that passes every gate; every passing speed lever stays on
+# in `default` (never a toggle). Add `[profile.beta]` only for early work that has not passed the gates yet (beta is
+# never shipped), and keep candidate levers as expiring `[arm.*]` tables. Use `--tp`/`--pp` and `[profile.default.on.<hw>]`
+# for topology and per-hardware deployment settings instead of adding extra profiles.
 [profile.default]
 topology = { tensor = 2 }
 context = 49152

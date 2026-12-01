@@ -5,8 +5,8 @@ from __future__ import annotations
 import datetime
 from dataclasses import dataclass
 
-from .manifest import ManifestError
-from .profiles import APPLIES, KINDS, Plan, parse_date, resolve, topology_kind
+from .manifest import ManifestError, TopologySpec
+from .profiles import APPLIES, KINDS, Plan, parse_date, resolve, topology_degrees, topology_kind
 
 # C1: the fields each row kind needs, and the ones it may not carry.
 NEEDS = {
@@ -16,6 +16,7 @@ NEEDS = {
 }
 FORBIDS = {"product": {"owner", "decides", "added", "expires"}, "experiment": {"reason", "doc", "hardware"}}
 MAX_EXPERIMENT_DAYS = 90
+STANDARD_PROFILES = {"default", "beta"}
 
 
 @dataclass(frozen=True)
@@ -35,6 +36,11 @@ def check(
     engine_names: dict[str, str | None] | None = None,
     version: str | None = None,
     engine: str | None = None,
+    topology: TopologySpec | None = None,
+    hardware_profiles: set[str] | None = None,
+    model_exacts: object = None,
+    ships: tuple[str, ...] = (),
+    schema: int = 1,
 ) -> list[Finding]:
     """Every finding; engine_names (name -> retire release) enables C8 against the pinned tree, for the names set
     on that engine's profiles and arms when engine is given (every name otherwise)."""
@@ -75,30 +81,56 @@ def check(
             add("C4", row, "an experiment needs an owner and what decides it")
         if switch.fields.get("exact") is False:
             add("C9", row, "is marked exact = false")
+    if "beta" in ships:
+        add("C10", "[recipe] ships", "beta is for early unshipped work and may not be shipped")
+    if schema >= 2:
+        if "default" not in plan.profiles:
+            add("C10", "[profile]", "v2 recipes must define [profile.default]")
+        if ships and ships != ("default",):
+            add("C10", "[recipe] ships", "v2 recipes ship only ['default']")
+        for extra in sorted(set(plan.profiles) - STANDARD_PROFILES):
+            add(
+                "C10",
+                f"[profile.{extra}]",
+                "v2 recipes keep only default and optional beta; put experiments in expiring [arm.*] tables",
+            )
+    if model_exacts is not None and topology is not None:
+        for problem in model_exacts.validate_topology(topology):
+            add("C6", "[model]", problem)
     used_modes, used_switches = set(), set()
     for name in plan.profiles:
         try:
-            profile = resolve(plan, name)
+            base = resolve(plan, name)
         except ManifestError as err:
             add("C1", f"[profile.{name}]", str(err))
             continue
-        kind = topology_kind(profile) if profile.topology is not None else None
-        for slot, value in profile.mode.items():
-            used_modes.add((slot, value))
-            mode = plan.modes.get((slot, value))
-            if mode is None:
-                add("C6", f"[profile.{name}]", f"mode {slot} = {value} has no [[mode]] row")
-            elif kind and mode.applies not in ("any", kind):
-                add("C6", f"[profile.{name}]", f"mode {slot} = {value} applies to {mode.applies}, not {kind}")
-        for setting in profile.settings:
-            used_switches.add(setting)
-            switch = plan.switches.get(setting)
-            if switch is None:
-                add("C2", f"[profile.{name}]", f"{setting} has no [[switch]] row")
-            elif switch.kind == "experiment":
-                add("C5", f"[profile.{name}]", f"sets experiment {setting}; only an [arm.*] may")
-            if setting in hardware_names:
-                add("C2", f"[profile.{name}]", f"{setting} is the hardware profile's")
+        variants = [(f"[profile.{name}]", base)]
+        for hw_name in base.on:
+            if hardware_profiles is not None and hw_name not in hardware_profiles:
+                add("C1", f"[profile.{name}.on.{hw_name}]", f"{hw_name} is not in this recipe's hardware profiles")
+            variants.append((f"[profile.{name}.on.{hw_name}]", resolve(plan, name, hw_name=hw_name)))
+        for label, profile in variants:
+            kind = topology_kind(profile) if profile.topology is not None else None
+            if profile.topology is not None and topology is not None:
+                tp, pp = topology_degrees(profile.topology)
+                if not topology.supports(tp, pp):
+                    add("C6", label, f"topology tp={tp} pp={pp} is outside [topology] ({topology.describe()})")
+            for slot, value in profile.mode.items():
+                used_modes.add((slot, value))
+                mode = plan.modes.get((slot, value))
+                if mode is None:
+                    add("C6", label, f"mode {slot} = {value} has no [[mode]] row")
+                elif kind and mode.applies not in ("any", kind):
+                    add("C6", label, f"mode {slot} = {value} applies to {mode.applies}, not {kind}")
+            for setting in profile.settings:
+                used_switches.add(setting)
+                switch = plan.switches.get(setting)
+                if switch is None:
+                    add("C2", label, f"{setting} has no [[switch]] row")
+                elif switch.kind == "experiment":
+                    add("C5", label, f"sets experiment {setting}; only an [arm.*] may")
+                if setting in hardware_names:
+                    add("C2", label, f"{setting} is the hardware profile's")
     for name, arm in plan.arms.items():
         if arm.base not in plan.profiles:
             add("C1", f"[arm.{name}]", f"base {arm.base} is not a profile")
@@ -130,10 +162,11 @@ def set_on(plan: Plan, engine: str) -> set[str]:
     names: set[str] = set()
     on = {name for name in plan.profiles if _engine(plan, name) == engine}
     for name in on:
-        profile = resolve(plan, name)
-        names |= set(profile.settings)
-        modes = [plan.modes.get(key) for key in profile.mode.items()]
-        names |= {n for mode in modes if mode for n in mode.sets}
+        base = resolve(plan, name)
+        for profile in [base, *(resolve(plan, name, hw_name=h) for h in base.on)]:
+            names |= set(profile.settings)
+            modes = [plan.modes.get(key) for key in profile.mode.items()]
+            names |= {n for mode in modes if mode for n in mode.sets}
     return names | {n for arm in plan.arms.values() if arm.base in on for n in arm.experiments}
 
 

@@ -8,6 +8,7 @@ from pathlib import Path
 from .manifest import ManifestError, Recipe, in_range
 
 KIT_ROOT = Path(__file__).resolve().parents[2]
+KIT_RUNTIME_PARTS = ("bin", "kit", "testkit", "hardware", "templates")
 
 
 def current(root: Path = KIT_ROOT) -> tuple[str | None, str]:
@@ -26,8 +27,25 @@ def current(root: Path = KIT_ROOT) -> tuple[str | None, str]:
     return head.stdout.strip(), ""
 
 
-def require(recipe: Recipe, dev: bool = False) -> str:
-    """The kit revision to stamp on what runs; refuse a recipe pinned to another revision unless DEV."""
+def _kit_unchanged_since(pinned: str, head: str, root: Path = KIT_ROOT) -> bool:
+    """True when PINNED is an ancestor of HEAD in ROOT and none of the kit runtime paths changed since PINNED."""
+    if not (root / ".git").exists():
+        return False
+    anc = subprocess.run(["git", "-C", str(root), "merge-base", "--is-ancestor", pinned, head], capture_output=True)
+    if anc.returncode != 0:
+        return False
+    diff = subprocess.run(
+        ["git", "-C", str(root), "diff", "--quiet", pinned, head, "--", *KIT_RUNTIME_PARTS],
+        capture_output=True,
+    )
+    return diff.returncode == 0
+
+
+def require(recipe: Recipe, dev: bool = False, root: Path = KIT_ROOT) -> str:
+    """The kit revision to stamp on what runs; refuse a recipe pinned to another revision unless DEV.
+
+    A recipe hosted beside the kit in a copy repo may set `[kit] rev = "self"` (accepting any clean checkout of the
+    host kit) or pin an ancestor commit whose kit runtime files have not changed since that commit."""
     try:
         import tensorfold_testkit
     except ImportError:
@@ -36,8 +54,14 @@ def require(recipe: Recipe, dev: bool = False) -> str:
         raise ManifestError(
             f"{recipe.path}: [kit] testkit {recipe.testkit!r} excludes testkit {tensorfold_testkit.__version__}"
         )
-    rev, why = current()
-    if rev == recipe.kit_rev:
+    rev, why = current(root)
+    if recipe.kit_rev == "self":
+        if rev:
+            return rev
+        if dev:
+            return f"dev:{rev or 'unknown'}"
+        raise ManifestError(f'{recipe.path}: [kit] rev is "self", but {why}; clean the kit checkout, or pass --kit-dev')
+    if rev == recipe.kit_rev or (rev and _kit_unchanged_since(recipe.kit_rev, rev, root)):
         return rev
     if dev:
         return f"dev:{rev or 'unknown'}"

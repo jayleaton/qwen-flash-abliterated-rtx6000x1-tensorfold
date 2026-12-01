@@ -4,11 +4,9 @@ Cells are ``decode.<set>.x<N>`` (set code or chat: upstream bench_openai's promp
 at N, with every concurrent reply checked against its alone and its undrafted run) and ``cold.<size>`` (bench_cache:
 one cold prompt of that many token ids, its prompt tokens a second). Each server runs exactly as its profile serves;
 a cold sample stays cold by a prefix no earlier request had (salted), not by a cache turned off, and bench_cache
-requires the server to report it cold and its repeated and concurrent replies to equal the first. After the timed
-clients each cold size also runs ``parity.<size>``: a fresh salt, two repeats and two streams on the server's own
-prompt cache, which must resume to the cold reply's tokens (bench_cache qualified). Every other
-reply's token hash is checked against the recipe's expected hashes, or else the first sample's; a salted reply's
-tokens differ from sample to sample, so its hash is recorded but not compared.
+requires the server to report it cold and its repeated and concurrent replies to equal the first. Every other
+reply's token hash is checked against its arm's expected hashes, or else the first sample's of the arms with the same
+expected hashes; a salted reply's tokens differ from sample to sample, so its hash is recorded but not compared.
 
 The order is A B B A for each two rounds, inside a control arm that runs first and last. The window is void when the
 control moves more than the bar on any cell. B is better when the first cell gains the bar and no cell loses it,
@@ -250,7 +248,7 @@ def abba(
     tools: Path,
     model: str,
     cold: dict[str, Path],
-    expected: dict[str, str],
+    expected: dict[str, dict[str, str]],
     drop_cache: bool = True,
     log=print,
 ) -> dict:
@@ -298,7 +296,7 @@ def decide(
     b: str,
     bar: float,
     control: str | None = None,
-    expected: dict[str, str] | None = None,
+    expected: dict[str, dict[str, str]] | None = None,
     quick: bool = False,
 ) -> dict:
     """The verdict on B against A over recorded samples; pure, so a recorded window replays to its verdict."""
@@ -355,13 +353,15 @@ def decide(
     }
 
 
-def token_problems(samples: list[Sample], expected: dict[str, str]) -> list[str]:
-    """Each hash that is not the expected one: the recipe's (by cell, or by its set for every stream count) where it
-    has one, else the first sample's."""
+def token_problems(samples: list[Sample], expected: dict[str, dict[str, str]]) -> list[str]:
+    """Each hash that is not its arm's expected one (by cell, or by its set for every stream count), else the first
+    sample's of the arms whose expected hashes equal: arms of one precision contract must agree with each other."""
     seen, out = {}, []
     for s in samples:
+        arm_want = expected.get(s.arm) or {}
+        contract = tuple(sorted(arm_want.items()))
         for key, sha in s.hashes.items():
-            want = seen.setdefault(key, expected.get(key) or expected.get(key.rsplit(".", 1)[0]) or sha)
+            want = seen.setdefault((contract, key), arm_want.get(key) or arm_want.get(key.rsplit(".", 1)[0]) or sha)
             n = min(len(want), len(sha))
             if not sha or not n or sha[:n] != want[:n]:
                 out.append(f"{s.arm} {key}: tokens {sha[:12] or 'missing'}, expected {want[:12]}")

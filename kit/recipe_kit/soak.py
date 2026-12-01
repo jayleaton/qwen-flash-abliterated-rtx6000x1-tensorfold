@@ -25,7 +25,10 @@ def run(
 ) -> dict:
     """The soak of target on this host at the hardware profile's floors; the result is a receipt's body."""
     start = time.perf_counter()
-    rendered = profiles.render(plan, target, hw.env)
+    rendered = profiles.render(
+        plan, target, hw.env, options.get("tp"), options.get("pp"), recipe.topology, hw.name, hw.multi_card_env
+    )
+    bench.require_prompt_cache(rendered, "soak")
     table_path = recipe.root / recipe.data.get("gates", {}).get("hashes", "gates/hashes.json")
     table = hashes.load(table_path)
     if options["mock"]:
@@ -44,11 +47,17 @@ def run(
         context=context,
     )
     cache = drop_page_cache() if options["drop_cache"] and hw.drop_caches else "kept"
+    # the HIP devices the ranks are pinned to, for the meter; None leaves it the environment's
+    pins = (
+        ",".join(r.env["HIP_VISIBLE_DEVICES"] for r in spec.ranks)
+        if all("HIP_VISIBLE_DEVICES" in r.env for r in spec.ranks)
+        else None
+    )
     logs = out / "server"
     for attempt in (1, 2):  # a boot that fails is tried once more, as soak.sh does
         try:
             with Server(spec, logs) as server:
-                meter = testkit.mock_meter(spec.url) if options["mock"] else testkit.meter(hw.unified)
+                meter = testkit.mock_meter(spec.url) if options["mock"] else testkit.meter(hw.unified, visible=pins)
 
                 def alive(server=server) -> bool:
                     return all(p.poll() is None for p in server.procs) and healthy(spec.url)
@@ -78,7 +87,7 @@ def run(
     for row in record["error_samples"]:
         row["error"] = receipt.redact(row["error"] or "")
     record["engine_errors"] = [receipt.redact(e) for e in record["engine_errors"]]
-    verdict = testkit.verdict(record, floors, hashes.bench_expected(table, target))
+    verdict = testkit.verdict(record, floors, hashes.bench_expected(table, target, rendered.tp, rendered.pp))
     return {
         "arm": {**spec.settings, "binary": binary_hashes(spec.binary)},
         "limits": {**asdict(floors), "unified": hw.unified},
