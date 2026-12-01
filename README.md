@@ -26,7 +26,7 @@ Every number in this section comes from a receipt committed in
 
 ### 1x RTX PRO 6000 (`default`, gated)
 
-The shipped `default` (`--context 262144 --parallel 8`, prompt cache on, vision on), four cells on one GPU at 600 W.
+The shipped `default` (`--context 262144 --parallel 16`, prompt cache on, vision on), five cells on one GPU at 600 W.
 `cold.8192` is the median of five cold 8K prompts a cell; decode is 256 greedy tokens with the MTP draft head on.
 
 <!-- recipe:results:start -->
@@ -34,14 +34,14 @@ The shipped `default` (`--context 262144 --parallel 8`, prompt cache on, vision 
 
 | Machine / SKU | Power | Topology | TP/PP | Target | decode.code.x1 | decode.chat.x1 | decode.code.x16 | decode.chat.x16 | cold.8192 | % of roof | Verdict | Receipt |
 | --- | ---: | --- | --- | --- | ---: | ---: | ---: | ---: | ---: | --- | --- | --- |
-| 2x NVIDIA RTX PRO 6000 Blackwell Server Edition | 600 W | NODE | TP=1 PP=1 | `default` | 215.8 (+0.0%) | 164.3 (+0.0%) | 964.5 (+0.0%) | 735.9 (+0.0%) | 10798.8 (+0.0%) | prefill 31.7% / decode 128.6% | no difference | [bench-receipt.json](qwen-flash-abliterated-rtx6000x1/receipts/rtx6000x1/bench-receipt.json) |
+| 1x NVIDIA RTX PRO 6000 Blackwell Server Edition | 600 W | single | TP=1 PP=1 | `default` | 236.4 (+0.0%) | 181.8 (+0.0%) | 1471.7 (+0.0%) | 1308.4 (+0.0%) | 13914.0 (+0.0%) | prefill 40.9% / decode 141.4% | no difference | [bench-receipt.json](qwen-flash-abliterated-rtx6000x1/receipts/rtx6000x1/bench-receipt.json) |
 
 ### Gates and soak
 
 | Machine / SKU | Power | Topology | TP/PP | Target | Kind | Verdict | Summary | Receipt |
 | --- | ---: | --- | --- | --- | --- | --- | --- | --- |
-| 2x NVIDIA RTX PRO 6000 Blackwell Server Edition | 600 W | NODE | TP=1 PP=1 | `default` | gate | PASS | 6/6 passed | [gate-receipt.json](qwen-flash-abliterated-rtx6000x1/receipts/rtx6000x1/gate-receipt.json) |
-| 2x NVIDIA RTX PRO 6000 Blackwell Server Edition | 600 W | NODE | TP=1 PP=1 | `default` | soak | STABLE | STABLE: 7 probes, 1619 requests; probe hashes constant; failed requests 0 | [soak-receipt.json](qwen-flash-abliterated-rtx6000x1/receipts/rtx6000x1/soak-receipt.json) |
+| 1x NVIDIA RTX PRO 6000 Blackwell Server Edition | 600 W | single | TP=1 PP=1 | `default` | gate | PASS | 6/6 passed | [gate-receipt.json](qwen-flash-abliterated-rtx6000x1/receipts/rtx6000x1/gate-receipt.json) |
+| 1x NVIDIA RTX PRO 6000 Blackwell Server Edition | 600 W | single | TP=1 PP=1 | `default` | soak | STABLE | STABLE: 7 probes, 1785 requests; probe hashes constant; failed requests 0 | [soak-receipt.json](qwen-flash-abliterated-rtx6000x1/receipts/rtx6000x1/soak-receipt.json) |
 <!-- recipe:results:end -->
 
 Decode "% of roof" counts every emitted token as one full read of the active weights. MTP drafting emits several
@@ -75,11 +75,12 @@ but MMLU is borderline: treat it as a small likely loss, not a proven tie.
     in **2.7 s** vs **32.6 s**.
   - **RTX PRO 6000:** revisit a 128K session in **3.0 s** from NVMe vs **18.9 s** cold (1.82 s from RAM); 64K in
     **2.1 s** vs **10.3 s**.
-- **Fit:** on an RTX PRO 6000, `default` (262K x 8) keeps 1,363 KV pages of 256 rows (10.00 GiB, enough for one
-  262,144-token window) after a 3.0 GiB reserve, taken as streams need them. On a DGX Spark the earlier 64K x 4
-  receipts load `model 76.93 GiB` (77.1 GiB at ready of 128 GB unified memory).
+- **Fit:** on an RTX PRO 6000, `default` (262K x 16) keeps 1,430 KV pages of 256 rows (10.50 GiB, enough for one
+  262,144-token window or 16 concurrent streams dynamically) after a 3.0 GiB reserve, taken as streams need them
+  (lazy vision scratch frees 0.68 GiB at rest, and CTA-scoped TMA bulk loads recover 4.03 GiB of SM120 context VRAM).
+  On a DGX Spark the earlier 64K x 4 receipts load `model 76.93 GiB` (77.1 GiB at ready of 128 GB unified memory).
 - **Exactness:** Baseline reproduces NVIDIA's pack hashes and matches across RTX PRO 6000 and DGX Spark, with a
-  30-minute `default` soak STABLE on a 6000 (1,619 requests, 0 failed, probe hashes constant;
+  30-minute `default` soak STABLE on a 6000 (1,785 requests, 0 failed, probe hashes constant, 5.46 GiB minimum free VRAM;
   [receipt](qwen-flash-abliterated-rtx6000x1/receipts/rtx6000x1/soak-receipt.json)). On `main`, `patches/parity`
   matches resumed chats to fresh prompts **42/42** on both machines.
 
@@ -106,7 +107,7 @@ while read -r blob name; do [ "$(git hash-object "MODEL/$name")" = "$blob" ] || 
 # Fetch TensorFold at the pin, apply the patches, check the tree and build (CUDA and xgrammar included).
 bin/recipe prepare --kit-dev --recipe $R ENGINE
 
-# Serve (OpenAI API on port 8090): the model's whole 262K window x 8 streams, prompt cache in RAM and on disk.
+# Serve (OpenAI API on port 8090): the model's whole 262K window x 16 streams, prompt cache in RAM and on disk.
 bin/recipe serve --kit-dev --recipe $R default ENGINE MODEL
 ```
 
@@ -137,7 +138,7 @@ ENGINE/zig-out/native/bin/tensorfold-native serve MODEL \
 ```
 
 This is `default`'s lever stack at the 64K x 4 window the GB10 receipts used (`TF_FLASHNEXT_MOE_RT4`, which those
-runs also set, runs only under `--precision full`). `recipe.toml` also carries `default`'s GB10 override (262K x 8,
+runs also set, runs only under `--precision full`). `recipe.toml` also carries `default`'s GB10 override (262K x 16,
 a 16 GiB RAM prompt cache), but it has not passed its gates on a Spark yet; until it does, launch the binary as above.
 
 For the full per-lever evidence, the NVMe prompt-state numbers and what is still open, see the

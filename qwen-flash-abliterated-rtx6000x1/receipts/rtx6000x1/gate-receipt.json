@@ -1,16 +1,16 @@
 {
  "schema": 1,
  "kind": "gate",
- "testkit": "0.5.11",
- "kit": "82cfe944edc9f5aea931d38eb1def1c3565888b1",
+ "testkit": "0.5.13",
+ "kit": "09478e5b53903a5a8cdac75cbdf52007b212c936",
  "dev": false,
  "recipe": "qwen-flash-abliterated-rtx6000x1",
  "hardware": "rtx6000x1",
  "machine": {
   "gpu_sku": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
-  "gpu_count": 2,
+  "gpu_count": 1,
   "power_cap_w": 600.0,
-  "card_topology": "NODE",
+  "card_topology": "single",
   "tp": 1,
   "pp": 1,
   "arch": "x86_64",
@@ -19,11 +19,11 @@
  "engine": {
   "name": "cuda",
   "rev": "1a3a10d9194c58decd228ce3084f1ccae885a26a",
-  "tree": "465594e1c36057684be616e6ac97e39f3f28d3b2",
-  "series": 48
+  "tree": "94fd3ded945a97bbd8aaa53429e8ae8e55b5b09b",
+  "series": 51
  },
  "target": "default",
- "written": "2026-12-01T11:47:52Z",
+ "written": "2026-12-01T20:16:46Z",
  "mock": false,
  "results": [
   {
@@ -31,7 +31,7 @@
    "passed": true,
    "line": "5 passed of drafted, repeat, concurrent, refusals, cancel; 5/5 plants red; resumed, evict not run (no fresh URL)",
    "skipped": false,
-   "seconds": 118.06747743999586,
+   "seconds": 108.36405076400843,
    "metrics": {}
   },
   {
@@ -39,15 +39,15 @@
    "passed": true,
    "line": "18/18 equal; red with every seed moved",
    "skipped": false,
-   "seconds": 55.95049226199626,
+   "seconds": 45.16906731802737,
    "metrics": {}
   },
   {
    "gate": "cache_parity",
    "passed": true,
-   "line": "resumed == fresh (2f0dcf28039e, cached 256 tokens)",
+   "line": "resumed == fresh (7f610471d1fe, cached 256 tokens)",
    "skipped": false,
-   "seconds": 0.9122025779943215,
+   "seconds": 0.772694905026583,
    "metrics": {}
   },
   {
@@ -55,7 +55,7 @@
    "passed": true,
    "line": "262144 (2c22ce245c02)",
    "skipped": false,
-   "seconds": 44.748476455992204,
+   "seconds": 39.9093435590039,
    "metrics": {}
   },
   {
@@ -63,7 +63,7 @@
    "passed": true,
    "line": "16 copies of fibonacci-raw (up to 16 open at once); one output a mode",
    "skipped": false,
-   "seconds": 5.984540424993611,
+   "seconds": 3.1569144340173807,
    "metrics": {}
   },
   {
@@ -71,7 +71,7 @@
    "passed": true,
    "line": "3/3 probes",
    "skipped": false,
-   "seconds": 0.669765766011551,
+   "seconds": 0.25853066600393504,
    "metrics": {}
   },
   {

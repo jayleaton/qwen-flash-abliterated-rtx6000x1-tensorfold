@@ -29,7 +29,7 @@ the old pin* label; this recipe's own numbers are in the repository [README](../
 
 | profile | serves | note |
 | --- | --- | --- |
-| `default` | one GPU, `--context 262144 --parallel 8`, `--precision checkpoint`, `--vision`, every lever below, every stream on one shared K/V page pool, prompt cache 32 GiB in host RAM and on disk ([below](#prompt-states-on-nvme)) | the shipped profile: the model's whole window, so coding agents stop compacting their history; short chats cost little and one session can grow to 262,144 tokens. On a GB10 (`on.gb10x1`) the same with a 16 GiB RAM cache, **not yet gated on a Spark** |
+| `default` | one GPU, `--context 262144 --parallel 16`, `--precision checkpoint`, `--vision`, every lever below, every stream on one shared K/V page pool, prompt cache 32 GiB in host RAM and on disk ([below](#prompt-states-on-nvme)) | the shipped profile: the model's whole window, so coding agents stop compacting their history; short chats cost little and one session can grow to 262,144 tokens, or up to 16 concurrent streams dynamically. On a GB10 (`on.gb10x1`) the same with a 16 GiB RAM cache, **not yet gated on a Spark** |
 
 Deployment choices are serve flags after `--`, not profiles: `-- --context 65536 --parallel 4`, `-- --port 8080`,
 or `--nvme-path /nvme/tf-prompts` for the disk tier's folder.
@@ -54,7 +54,8 @@ lets a served profile set only product rows, so each carries its evidence in its
 | `TF_FLASHNEXT_DENSE_TMA` | **measured** (`patches/dense-tma`): cold 8K +4.0%, 32K +2.5% on one GB10 ([below](#the-prefill-levers)) | on a GB10 |
 | `TF_FLASHNEXT_ATTN_SPLITKV` | **measured** (`patches/attn-splitkv`): cold 8K +5.0%, 32K +5.8% on one GB10 ([below](#the-prefill-levers)) | on a GB10 |
 | `TF_FLASHNEXT_MOE_FP4` | **measured** (`patches/moe-fp4`, under `--precision checkpoint`): cold 8K +12.6%, 32K +12.1% on one GB10 ([below](#the-fp4-routed-moe)) | on a GB10 |
-| `TF_FLASHNEXT_KV_PAGES=256`, `_KV_PAGES_ALL=1` | **measured** on one GB10: the same tokens as fixed windows, ABBA within 0.3% at the 3% bar, and on one 6000 within 1% ([CAPACITY](docs/CAPACITY.md#one-shared-kv-pool-agent)) | |
+| `TF_FLASHNEXT_KV_PAGES=256`, `_KV_PAGES_ALL=1` | **measured** on one GB10 and one 6000 (`patches/dynkv-x16`, `patches/attn-lanes-paged`): same tokens as fixed windows, 262K x 16 on 1,430 pages (10.50 GiB), lazy vision scratch, stable per-lane graph gen, CTA-scoped TMA loads (+4.03 GiB VRAM recovered) ([CAPACITY](docs/CAPACITY.md#one-shared-kv-pool-agent)) | on a GB10 and a 6000 |
+| `TF_QMMF_HALF_BN`, `TF_FLASHNEXT_WINDOW_GRAPH_PARITY`, `TF_FLASHNEXT_GRAPH_TAIL`, `TF_FLASHNEXT_GATHER_EARLY`, `TF_FLASHNEXT_TABLE_WARM` | **measured** on one 6000 with `patches/decode-fast` (fused router, TJ=2 ck down, SM12x PDL): 100% bit-exact (18/18 hashes unchanged), code x1 +3.1%, chat x1 +12.0%, code x16 +30.5%, chat x16 +31.6%, cold 8K +84.9% vs `main` | on a 6000 |
 | `TF_FLASHNEXT_KEPT=host` | frees VRAM for KV, restores cross PCIe; tokens should not depend on it | no |
 
 Two pin caveats for every hash check: upstream now defaults `TF_FLASHNEXT_READOUT_FUSED` on for prompt
