@@ -45,10 +45,13 @@ class New(unittest.TestCase):
         self.assertEqual(run("new", str(dest), "--hardware", "gb10x1", "--engines", "cuda,metal")[0], 0)
         self.assertEqual(run("check", str(dest), "--kit-dev")[0], 0)
         recipe = manifest.load(dest)
-        self.assertEqual((list(recipe.engines), recipe.engine("metal").backend), (["cuda", "metal"], "metal"))
+        self.assertEqual(
+            (recipe.schema, list(recipe.engines), recipe.engine("metal").backend), (2, ["cuda", "metal"], "metal")
+        )
         plan = profiles.load(recipe)
-        self.assertEqual({t: profiles.engine_of(plan, t) for t in plan.profiles}, {"default": "cuda", "metal": "metal"})
-        self.assertNotIn("--tp", profiles.render(plan, "metal", {}).args)
+        self.assertEqual(list(plan.profiles), ["default"])
+        self.assertEqual(profiles.engine_of(plan, "default"), "cuda")
+        self.assertNotIn("--tp", profiles.render(plan, "default", {}).args)
 
 
 if __name__ == "__main__":

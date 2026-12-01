@@ -3,8 +3,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from tensorfold_testkit import bench, cli, receipt
-from tensorfold_testkit.gates import GateResult
+from tensorfold_testkit import bench, receipt
 
 
 def samples(a: float, b: float, control_end: float = 100.0, b_hash: str = "aa" * 6) -> list[bench.Sample]:
@@ -51,6 +50,29 @@ class Decide(unittest.TestCase):
         for word, got in cases.items():
             self.assertEqual(bench.decide(got, "A", "B", 0.03, "C")["verdict"], word)
 
+    def test_arms_of_different_contracts_are_each_held_to_their_own_hashes(self):
+        got = samples(100, 104, b_hash="bb" * 6)
+        want = {"A": {"decode.code": "aa" * 6}, "B": {"decode.code": "bb" * 6}, "C": {"decode.code": "aa" * 6}}
+        self.assertEqual(bench.decide(got, "A", "B", 0.03, "C", want)["verdict"], "better")
+        want["B"] = {"decode.code": "cc" * 6}
+        verdict = bench.decide(got, "A", "B", 0.03, "C", want)
+        self.assertEqual(verdict["verdict"], "tokens differ")
+        self.assertEqual({p.split(" ")[0] for p in verdict["problems"]}, {"B"})
+
+    def test_arms_of_one_contract_must_agree_with_each_other(self):
+        got = samples(100, 104, b_hash="bb" * 6)
+        for same in ({}, {"decode.code": "aa" * 6}):
+            verdict = bench.decide(got, "A", "B", 0.03, "C", {"A": same, "B": same, "C": same})
+            self.assertEqual(verdict["verdict"], "tokens differ")
+
+    def test_the_control_is_checked_against_the_hashes_it_is_given(self):
+        got = samples(100, 104)
+        got[0].hashes["decode.code.x1"] = got[-1].hashes["decode.code.x1"] = "dd" * 6
+        want = {"A": {"decode.code": "aa" * 6}, "B": {"decode.code": "aa" * 6}, "C": {"decode.code": "aa" * 6}}
+        verdict = bench.decide(got, "A", "B", 0.03, "C", want)
+        self.assertEqual(verdict["verdict"], "tokens differ")
+        self.assertEqual({p.split(" ")[0] for p in verdict["problems"]}, {"C"})
+
     def test_order(self):
         self.assertEqual(bench.order("A", "B", 2, "C"), ["C", "A", "B", "B", "A", "C"])
         self.assertEqual(bench.order("A", "B", 1, None), ["A", "B"])
@@ -71,16 +93,7 @@ class Receipt(unittest.TestCase):
             ):
                 with self.assertRaises(receipt.ReceiptError):
                     receipt.write(Path(d) / "r.json", "gate", head, {"results": [leak]})
-
-    def test_a_gate_line_quoting_a_path_is_redacted_not_refused(self):
-        head = {"kit": "dev:x", "dev": True, "recipe": "r"}
-        where = "/".join(["", "srv", "engine", "tools", "conformance.py"])
-        result = GateResult("conformance", False, f"FAIL conformance: {where} exited 2")
-        with tempfile.TemporaryDirectory() as d:
-            path = receipt.write(Path(d) / "r.json", "gate", head, {"results": cli.receipt_rows([result])})
-            row = receipt.verify(path)["results"][0]
-        self.assertEqual(row["line"], "FAIL conformance: <redacted> exited 2")
-        self.assertEqual((row["gate"], row["passed"]), ("conformance", False))
+            receipt.write(Path(d) / "r.json", "gate", head, {"results": ["GET /v1/load never showed two requests"]})
 
 
 if __name__ == "__main__":

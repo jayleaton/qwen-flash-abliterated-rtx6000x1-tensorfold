@@ -1,0 +1,30 @@
+# AMD Radeon AI PRO R9700 (32 GB GDDR6, RDNA4, gfx1201): 1 or more cards over PCIe.
+[chip]
+arch = "gfx1201"
+gpu = "gfx1201"
+ranks = 1
+max_ranks = 4
+sku = "AMD Radeon AI PRO R9700"
+memory_gib = 32
+unified = false
+
+[comm]
+transport = "pcie-p2p"
+multi_card_env = {}
+
+[memory]
+floor_gib = 2.0
+gate_gib = "by-recipe"
+drop_caches = true
+
+[thermal]
+pause_c = 95
+resume_c = 88
+hard_c = 105
+hard_hold_s = 30
+
+[power]
+limit_w = 300
+
+[bench]
+note = "numbers from one R9700 do not predict a multi-card build: PCIe collectives change prefill and decode"

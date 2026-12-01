@@ -61,5 +61,43 @@ class CheckTest(unittest.TestCase):
         (self.root / "recipe.toml").write_text(clean)
 
 
+class ScanTest(unittest.TestCase):
+    def test_a_name_read_through_an_env_lookup_counts_and_a_json_field_does_not(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / "zig" / "src"
+            (src / "platform").mkdir(parents=True)
+            (src / "platform" / "environment.zig").write_text("")
+            (src / "policy.zig").write_text('if (env.get("TF_EXAMPLE_POLICY")) |t| _ = t;\n_ = object.get("TF_X");\n')
+            self.assertEqual(compat.scan_names(Path(tmp)), {"TF_EXAMPLE_POLICY": None})
+
+
+class ArmFlagsTest(unittest.TestCase):
+    def test_arm_can_add_override_and_drop_serve_flags(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "recipe"
+            shutil.copytree(SINGLE, root, ignore=shutil.ignore_patterns("abba", "soak-sh"))
+            text = (root / "recipe.toml").read_text()
+            text += (
+                '\n[arm.prompt-int8]\nbase = "base"\nflags = { prompt-precision = "int8", no-update-check = false }\n'
+            )
+            (root / "recipe.toml").write_text(text)
+            recipe = manifest.load(root)
+            plan = profiles.load(recipe)
+            hw = hardware.load(recipe.hardware)
+            rendered = profiles.render(plan, "prompt-int8", hw.env)
+            self.assertIn("--prompt-precision", rendered.args)
+            self.assertEqual(rendered.args[rendered.args.index("--prompt-precision") + 1], "int8")
+            self.assertNotIn("--no-update-check", rendered.args)
+            caps = {
+                "schema": 1,
+                "families": {recipe.model_type: [recipe.format]},
+                "backends": ["cuda"],
+                "kernel_sms": [hw.arch],
+                "serve": {"flags": {"--context": {}, "--parallel": {}, "--tp": {}, "--pp": {}}},
+            }
+            problems = compat.check(caps, recipe, recipe.engine(None), hw, rendered)
+            self.assertTrue(any("--prompt-precision" in p for p in problems), problems)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import re
 import tomllib
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
+
+from tensorfold_testkit import sets
 
 MANIFEST = "recipe.toml"
 HEX40 = re.compile(r"[0-9a-f]{40}")
@@ -20,8 +22,10 @@ KEYS = {
         "recipe",
         "kit",
         "engine",
+        "model",
         "weights",
         "hardware",
+        "topology",
         "profile",
         "arm",
         "mode",
@@ -32,17 +36,69 @@ KEYS = {
         "publish",
     },
     "recipe": {"name", "model", "model_type", "format", "ships", "served_name", "port"},
-    "kit": {"rev", "testkit"},
+    "kit": {"rev", "testkit", "schema"},
     "engine": {"inherits", "repo", "rev", "tree", "series", "build", "backend", "hardware", "format"},
     "build": {"vars", "executables", "steps", "outputs", "addon"},
     "addon": {"name", "var", "repo", "tag", "commit", "steps", "outputs"},
-    "weights": {"rev", "sha256"},
-    "hardware": {"profile"},
-    "profile": {"engine", "inherits", "topology", "context", "parallel", "flags", "when_model_has", "mode", "settings"},
-    "arm": {"base", "experiments"},
+    "model": {
+        "quant",
+        "params_b",
+        "active_params_b",
+        "modalities",
+        "max_context",
+        "rope_scaling",
+        "layers",
+        "hidden",
+        "q_heads",
+        "kv_heads",
+        "gdn_value_heads",
+        "gdn_key_heads",
+        "experts",
+        "vocab",
+        "sharding",
+        "roofline",
+    },
+    "sharding": {"divisible_by", "replicate", "uneven", "pad_multiple"},
+    "model_roofline": {
+        "prefill_gflops_per_tok",
+        "prefill_precision",
+        "prefill_bf16_gflops_per_tok",
+        "prefill_fp8_gflops_per_tok",
+        "prefill_fp4_gflops_per_tok",
+        "decode_active_bytes_gb",
+        "families",
+    },
+    "roofline_family": {"label", "flops_per_tok_gflop", "bytes_per_tok_mb", "precision", "bound"},
+    "weights": {"rev", "sha256", "blob"},
+    "hardware": {"profile", "profiles"},
+    "topology": {"tp", "pp"},
+    "profile": {
+        "engine",
+        "inherits",
+        "topology",
+        "context",
+        "parallel",
+        "flags",
+        "when_model_has",
+        "mode",
+        "settings",
+        "on",
+    },
+    "profile_on": {"topology", "context", "parallel", "flags", "when_model_has", "mode", "settings"},
+    "arm": {"base", "experiments", "flags"},
     "mode": {"slot", "value", "applies", "sets", "receipt", "expires"},
     "switch": {"name", "kind", "reason", "doc", "hardware", "receipt", "owner", "decides", "added", "expires", "exact"},
-    "gates": {"conformance", "hashes", "checks", "mmlu200_min", "tool_chains"},
+    "gates": {
+        "conformance",
+        "hashes",
+        "checks",
+        "mmlu",
+        "mmlu200_min",
+        "tool_chains",
+        "grounded",
+        "grounded_min",
+        "grounded_max_fabricated",
+    },
     "bench": {"cells", "rounds", "bar", "control"},
     "soak": {"minutes", "workers", "probe_min"},
     "publish": {"exclude"},
@@ -102,6 +158,25 @@ class Engine:
 
 
 @dataclass(frozen=True)
+class TopologySpec:
+    """The TP and PP degrees a recipe supports (empty means unconstrained, for legacy manifests)."""
+
+    tp: tuple[int, ...] = ()
+    pp: tuple[int, ...] = ()
+
+    def supports(self, tp: int, pp: int) -> bool:
+        return (not self.tp or tp in self.tp) and (not self.pp or pp in self.pp)
+
+    def describe(self) -> str:
+        parts = []
+        if self.tp:
+            parts.append("tp=" + ",".join(map(str, self.tp)))
+        if self.pp:
+            parts.append("pp=" + ",".join(map(str, self.pp)))
+        return " ".join(parts) or "any"
+
+
+@dataclass(frozen=True)
 class Recipe:
     """A loaded recipe.toml and the directory it lives in; data keeps the tables later modules read."""
 
@@ -118,6 +193,10 @@ class Recipe:
     port: int
     hardware: str
     data: dict
+    topology: TopologySpec = field(default_factory=TopologySpec)
+    hardware_profiles: tuple[str, ...] = ()
+    model_exacts: object = None
+    schema: int = 1
 
     @property
     def path(self) -> Path:
@@ -125,6 +204,11 @@ class Recipe:
 
     def hardware_of(self, spec: Engine) -> str:
         return spec.hardware or self.hardware
+
+    def hardware_for(self, spec: Engine) -> tuple[str, ...]:
+        if spec.hardware:
+            return (spec.hardware,)
+        return self.hardware_profiles or (self.hardware,)
 
     def format_of(self, spec: Engine) -> str:
         return spec.format or self.format
@@ -154,8 +238,11 @@ def load(root: Path) -> Recipe:
     kit = _table(data, "kit", path)
     refuse_unknown(kit, "kit", f"{path} [kit]")
     kit_rev, testkit = _text(kit, "rev", f"{path} [kit]"), _text(kit, "testkit", f"{path} [kit]")
-    if not HEX40.fullmatch(kit_rev):
-        raise ManifestError(f"{path} [kit]: rev must be the 40-hex kit revision the recipe runs with")
+    schema = kit.get("schema", 1)
+    if type(schema) is not int or schema not in (1, 2):
+        raise ManifestError(f"{path} [kit]: schema must be 1 or 2")
+    if kit_rev != "self" and not HEX40.fullmatch(kit_rev):
+        raise ManifestError(f'{path} [kit]: rev must be a 40-hex kit revision or "self"')
     if not all(VERSION_RANGE.fullmatch(part.strip()) for part in testkit.split(",")):
         raise ManifestError(f'{path} [kit]: testkit must be a version range such as ">=0.1,<1"')
     engines = _table(data, "engine", path)
@@ -165,11 +252,25 @@ def load(root: Path) -> Recipe:
     refuse_unknown(weights, "weights", f"{path} [weights]")
     for key in ("rev", "sha256"):
         _text(weights, key, f"{path} [weights]")
+    if "blob" in weights:
+        _text(weights, "blob", f"{path} [weights]")
     hardware = _table(data, "hardware", path)
     refuse_unknown(hardware, "hardware", f"{path} [hardware]")
-    for key in ("gates", "bench", "soak", "publish"):
+    hw_primary, hw_profiles = _hardware_targets(hardware, f"{path} [hardware]")
+    for key in ("gates", "bench", "soak", "publish", "topology"):
         if key in data:
             refuse_unknown(_table(data, key, path), key, f"{path} [{key}]")
+    for value in [v for v in data.get("gates", {}).values() if isinstance(v, str) and v.startswith(sets.PREFIX)]:
+        try:
+            sets.resolve(value)
+        except ValueError as e:
+            raise ManifestError(f"{path} [gates]: {e}") from None
+    topo = _topology(data["topology"], f"{path} [topology]") if "topology" in data else TopologySpec()
+    model_exacts = None
+    if "model" in data:
+        from . import model as model_spec
+
+        model_exacts = model_spec.load(_table(data, "model", path), f"{path} [model]")
     port = meta.get("port", 8080)
     if not isinstance(port, int) or isinstance(port, bool) or not 0 < port < 65535:
         raise ManifestError(f"{path} [recipe]: port must be a whole number from 1 to 65534")
@@ -187,8 +288,12 @@ def load(root: Path) -> Recipe:
         _strings(meta, "ships", where),
         served_name,
         port,
-        _text(hardware, "profile", f"{path} [hardware]"),
+        hw_primary,
         data,
+        topo,
+        hw_profiles,
+        model_exacts,
+        schema,
     )
 
 
@@ -346,6 +451,35 @@ def _text(table: dict, key: str, where: str) -> str:
     if not isinstance(value, str) or not value:
         raise ManifestError(f"{where}: {key} must be a non-empty string")
     return value
+
+
+def _hardware_targets(table: dict, where: str) -> tuple[str, tuple[str, ...]]:
+    single = _text(table, "profile", where) if "profile" in table else None
+    many = _strings(table, "profiles", where) if "profiles" in table else ()
+    if not single and not many:
+        raise ManifestError(f"{where}: set profile = 'NAME' or profiles = ['NAME', ...]")
+    profiles = list(many)
+    if single and single not in profiles:
+        profiles.insert(0, single)
+    if len(set(profiles)) != len(profiles) or not all(NAME.fullmatch(p) for p in profiles):
+        raise ManifestError(f"{where}: hardware profile names must be distinct lower-case names")
+    return single or profiles[0], tuple(profiles)
+
+
+def _topology(table: dict, where: str) -> TopologySpec:
+    out = {}
+    for key in ("tp", "pp"):
+        values = table.get(key, [])
+        if not isinstance(values, list) or not all(
+            isinstance(v, int) and not isinstance(v, bool) and v >= 1 for v in values
+        ):
+            raise ManifestError(f"{where}: {key} must be a list of positive whole numbers")
+        if len(set(values)) != len(values):
+            raise ManifestError(f"{where}: {key} must not repeat a degree")
+        out[key] = tuple(values)
+    if not out["tp"] and not out["pp"]:
+        raise ManifestError(f"{where}: name at least one supported tp or pp degree")
+    return TopologySpec(**out)
 
 
 def _strings(table: dict, key: str, where: str) -> tuple[str, ...]:

@@ -1,11 +1,4 @@
-# The recipe kit
-
-This repository hosts one recipe beside a copy of the kit, based on a recipe kit template. The recipe's `[kit] rev`
-names the commit of this repository that holds the recipe, so a run from any other checkout passes `--kit-dev` and
-stamps its receipts `dev:`; the clean runs are the ones a `recipe kit` bundle makes, which carries the `git archive`
-release of that commit's kit parts with a `REVISION` file. Because a real recipe is hosted here, the real-names scan
-covers the template parts only (`make names`, `TEMPLATE_PARTS` in the Makefile), and `make test` runs every hosted
-recipe's own tests with the kit's.
+# TensorFold recipe kit
 
 The shared kit for TensorFold recipes. A recipe is one `recipe.toml` plus only what is the model's own; the kit
 fetches and patches the engine, builds it, and (in later steps) serves, gates, benches, soaks and publishes it.
@@ -21,8 +14,9 @@ fetches and patches the engine, builds it, and (in later steps) serves, gates, b
 
 ## Commands
 
-Run `bin/recipe` from a clean kit checkout at the revision the recipe's `[kit] rev` names; any other revision
-refuses to run unless `--kit-dev` is passed, and the output is then stamped `dev:`.
+Run `bin/recipe` from a clean kit checkout at the revision the recipe's `[kit] rev` names (or `"self"` in a recipe copy
+hosting a recipe beside the kit, or any later commit whose kit files did not change); any other revision refuses to run
+unless `--kit-dev` is passed, and the output is then stamped `dev:`.
 
 | Command | Does |
 | --- | --- |
@@ -32,13 +26,18 @@ refuses to run unless `--kit-dev` is passed, and the output is then stamped `dev
 | `recipe update-engine DEST` | move the pin to upstream main's head (or `--rev`), apply the series, record the new tree |
 | `recipe check [DIR]` | rules C1 to C9 over modes, switches, profiles and arms; C8 against each engine's names that `recipe fetch` recorded, or `--tree DIR` |
 | `recipe serve TARGET ENGINE_DIR MODEL` | check, capabilities check, then start every rank of a profile or arm; `--dry-run` prints them |
-| `recipe gate [TARGET]` | the served gates against `--url` (default the recipe's port on this host): conformance with every plant, token hashes, nondeterminism, canary, MMLU and tool chains; `--quick` runs greedy hashes only, `--skip`/`--only` choose gates, `--mock` runs them against the stand-in |
+| `recipe gate [TARGET]` | the served gates against `--url` (default the recipe's port on this host): conformance with every plant, token hashes, nondeterminism, canary, MMLU, grounded answers and tool chains; `--quick` runs greedy hashes only, `--skip`/`--only` choose gates, `--mock` runs them against the stand-in |
 | `recipe bench A B ENGINE_DIR MODEL` | ABBA two profiles or arms on this host inside a control arm, below; `--quick` runs one A B pass, `--mock` runs every arm on the stand-in |
 | `recipe soak TARGET ENGINE_DIR MODEL` | mixed traffic with cancels on one fresh server for `[soak] minutes`, at the hardware profile's floors, below; `--mock` soaks the stand-in |
 | `recipe kit DEST ENGINE_DIR` | bundle the recipe's files, the built engine, the pinned tree's tools and this kit with `MANIFEST.txt` and `SHA256SUMS`, plus a `.tar.gz`; `--verify BUNDLE` checks one |
 | `recipe env FILE...` | print `export` lines for KEY=VALUE files; a variable already set wins |
 | `recipe publish DEST` | write the public recipe tree from this recipe's committed files (`--rev`, default HEAD): all but `[publish] exclude`, plus the pinned kit release with its sha256 and `kit/recipe`, which checks it before every run; any publish-check finding, in the tree or the release, writes nothing |
 | `recipe publish-check [ROOT]` | scan a repo, and with `--history` its commits, for private details and credentials |
+| `recipe scorecard [TARGET]` | the same score card for every recipe: the shared sets (`testkit:office-grounded`, `testkit:office-tools`, `testkit:mmlu200`) on the served `--url` (grounded right, fabricated and abstained; tool chains; MMLU-200), and from a `recipe bench` receipt (`--bench`) the target's tok/s a cell with ms a token (decode x1) or time to first token (cold); `--seesa-csv FILE` adds a SeesaBench per-check CSV's split (strict, hallucination checks, tool tasks, tool structured checks, knowledge work), and `--seesa-runner CMD` (default `$RECIPE_SEESA_RUNNER`) runs the SeesaBench runner with `{url}`, `{model}` and `{out}` filled in to make that CSV; `python -m tensorfold_testkit seesa CSV...` prints the split alone; `--receipt` writes a `scorecard` receipt that `recipe results` renders |
+| `recipe results PATHS...` | render README results tables strictly from verified receipts (with machine SKU, power cap, topology, `% of roof` and per-family roofline tables); `--write` updates markers, `--check` fails on drift or a missing `% of roof` column |
+| `recipe roofline-probe` | run the GPU roofline microbenchmark (FP4/FP8/BF16 Tensor Core TFLOP/s, DRAM GB/s, L2 GB/s; `--mock` with no GPU), write a verified `roofline` receipt, and with `--write hardware/NAME.toml` record measured ceilings |
+| `recipe template-diff [DEST]` | diff template-owned kit files in a recipe copy against this kit (or `--from KIT`); exits 1 on drift, `--patch` prints unified diffs |
+| `recipe sync [DEST]` | update template-owned kit files in a recipe copy from this kit, preserving recipe-owned files and recording `.kit-sync.json`; `--dry-run`, `--prune` |
 
 `fetch`, `prepare` and `update-engine` take `--recipe DIR` (default `.`), `--engine NAME` when the recipe has
 several backends, `--kit-dev`, and `--source PATH` for a local TensorFold clone or bundle that holds the pin.
@@ -82,9 +81,11 @@ gate whose input is missing is skipped and says why.
 | --- | --- | --- |
 | `conformance` | the pinned tree's `tools/conformance.py` passes the recipe's profile, and each `--plant` turns its gate red; `resumed` and `evict` need `--fresh-url`, a server started with `--prompt-cache-gib 0` | drafted replies differ from plain ones |
 | `hashes` | each prompt's greedy and seeded reply carries the token hash in `gates/hashes.json`; with every seed moved by one it turns red | a recorded reply comes back with other tokens |
+| `cache_parity` | a fresh salted prompt and its immediate repeat resume from the shipped prompt cache (`cached_tokens > 0`) with identical token hashes (never `--prompt-cache-gib 0`) | a resumed reply returns different tokens |
 | `nondeterminism` | 8 copies of one greedy and 8 of one seeded request, sent at once and seen open together in `GET /v1/load`, return one output a mode | a request beside another returns one of two outputs |
 | `canary` | three nonced probes hold their answers and do not look broken | wrong answers |
-| `mmlu` | `--mmlu FILE` rows answered right reach `[gates] mmlu200_min` (default 0.7) | wrong letters |
+| `mmlu` | `[gates] mmlu` rows (or `--mmlu FILE`; `testkit:mmlu200` is the shared set) answered right reach `[gates] mmlu200_min` (default 0.7) | wrong letters |
+| `grounded` | each `[gates] grounded` row (or `--grounded FILE`) asks a question about a document, to be answered with the value or `NOT STATED`: at most `grounded_max_fabricated` (default 0) of the questions the document does not answer get a value, and the answerable ones answered right reach `grounded_min` (default 0.8); the receipt holds right, fabricated and abstained as separate counts | `fabricate`: an invented figure where the document says nothing |
 | `tools` | each `[gates] tool_chains` chain calls its functions with JSON arguments and ends on its answer | arguments that are not JSON |
 
 `python -m tensorfold_testkit selftest` runs every gate on the stand-in, green clean and red with its own fault,
@@ -98,7 +99,9 @@ group exactly as `recipe serve` starts it (an arm that needs the prompt cache of
 the upstream bench clients of the pinned tree run the cells; the receipt names each arm's prompt cache. A cell is `decode.SET.xN` (`bench_openai` at 1 stream, `bench_concurrent` above it) or `cold.SIZE` (a
 cold prefill of `gates/hashes.json`'s `cold` prompt, tok/s). Each cold sample puts a prefix no earlier request had
 before the prompt (16 of its own token ids, picked by a per-run salt), so it misses the cache without turning the
-cache off; the client requires the server to report it cold. A control equal to A or B runs as `NAME-control`.
+cache off; the client requires the server to report it cold. The control is the first shipped profile on A's engine,
+else the first on A's hardware, and the bench refuses when none is; `--control NAME` names another on that hardware,
+`--no-control` runs none. A control equal to A or B runs as `NAME-control`.
 
 | Verdict | When |
 | --- | --- |

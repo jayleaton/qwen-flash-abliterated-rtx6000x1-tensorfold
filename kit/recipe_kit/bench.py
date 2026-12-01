@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import os
+import platform
 import sys
 from pathlib import Path
 
 import tensorfold_testkit
 from tensorfold_testkit import bench as abba
+from tensorfold_testkit import gpus as testkit_gpus
 from tensorfold_testkit.gates import hashes
 from tensorfold_testkit.mock import server as stand_in
 from tensorfold_testkit.server import Rank, ServerSpec
@@ -20,13 +22,34 @@ TESTKIT = Path(tensorfold_testkit.__file__).resolve().parents[1]
 MOCK_TPS, MOCK_PREFILL_TPS = 2000.0, 25000.0
 
 
-def head(recipe: Recipe, kit: str, spec: Engine) -> dict:
-    """A receipt's head: the kit, the recipe and the engine pin it ran with."""
+def head(
+    recipe: Recipe,
+    kit: str,
+    spec: Engine,
+    hw: Hardware | None = None,
+    tp: int = 1,
+    pp: int = 1,
+    mock: bool = False,
+    probe=None,
+) -> dict:
+    """A receipt's head: the kit, the recipe, the engine pin and the machine's SKU, power cap and topology."""
+    info = {} if mock else (probe or testkit_gpus.machine_info)()
+    machine = {
+        "gpu_sku": info.get("gpu_sku") or (hw.sku or hw.name if hw else recipe.hardware_of(spec)),
+        "gpu_count": info.get("gpu_count") or (hw.ranks if hw else tp * pp),
+        "power_cap_w": info.get("power_cap_w") or (hw.power.get("limit_w") if hw else None),
+        "card_topology": info.get("card_topology") or (hw.transport if hw else "unknown"),
+        "tp": tp,
+        "pp": pp,
+        "arch": info.get("arch") or platform.machine(),
+        **({"nvme_read_gbps": hw.nvme["read_gbps"]} if hw and "read_gbps" in hw.nvme else {}),
+    }
     return {
         "kit": kit,
         "dev": kit.startswith("dev:"),
         "recipe": recipe.name,
-        "hardware": recipe.hardware_of(spec),
+        "hardware": hw.name if hw else recipe.hardware_of(spec),
+        "machine": machine,
         "engine": {"name": spec.name, "rev": spec.rev, "tree": spec.tree, "series": patches(recipe, spec)},
     }
 
@@ -48,6 +71,8 @@ def settings(rendered: profiles.Rendered) -> dict:
         "target": rendered.target,
         "profile": rendered.profile.name,
         "ranks": rendered.ranks,
+        "tp": rendered.tp,
+        "pp": rendered.pp,
         "args": rendered.args,
         "env": rendered.env,
         "experiments": rendered.experiments,
@@ -91,6 +116,14 @@ def prompt_cache(rendered: profiles.Rendered) -> str:
     return args[args.index("--prompt-cache-gib") + 1] if "--prompt-cache-gib" in args else "engine default"
 
 
+def require_prompt_cache(rendered: profiles.Rendered, command: str) -> None:
+    """Refuse --prompt-cache-gib 0: gates, soak and bench always run with the shipped prompt-cache config."""
+    if prompt_cache(rendered) == "0":
+        raise ManifestError(
+            f"{rendered.target} sets --prompt-cache-gib 0; {command} must run with the shipped prompt-cache config"
+        )
+
+
 def mock_arm(
     recipe: Recipe, rendered: profiles.Rendered, table: Path, port: int, gain: float, fault: str | None = None
 ) -> ServerSpec:
@@ -123,6 +156,23 @@ def mock_arm(
     )
 
 
+def default_control(recipe: Recipe, plan: profiles.Plan, a: str) -> str:
+    """The first shipped profile on A's engine, else the first on A's hardware: a control A's host can serve."""
+    engine = recipe.engine(profiles.engine_of(plan, a))
+    hardware = recipe.hardware_of(engine)
+    ships = {name: recipe.engine(profiles.engine_of(plan, name)) for name in recipe.ships}
+    same = [n for n, e in ships.items() if e.name == engine.name] or [
+        n for n, e in ships.items() if recipe.hardware_of(e) == hardware
+    ]
+    if not same:
+        shipped = ", ".join(f"{n} on {recipe.hardware_of(e)}" for n, e in ships.items())
+        raise ManifestError(
+            f"no shipped profile runs on {hardware}, where {a} runs ({shipped}): the control is the first shipped "
+            "profile on the engine or hardware under test; pass --control NAME or --no-control"
+        )
+    return same[0]
+
+
 def cold_prompts(table: dict) -> dict[str, Path]:
     return {size: row["path"] for size, row in table.get("cold", {}).items()}
 
@@ -144,9 +194,20 @@ def run(
     table_path = recipe.root / recipe.data.get("gates", {}).get("hashes", "gates/hashes.json")
     table = hashes.load(table_path)
     caps: dict[Path, dict] = {}
-    specs = {}
+    specs, rendered_by = {}, {}
     for name, target in labels.items():
-        rendered = profiles.render(plan, target, hw.env)
+        rendered = profiles.render_for(
+            recipe,
+            plan,
+            target,
+            hw,
+            options.get("tp"),
+            options.get("pp"),
+            options.get("parallel"),
+            options.get("nvme_path"),
+        )
+        require_prompt_cache(rendered, "bench")
+        rendered_by[name] = rendered
         if options["mock"]:
             specs[name] = mock_arm(recipe, rendered, table_path, options["port"], options["gain"] if name == b else 1)
         else:
@@ -165,7 +226,10 @@ def run(
         tree / "tools",
         recipe.served_name,
         cold_prompts(table),
-        hashes.bench_expected(table, b),
+        {
+            name: hashes.bench_expected(table, target, rendered_by[name].tp, rendered_by[name].pp)
+            for name, target in labels.items()
+        },
         drop_cache=options["drop_cache"],
         log=lambda text: print(text, file=sys.stderr, flush=True),
     )

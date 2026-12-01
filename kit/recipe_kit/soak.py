@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 import sys
 import time
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from pathlib import Path
 
 from tensorfold_testkit import receipt
@@ -18,6 +18,22 @@ from .hardware import Hardware
 from .manifest import Recipe
 
 ENGINE_ERRORS = re.compile(r"out of memory|CUDA_ERROR|panic|error:", re.IGNORECASE)
+RESERVE = re.compile(r"left after an? ([0-9.]+) GiB reserve")
+
+
+def reserve_floor(floors: testkit.Floors, unified: bool, logs: Path) -> testkit.Floors:
+    """On a discrete card the engine fills its pool on demand down to the reserve it booted with, so free memory under
+    the hardware floor but at or over that reserve is the pool, not a leak: the floor is the lower of the two."""
+    if unified or floors.memory_gib is None:
+        return floors
+    found = [
+        float(m.group(1))
+        for log in sorted(logs.glob("rank*.log"))
+        for m in RESERVE.finditer(log.read_text(errors="replace"))
+    ]
+    if not found or min(found) >= floors.memory_gib:
+        return floors
+    return replace(floors, memory_gib=min(found))
 
 
 def run(
@@ -25,7 +41,17 @@ def run(
 ) -> dict:
     """The soak of target on this host at the hardware profile's floors; the result is a receipt's body."""
     start = time.perf_counter()
-    rendered = profiles.render(plan, target, hw.env)
+    rendered = profiles.render_for(
+        recipe,
+        plan,
+        target,
+        hw,
+        options.get("tp"),
+        options.get("pp"),
+        options.get("parallel"),
+        options.get("nvme_path"),
+    )
+    bench.require_prompt_cache(rendered, "soak")
     table_path = recipe.root / recipe.data.get("gates", {}).get("hashes", "gates/hashes.json")
     table = hashes.load(table_path)
     if options["mock"]:
@@ -44,11 +70,17 @@ def run(
         context=context,
     )
     cache = drop_page_cache() if options["drop_cache"] and hw.drop_caches else "kept"
+    # the HIP devices the ranks are pinned to, for the meter; None leaves it the environment's
+    pins = (
+        ",".join(r.env["HIP_VISIBLE_DEVICES"] for r in spec.ranks)
+        if all("HIP_VISIBLE_DEVICES" in r.env for r in spec.ranks)
+        else None
+    )
     logs = out / "server"
     for attempt in (1, 2):  # a boot that fails is tried once more, as soak.sh does
         try:
             with Server(spec, logs) as server:
-                meter = testkit.mock_meter(spec.url) if options["mock"] else testkit.meter(hw.unified)
+                meter = testkit.mock_meter(spec.url) if options["mock"] else testkit.meter(hw.unified, visible=pins)
 
                 def alive(server=server) -> bool:
                     return all(p.poll() is None for p in server.procs) and healthy(spec.url)
@@ -78,9 +110,10 @@ def run(
     for row in record["error_samples"]:
         row["error"] = receipt.redact(row["error"] or "")
     record["engine_errors"] = [receipt.redact(e) for e in record["engine_errors"]]
-    verdict = testkit.verdict(record, floors, hashes.bench_expected(table, target))
+    floors = reserve_floor(floors, hw.unified, logs)
+    verdict = testkit.verdict(record, floors, hashes.bench_expected(table, target, rendered.tp, rendered.pp))
     return {
-        "arm": {**spec.settings, "binary": binary_hashes(spec.binary)},
+        "arm": {**receipt.scrubbed(spec.settings), "binary": binary_hashes(spec.binary)},
         "limits": {**asdict(floors), "unified": hw.unified},
         "cache": cache,
         "boot_s": boot_s,

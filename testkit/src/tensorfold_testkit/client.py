@@ -10,8 +10,6 @@ import urllib.request
 from dataclasses import dataclass, field
 
 SHA = re.compile(r"[0-9a-f]{12}")
-# GET /v1/load http_active endpoints that generate tokens; a gate prompt may use any of them
-GENERATING = ("chat_completions", "completions", "responses", "messages")
 SHA256 = re.compile(r"[0-9a-f]{64}")
 
 
@@ -25,6 +23,7 @@ class Reply:
     text: str = ""
     finish: str | None = None
     tool_calls: list = field(default_factory=list)
+    cached_tokens: int | None = None
 
     def token_hash(self) -> str | None:
         """The full token hash, else the short one; None for a reply that is not evidence."""
@@ -64,6 +63,18 @@ class Client:
         except Exception as err:  # a failed request is evidence, not a crash
             return Reply(0, f"{type(err).__name__}: {err}")
 
+    def json(self, path: str, body: dict) -> dict | None:
+        """A plain JSON POST (e.g. /tokenize); None when the server does not answer it with a JSON object."""
+        request = urllib.request.Request(
+            self.url + path, json.dumps(body).encode(), {"Content-Type": "application/json"}
+        )
+        try:
+            with urllib.request.urlopen(request, timeout=self.timeout) as reply:
+                doc = json.load(reply)
+        except Exception:  # an unanswered probe is evidence, not a crash
+            return None
+        return doc if isinstance(doc, dict) else None
+
     def get(self, path: str) -> tuple[int, bytes]:
         try:
             with urllib.request.urlopen(self.url + path, timeout=30) as reply:
@@ -74,18 +85,18 @@ class Client:
             return 0, b""
 
     def active(self) -> int | None:
-        """Generation requests open now, from TensorFold's GET /v1/load; None when the server reports none."""
+        """Chat and completion requests open now, from TensorFold's GET /v1/load; None when the server reports none."""
         status, raw = self.get("/v1/load")
         try:
-            open_ = json.loads(raw).get("http_active", {}) if status == 200 else None
-            seen = [open_.get(k) for k in GENERATING] if isinstance(open_, dict) else []
+            open_ = json.loads(raw).get("http_active", {}) if status == 200 else {}
+            seen = [open_.get(k) for k in ("chat_completions", "completions")]
         except (ValueError, AttributeError):
             return None
-        seen = [n for n in seen if type(n) is int]
-        return sum(seen) if seen else None
+        counts = [n for n in seen if type(n) is int]
+        return sum(counts) if counts else None
 
     def together(self, calls: list[tuple[str, dict]], stream: bool = False) -> tuple[list[Reply], int | None]:
-        """Sends every request at once; the replies in order and the most generation requests seen open meanwhile."""
+        """Sends every request at once; the replies in order and the most chat requests seen open meanwhile."""
         out: list[Reply | None] = [None] * len(calls)
         start, done, peak = threading.Barrier(len(calls)), threading.Event(), [self.active()]
 
@@ -147,6 +158,8 @@ def _evidence(status, runtime, usage, text, finish, calls) -> Reply:
     runtime = runtime if isinstance(runtime, dict) else {}
     sha, sha256 = runtime.get("token_sha"), runtime.get("token_sha256")
     tokens = usage.get("completion_tokens") if isinstance(usage, dict) else None
+    details = usage.get("prompt_tokens_details") if isinstance(usage, dict) else None
+    cached = details.get("cached_tokens") if isinstance(details, dict) else None
     return Reply(
         status,
         sha=sha if isinstance(sha, str) and SHA.fullmatch(sha) else None,
@@ -155,4 +168,5 @@ def _evidence(status, runtime, usage, text, finish, calls) -> Reply:
         text=text if isinstance(text, str) else "",
         finish=finish,
         tool_calls=calls if isinstance(calls, list) else [],
+        cached_tokens=cached if type(cached) is int and cached >= 0 else None,
     )

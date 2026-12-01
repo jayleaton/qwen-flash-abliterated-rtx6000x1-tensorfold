@@ -4,11 +4,9 @@ Cells are ``decode.<set>.x<N>`` (set code or chat: upstream bench_openai's promp
 at N, with every concurrent reply checked against its alone and its undrafted run) and ``cold.<size>`` (bench_cache:
 one cold prompt of that many token ids, its prompt tokens a second). Each server runs exactly as its profile serves;
 a cold sample stays cold by a prefix no earlier request had (salted), not by a cache turned off, and bench_cache
-requires the server to report it cold and its repeated and concurrent replies to equal the first. After the timed
-clients each cold size also runs ``parity.<size>``: a fresh salt, two repeats and two streams on the server's own
-prompt cache, which must resume to the cold reply's tokens (bench_cache qualified). Every other
-reply's token hash is checked against the recipe's expected hashes, or else the first sample's; a salted reply's
-tokens differ from sample to sample, so its hash is recorded but not compared.
+requires the server to report it cold and its repeated and concurrent replies to equal the first. Every other
+reply's token hash is checked against its arm's expected hashes, or else the first sample's of the arms with the same
+expected hashes; a salted reply's tokens differ from sample to sample, so its hash is recorded but not compared.
 
 The order is A B B A for each two rounds, inside a control arm that runs first and last. The window is void when the
 control moves more than the bar on any cell. B is better when the first cell gains the bar and no cell loses it,
@@ -28,8 +26,10 @@ import time
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
+from . import receipt
 from .server import Server, ServerError, ServerSpec, binary_hashes, drop_page_cache
 
+COLD_REPEATS = 5  # cold samples a cell, each salted cold; the cell reports their median
 CELL = re.compile(r"decode\.(code|chat)\.x([1-9][0-9]*)|cold\.([1-9][0-9]*)")
 OPENAI = {"fibonacci-raw": "code", "gpu-chat-no-think": "chat"}
 TOKENS = 256
@@ -120,7 +120,7 @@ def measure(
                     "--tokens",
                     "16",
                     "--repeats",
-                    "1",
+                    str(COLD_REPEATS),
                     "--streams",
                     "1",
                     "--require-cold",
@@ -198,10 +198,11 @@ def read(cell: Path, cells: list[str], arm: str = "") -> Sample:
         if sha := _first_sha(c.get("reps")):
             sample.hashes[key] = sha
     for path in cell.glob("cold-*.json"):
-        rows = (_load(path) or {}).get("rows") or [{}]
+        rows = [r for r in (_load(path) or {}).get("rows") or [] if r.get("ttft_s") and not r.get("cached_tokens")]
         size = path.stem.split("-", 1)[1]
-        if rows[0].get("ttft_s"):
-            sample.metrics[f"cold.{size}"] = round(rows[0]["prompt_tokens"] / rows[0]["ttft_s"])  # whole tok/s
+        if rows:  # the median cold sample: the first after a boot also pays for pages a pool allocates as needed
+            tps = sorted(r["prompt_tokens"] / r["ttft_s"] for r in rows)
+            sample.metrics[f"cold.{size}"] = round(tps[len(tps) // 2])  # whole tok/s
             sample.hashes[f"cold.{size}"] = rows[0].get("token_sha256") or rows[0].get("token_sha") or ""
     for path in cell.glob("parity-*.json"):
         if (_load(path) or {}).get("qualified") is not True:
@@ -250,7 +251,7 @@ def abba(
     tools: Path,
     model: str,
     cold: dict[str, Path],
-    expected: dict[str, str],
+    expected: dict[str, dict[str, str]],
     drop_cache: bool = True,
     log=print,
 ) -> dict:
@@ -277,7 +278,7 @@ def abba(
         samples.append(sample)
     verdict = decide(samples, a, b, bar, control, expected, quick=rounds == 1)
     return {
-        "arms": {n: {**arms[n].settings, "binary": binaries[n]} for n in binaries},
+        "arms": {n: {**receipt.scrubbed(arms[n].settings), "binary": binaries[n]} for n in binaries},
         "order": [s.arm for s in samples],
         "cells": cells,
         "bar": bar,
@@ -298,7 +299,7 @@ def decide(
     b: str,
     bar: float,
     control: str | None = None,
-    expected: dict[str, str] | None = None,
+    expected: dict[str, dict[str, str]] | None = None,
     quick: bool = False,
 ) -> dict:
     """The verdict on B against A over recorded samples; pure, so a recorded window replays to its verdict."""
@@ -355,13 +356,15 @@ def decide(
     }
 
 
-def token_problems(samples: list[Sample], expected: dict[str, str]) -> list[str]:
-    """Each hash that is not the expected one: the recipe's (by cell, or by its set for every stream count) where it
-    has one, else the first sample's."""
+def token_problems(samples: list[Sample], expected: dict[str, dict[str, str]]) -> list[str]:
+    """Each hash that is not its arm's expected one (by cell, or by its set for every stream count), else the first
+    sample's of the arms whose expected hashes equal: arms of one precision contract must agree with each other."""
     seen, out = {}, []
     for s in samples:
+        arm_want = expected.get(s.arm) or {}
+        contract = tuple(sorted(arm_want.items()))
         for key, sha in s.hashes.items():
-            want = seen.setdefault(key, expected.get(key) or expected.get(key.rsplit(".", 1)[0]) or sha)
+            want = seen.setdefault((contract, key), arm_want.get(key) or arm_want.get(key.rsplit(".", 1)[0]) or sha)
             n = min(len(want), len(sha))
             if not sha or not n or sha[:n] != want[:n]:
                 out.append(f"{s.arm} {key}: tokens {sha[:12] or 'missing'}, expected {want[:12]}")

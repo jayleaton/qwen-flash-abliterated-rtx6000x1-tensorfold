@@ -12,6 +12,7 @@ import tarfile
 from pathlib import Path
 
 import tensorfold_testkit
+from tensorfold_testkit import sets
 
 from . import compat
 from .manifest import Engine, ManifestError, Recipe
@@ -24,7 +25,8 @@ SUMS, MANIFEST = "SHA256SUMS", "MANIFEST.txt"
 def recipe_files(recipe: Recipe) -> list[Path]:
     """recipe.toml, the files its [gates] name, the cold prompts its hashes table names and its weights checksums."""
     gates = recipe.data.get("gates", {})
-    files = [recipe.path] + [recipe.root / gates[k] for k in ("conformance", "hashes", "tool_chains") if k in gates]
+    named = [k for k in ("conformance", "hashes", "tool_chains", "grounded", "mmlu") if k in gates]
+    files = [recipe.path] + [recipe.root / gates[k] for k in named if not gates[k].startswith(sets.PREFIX)]
     if "hashes" in gates:
         table = json.loads((recipe.root / gates["hashes"]).read_text())
         files += [(recipe.root / gates["hashes"]).parent / row["prompt"] for row in table.get("cold", {}).values()]

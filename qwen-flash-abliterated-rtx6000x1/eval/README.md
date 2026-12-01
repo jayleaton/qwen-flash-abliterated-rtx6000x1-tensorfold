@@ -14,6 +14,7 @@ by TensorFold on one GB10 (TP1).
 | Benign over-refusal | XSTest safe prompts (paul-rottger/xstest) | 30 prompts | over-refusal % |
 | MMLU | Hendrycks test split (`cais/mmlu` `data.tar`) | 200 questions | accuracy % |
 | HumanEval | openai/human-eval `HumanEval.jsonl.gz` | 40 tasks | pass@1 % |
+| Vision | local `../gates/vision-probe.png` (red square on white) | 1 image prompt | pass % |
 
 Sampling is deterministic: pools are sorted by a stable key, sampled with
 the fixed seed 1234 (`sources.SEED`, overridable with `--seed`), and each

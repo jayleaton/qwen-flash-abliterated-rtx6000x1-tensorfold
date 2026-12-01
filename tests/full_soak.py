@@ -19,6 +19,7 @@ WANT = {
     "leak": "slots not drained",
     "drift": "probe hashes changed",
     "memory": "under the floor",
+    "cache_parity": "cache parity",
 }
 
 
@@ -29,7 +30,7 @@ class Soak(unittest.TestCase):
         options = soak.Options(minutes=0.05, probe_s=60, step_s=(0.2, 0.4), poll_s=0.2, drain_s=1)
 
         def run(fault, out):
-            with Mock("m", recorded(table, None), fault=fault, cache_words=0, tps=2000, prefill_tps=1e5) as mock:
+            with Mock("m", recorded(table, None), fault=fault, cache_words=4000, tps=2000, prefill_tps=1e5) as mock:
                 record = soak.run(mock.url, "m", SINGLE / "engine/tools", cold, out, options, soak.mock_meter(mock.url))
             return soak.verdict(record, soak.Floors(4.0), hashes.bench_expected(table, None))
 

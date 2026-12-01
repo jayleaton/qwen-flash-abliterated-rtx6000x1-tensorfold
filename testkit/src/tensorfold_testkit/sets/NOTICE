@@ -1,0 +1,3 @@
+mmlu200.jsonl is 200 questions from MMLU (Hendrycks et al., "Measuring Massive Multitask Language Understanding",
+ICLR 2021), https://github.com/hendrycks/test, MIT License, Copyright (c) 2020 Dan Hendrycks. The other sets are
+written for this kit; their documents, companies and figures are made up.

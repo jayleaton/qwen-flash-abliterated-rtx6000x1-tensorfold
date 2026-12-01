@@ -3,6 +3,14 @@
 A recipe is one `recipe.toml` plus only what is the model's own: its patch series while the family is not
 upstream, its prompts and format checks, and bars that differ from the kit's defaults. The kit runs the rest.
 
+## Results
+
+Generated strictly from verified receipts (`recipe results receipts/ --write README.md`; verified in CI with `--check`):
+
+<!-- recipe:results:start -->
+_No verified receipts yet._
+<!-- recipe:results:end -->
+
 ## Start
 
 1. `recipe new DIR [--hardware NAME] [--engines a,b]` writes this directory into DIR, names the recipe for it and
@@ -36,6 +44,8 @@ Put the family's patches in `patches/<backend>/0001-*.patch` onwards (`git forma
 directory in `series`. Each directory must hold exactly 0001..N with no gaps. Several directories apply in order,
 so a backend can stack its own series on a shared one: `series = ["patches/cuda:0022", "patches/rtx"]`.
 
-## Switches
+## Switches and profiles
 
-Read [the switch policy](../../docs/switch-policy.md) before adding an env switch to a profile.
+Ship only `default` (the fastest profile that passes every gate, with every passing speed lever always on). Use an
+optional `beta` profile only for early work that has not passed the gates yet, and keep candidate levers in expiring
+`[arm.*]` tables. Read [the switch policy](../../docs/switch-policy.md) before adding an env switch to a profile.

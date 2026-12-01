@@ -2,7 +2,7 @@
 # rental.sh STEP...: the RUNBOOK's RTX 6000 steps on one fresh host, from the prebuilt engine bundle; `all` runs
 # them in order, one pack on disk at a time (the nvidia control pack, then the shipped pack), and writes
 # $W/out/SUMMARY.txt. No compile: BUNDLE is the
-# extracted `recipe kit` bundle (recipe/, engine/, kit/), which serves, gates, benches and soaks; this script's
+# extracted `recipe kit` bundle (recipe/, engine/, kit/), which serves, gates and soaks; this script's
 # own recipe directory gives the weight checksums and receives the recorded gates/hashes.json.
 #   W        work dir (default $HOME/rental); weights go to $W/models, logs and receipts to $W/out
 #   BUNDLE   the bundle directory (default: the one bundle directory under $W)
@@ -133,18 +133,14 @@ step_fetch_control() {
 }
 
 step_control() {
-  # R1a and the control half of R3: the nvidia pack against the old recipe's one-GPU reference (code 4e759dbd859c,
-  # chat 764da77fbd3f, cold 8K fa345c10f631; code x1 291 tok/s, cold 8K 8,818 tok/s at 600 W). A difference is a
-  # finding to report, not a failure of this script.
+  # The nvidia pack's hashes and cold 8K under default, for the record. The old recipe's one-GPU reference (code
+  # 4e759dbd859c, chat 764da77fbd3f, cold 8K fa345c10f631) ran every lane off, which default no longer does, so a
+  # difference from it is expected and is logged, not a failure of this script.
   serve control default "$CONTROL"
   record_hashes control
   log "control: $(hashes_of "$OUT/hashes-control.json" | python3 -c 'import json, sys; d = json.load(sys.stdin); print(" ".join(k + " " + v["greedy"][:12] for k, v in d.items()))') (reference code 4e759dbd859c chat 764da77fbd3f)"
   log "control: cold 8K $(cold 8192 control) (hash, tok/s; reference fa345c10f631, 8,818 tok/s)"
   stop
-  idle bench-control
-  "$RECIPE" bench --recipe "$R" default optimised "$E" "$CONTROL" --out "$OUT/bench-control" > "$OUT/bench-control.txt" 2>&1 \
-    || die "bench, control pack: $(tail -3 "$OUT/bench-control.txt" | tr '\n' ' ')"
-  log "bench default vs optimised, control pack: $(grep -m1 'against default' "$OUT/bench-control.txt") (old tp1: code x1 291, cold 8K 8,818)"
 }
 
 step_drop_control() { # the disk holds one pack: the control pack goes before the shipped one comes
@@ -158,7 +154,6 @@ step_fetch() {
 
 step_fit() {
   serve fit-default default "$MODEL"; stop
-  serve fit-agent agent "$MODEL"; stop
 }
 
 step_hashes() {
@@ -182,21 +177,12 @@ EOF
 }
 
 step_gate() {
-  for target in default agent; do
-    serve "gate-$target" "$target" "$MODEL"
-    "$RECIPE" gate --recipe "$R" --tree "$E" "$target" --output "$OUT/gate-$target.json" --receipt "$OUT/gate-$target-receipt.json" > "$OUT/gate-$target.txt" 2>&1
-    local rc=$?
-    log "gate $target: $(tail -1 "$OUT/gate-$target.txt")"
-    [ $rc = 0 ] || log "gate $target failed (rc $rc); continuing to the next profile"
-    stop
-  done
-}
-
-step_bench() {
-  idle bench
-  "$RECIPE" bench --recipe "$R" default optimised "$E" "$MODEL" --out "$OUT/bench-shipped" > "$OUT/bench-shipped.txt" 2>&1 \
-    || die "bench, shipped pack: $(tail -3 "$OUT/bench-shipped.txt" | tr '\n' ' ')"
-  log "bench default vs optimised, shipped pack: $(grep -m1 'against default' "$OUT/bench-shipped.txt")"
+  serve gate-default default "$MODEL"
+  "$RECIPE" gate --recipe "$R" --tree "$E" default --output "$OUT/gate-default.json" --receipt "$OUT/gate-default-receipt.json" > "$OUT/gate-default.txt" 2>&1
+  local rc=$?
+  log "gate default: $(tail -1 "$OUT/gate-default.txt")"
+  [ $rc = 0 ] || log "gate default failed (rc $rc); continuing"
+  stop
 }
 
 step_soak() {
@@ -207,7 +193,7 @@ step_soak() {
 }
 
 [ -d "$R" ] && [ -x "$RECIPE" ] || die "no bundle at '$BUNDLE' (set BUNDLE=)"
-ALL=(check fetch_control control drop_control fetch fit hashes gate bench soak)
+ALL=(check fetch_control control drop_control fetch fit hashes gate soak)
 steps=("$@"); [ "${steps[0]:-}" = all ] && steps=("${ALL[@]}")
 [ ${#steps[@]} -gt 0 ] || { echo "usage: rental.sh all | ${ALL[*]}"; exit 2; }
 for s in "${steps[@]}"; do

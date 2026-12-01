@@ -3,16 +3,28 @@
 arch = 120
 gpu = "sm_120"
 ranks = 1
+sku = "RTX PRO 6000 Blackwell"
+memory_gib = 96
 unified = false
 
 [comm]
 transport = "none"
+multi_card_env = { NCCL_P2P_LEVEL = "SYS" }
 
 [memory]
 # Free memory on the card.
 floor_gib = 4.0
 gate_gib = "by-recipe"
 drop_caches = true
+
+[nvme]
+# Default NVMe prompt-state offload budget (measured 2.5-3.1 GiB/s disk reads, ~1.85 GiB/s restore across PCIe).
+path = "prompt-cache"
+capacity_gib = 128
+min_free_gib = 32
+daily_gib = 512
+ram_cache_gib = 32
+read_gbps = 2.5
 
 [thermal]
 pause_c = 85
@@ -26,3 +38,10 @@ limit_w = 600
 
 [bench]
 note = "numbers from one host do not predict another host's: publish same-host ABBA only"
+
+[roofline]
+source = "measured"
+receipt = "hardware/receipts/rtx6000x1-roofline.json"
+bf16_tflops = 396.0
+dram_gbps = 1522.3
+l2_gbps = 31104.9

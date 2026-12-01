@@ -19,35 +19,39 @@ an eval harness and the receipts behind them.
 
 ## Results
 
-### Cold prefill vs vLLM 0.34.0
+Every number in this section comes from a receipt committed in
+[`qwen-flash-abliterated-rtx6000x1/receipts/`](qwen-flash-abliterated-rtx6000x1/receipts/) and is rendered by
+`bin/recipe results`. "% of roof" is measured against the machine's own probed ceilings
+([`hardware/rtx6000x1.toml`](hardware/rtx6000x1.toml): 396 BF16 TFLOP/s, 1,522 GB/s DRAM).
 
-Measured on the shipped weights with identical prompt fixtures (`--context 65536 --parallel 4`, cold prompts, prompt
-cache off, tok/s):
+### 1x RTX PRO 6000 (`default`, gated)
 
-| Machine | Prompt | TensorFold | vLLM 0.34.0 | TensorFold vs vLLM |
-| --- | --- | ---: | ---: | ---: |
-| **1x RTX PRO 6000** (600 W, same session) | 8K | **14,536** | 13,078 | **+11.2%** |
-| **1x RTX PRO 6000** (600 W, same session) | 32K | **14,388** | 12,818 | **+12.3%** |
-| **1x DGX Spark (GB10)** | 8K | **3,105** | 2,836 | **+9.5%** |
-| **1x DGX Spark (GB10)** | 32K | **3,055** | 2,780 | **+9.9%** |
+The shipped `default` (`--context 262144 --parallel 8`, prompt cache on, vision on), four cells on one GPU at 600 W.
+`cold.8192` is the median of five cold 8K prompts a cell; decode is 256 greedy tokens with the MTP draft head on.
 
-`main` also carries `patches/parity`, so resumed chats with the prompt cache on match fresh prompts **42/42** on
-both machines (costing -0.2% at 8K and -0.6% at 32K on a 6000 — still +12.3% / +19.3% ahead of vLLM 0.34.0 in that
-session — and measuring 3,111 / 3,055 tok/s on a GB10; details in the
-[recipe README](qwen-flash-abliterated-rtx6000x1/README.md#prompt-cache-parity)).
+<!-- recipe:results:start -->
+### Benchmarks
 
-### Decode
+| Machine / SKU | Power | Topology | TP/PP | Target | decode.code.x1 | decode.chat.x1 | decode.code.x16 | decode.chat.x16 | cold.8192 | % of roof | Verdict | Receipt |
+| --- | ---: | --- | --- | --- | ---: | ---: | ---: | ---: | ---: | --- | --- | --- |
+| 2x NVIDIA RTX PRO 6000 Blackwell Server Edition | 600 W | NODE | TP=1 PP=1 | `default` | 215.8 (+0.0%) | 164.3 (+0.0%) | 964.5 (+0.0%) | 735.9 (+0.0%) | 10798.8 (+0.0%) | prefill 31.7% / decode 128.6% | no difference | [bench-receipt.json](qwen-flash-abliterated-rtx6000x1/receipts/rtx6000x1/bench-receipt.json) |
 
-256 greedy tokens with the model's MTP draft head active (tok/s; concurrent columns are aggregate throughput):
+### Gates and soak
 
-| Machine | Configuration | code x1 | chat x1 | concurrent code | concurrent chat |
-| --- | --- | ---: | ---: | ---: | ---: |
-| **1x RTX PRO 6000** (550 W) | `default` (16K x 16) | **266.6** | **185.3** | **1,345.6** (x16) | **1,199.5** (x16) |
-| **1x DGX Spark (GB10)** | 64K x 4 (prefill stack) | **55.8** | **41.1** | **164.3** (x4) | **130.8** (x4) |
+| Machine / SKU | Power | Topology | TP/PP | Target | Kind | Verdict | Summary | Receipt |
+| --- | ---: | --- | --- | --- | --- | --- | --- | --- |
+| 2x NVIDIA RTX PRO 6000 Blackwell Server Edition | 600 W | NODE | TP=1 PP=1 | `default` | gate | PASS | 6/6 passed | [gate-receipt.json](qwen-flash-abliterated-rtx6000x1/receipts/rtx6000x1/gate-receipt.json) |
+| 2x NVIDIA RTX PRO 6000 Blackwell Server Edition | 600 W | NODE | TP=1 PP=1 | `default` | soak | STABLE | STABLE: 7 probes, 1619 requests; probe hashes constant; failed requests 0 | [soak-receipt.json](qwen-flash-abliterated-rtx6000x1/receipts/rtx6000x1/soak-receipt.json) |
+<!-- recipe:results:end -->
 
-For scale, the earlier one-GPU reference on NVIDIA's NVFP4 pack ran code x1 at 291 and cold 8K at 8,818 tok/s at
-600 W; different hosts and power caps are context, not a regression. The DGX Spark row is the ABBA mean from the
-same run as the 3,105 / 3,055 tok/s prefill numbers above (MTP drafting 4.34 tokens/round on code and 2.91 on chat).
+Decode "% of roof" counts every emitted token as one full read of the active weights. MTP drafting emits several
+tokens a weight pass, so decode can pass 100%.
+
+### 1x DGX Spark (GB10, `beta`)
+
+The `on.gb10x1` override is **beta**: it has not yet been gated on a Spark, so there are no Spark numbers here
+until its receipts land. Earlier Spark and vLLM 0.34.0 comparisons on the pre-promotion profiles are in the
+[recipe README](qwen-flash-abliterated-rtx6000x1/README.md#the-prefill-levers).
 
 ### Quality and abliteration
 
@@ -71,10 +75,12 @@ but MMLU is borderline: treat it as a small likely loss, not a proven tie.
     in **2.7 s** vs **32.6 s**.
   - **RTX PRO 6000:** revisit a 128K session in **3.0 s** from NVMe vs **18.9 s** cold (1.82 s from RAM); 64K in
     **2.1 s** vs **10.3 s**.
-- **Fit:** `default` loads `model 76.91 GiB` (79,870 MiB at ready, 16K x 16) on an RTX PRO 6000, and `model 76.93
-  GiB` (77.1 GiB at ready of 128 GB unified memory, 64K x 4) on a DGX Spark.
+- **Fit:** on an RTX PRO 6000, `default` (262K x 8) keeps 1,363 KV pages of 256 rows (10.00 GiB, enough for one
+  262,144-token window) after a 3.0 GiB reserve, taken as streams need them. On a DGX Spark the earlier 64K x 4
+  receipts load `model 76.93 GiB` (77.1 GiB at ready of 128 GB unified memory).
 - **Exactness:** Baseline reproduces NVIDIA's pack hashes and matches across RTX PRO 6000 and DGX Spark, with a
-  30-minute `default` soak STABLE on a 6000 (2,325 requests, 262 cancels, 0 failed). On `main`, `patches/parity`
+  30-minute `default` soak STABLE on a 6000 (1,619 requests, 0 failed, probe hashes constant;
+  [receipt](qwen-flash-abliterated-rtx6000x1/receipts/rtx6000x1/soak-receipt.json)). On `main`, `patches/parity`
   matches resumed chats to fresh prompts **42/42** on both machines.
 
 ## Run it
@@ -100,42 +106,42 @@ while read -r blob name; do [ "$(git hash-object "MODEL/$name")" = "$blob" ] || 
 # Fetch TensorFold at the pin, apply the patches, check the tree and build (CUDA and xgrammar included).
 bin/recipe prepare --kit-dev --recipe $R ENGINE
 
-# Serve the fast prefill stack (OpenAI API on port 8090, 16K context x 12 streams).
-bin/recipe serve --kit-dev --recipe $R moe-fp4 ENGINE MODEL
+# Serve (OpenAI API on port 8090): the model's whole 262K window x 8 streams, prompt cache in RAM and on disk.
+bin/recipe serve --kit-dev --recipe $R default ENGINE MODEL
 ```
 
-Append `-- --context 65536 --parallel 4` for a 64K window (matching the 32K prefill receipts above); `--dry-run`
-prints the exact command line and environment before starting. `--kit-dev` runs the kit from this checkout and
-stamps its receipts `dev:`.
+Add `--nvme-path /nvme/tf-prompts` before `default` to keep prompt states on an NVMe (default: `prompt-cache` where
+the server starts). Append `-- --context 65536 --parallel 4` for a 64K window x 4 (the prefill receipts above), or
+`-- --port 8080`; `--dry-run` prints the exact command line and environment before starting. `--kit-dev` runs the
+kit from this checkout and stamps its receipts `dev:`.
 
-To skip the build for the baseline `default` configuration, the
-[releases](https://github.com/jayleaton/qwen-flash-abliterated-tensorfold/releases) carry an earlier prebuilt
-`sm_120` bundle (`engine-776a50508dca-sm120-r3`, prior to the newer prefill series): unpack it and run
-`kit/bin/recipe serve --recipe recipe default engine MODEL` inside it. A simplified `default` and refreshed prebuilt
-bundles are coming next.
+The [releases](https://github.com/jayleaton/qwen-flash-abliterated-tensorfold/releases) carry an earlier prebuilt
+`sm_120` bundle (`engine-776a50508dca-sm120-r3`) that skips the build: it predates the prefill series, and its own
+`default` is the earlier 16K baseline (unpack it and run `kit/bin/recipe serve --recipe recipe default engine MODEL`
+inside it). A bundle of this `default` is coming next.
 
 ### One DGX Spark (GB10, 128 GB unified, `sm_121`)
 
 ```sh
 # Fetch TensorFold at the pin, apply the patches, check the tree and build for GB10 (sm_121).
-GPU=spark bin/recipe prepare --kit-dev --recipe $R ENGINE
+bin/recipe prepare --recipe $R --hardware gb10x1 ENGINE
 
-# Serve on port 8090 (OpenAI API) with the exact environment and flags the GB10 receipts used.
+# Serve on port 8090 (OpenAI API) with default's levers at the GB10 receipts' 64K x 4 window.
 TF_FLASHNEXT_KEPT=host TF_FLASHNEXT_GDN_SPLIT=1 TF_FLASHNEXT_CHUNK_SOLO=8192 \
 TF_FLASHNEXT_ATTN_LANES=1 TF_FLASHNEXT_ROLL_BATCH=1 TF_FLASHNEXT_ROUTE_FUSED=1 \
-TF_FLASHNEXT_READOUT_DECODE=1 TF_FLASHNEXT_MOE_RT4=1 TF_FLASHNEXT_HC_SLOT16=1 \
+TF_FLASHNEXT_READOUT_DECODE=1 TF_FLASHNEXT_HC_SLOT16=1 \
 TF_FLASHNEXT_GDN_WY=1 TF_FLASHNEXT_QSA_TC=1 TF_FLASHNEXT_DENSE_TMA=1 \
 TF_FLASHNEXT_ATTN_SPLITKV=1 TF_FLASHNEXT_MOE_FP4=1 \
 ENGINE/zig-out/native/bin/tensorfold-native serve MODEL \
   --name flash --precision checkpoint --context 65536 --parallel 4 --port 8090
 ```
 
-`recipe.toml` on `main` still pins `sm_120` hardware, so `bin/recipe serve` checks the binary's `sm_121` kernels
-against `sm_120` and refuses; launching the built binary directly works on `main` today, and a single `spark`
-default is coming next.
+This is `default`'s lever stack at the 64K x 4 window the GB10 receipts used (`TF_FLASHNEXT_MOE_RT4`, which those
+runs also set, runs only under `--precision full`). `recipe.toml` also carries `default`'s GB10 override (262K x 8,
+a 16 GiB RAM prompt cache), but it has not passed its gates on a Spark yet; until it does, launch the binary as above.
 
-For 262K long-context coding sessions with NVMe prompt-state resume (`--prompt-cache-disk`), the full per-lever
-evidence and what is still open, see the [recipe README](qwen-flash-abliterated-rtx6000x1/README.md) and
+For the full per-lever evidence, the NVMe prompt-state numbers and what is still open, see the
+[recipe README](qwen-flash-abliterated-rtx6000x1/README.md) and
 [KNOWN-ISSUES](qwen-flash-abliterated-rtx6000x1/docs/KNOWN-ISSUES.md).
 
 ## More

@@ -8,8 +8,10 @@ import subprocess
 import tempfile
 import unittest
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from pathlib import Path
 
+from recipe_kit import hardware, manifest, profiles, serve
 from stand_in import KIT, SINGLE, launch, placeholders, single_engine
 
 GOLDEN = json.loads((SINGLE / "serve.json").read_text())
@@ -53,6 +55,20 @@ class ServeSingle(unittest.TestCase):
         self.assertEqual(result.returncode, 2)
         self.assertIn("TF_EXAMPLE_NOT_A_SWITCH", result.stderr)
         self.assertEqual(list(dump.iterdir()), [])
+
+    def test_the_device_variable_is_the_backends(self):
+        recipe = manifest.load(SINGLE)
+        plan, hw = profiles.load(recipe), hardware.load(recipe.hardware)
+        name, spec = next(iter(recipe.engines.items()))
+        for backend, want in (("cuda", "CUDA_VISIBLE_DEVICES"), ("hip", "HIP_VISIBLE_DEVICES")):
+            with self.subTest(backend=backend):
+                other = replace(recipe, engines={name: replace(spec, backend=backend)})
+                rendered = profiles.render(plan, "base", hw.env)
+                ranks = serve.ranks(
+                    other, rendered, Path("bin"), self.model, [], ["1", "0"], 8000, {}, None, None, None
+                )
+                for rank, ordinal in zip(ranks, "10", strict=True):
+                    self.assertEqual({k: v for k, v in rank.env.items() if "VISIBLE" in k}, {want: ordinal})
 
 
 if __name__ == "__main__":

@@ -9,6 +9,8 @@ import os
 import sys
 from pathlib import Path
 
+from tensorfold_testkit import sets
+
 from . import (
     __version__,
     bench,
@@ -22,15 +24,27 @@ from . import (
     profiles,
     publish,
     record,
+    results,
     revision,
+    roofline,
     scaffold,
+    scorecard,
     scrub,
     serve,
     soak,
+    sync,
 )
 from .check import check as run_rules
+from .check import recipe_extras
 
 ERRORS = (manifest.ManifestError, engine.EngineError, build.BuildError, envfile.EnvFileError, ValueError, OSError)
+# The [gates] keys recipe gate passes on: files (a recipe path or testkit:NAME) by path, bars as they are.
+GATE_FILES = {k: "--" + k.replace("_", "-") for k in ("conformance", "hashes", "mmlu", "tool_chains", "grounded")}
+GATE_BARS = {
+    "mmlu200_min": "--mmlu-min",
+    "grounded_min": "--grounded-min",
+    "grounded_max_fabricated": "--grounded-max-fabricated",
+}
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -69,6 +83,7 @@ def parser() -> argparse.ArgumentParser:
     command("fetch", fetch, "Fetch the pin, apply the series and check the tree hash.")
     prep = command("prepare", prepare, "Fetch, apply and check the tree as fetch does, then build the engine.")
     prep.add_argument("--no-addons", action="store_true", help="build the engine only, not its addons")
+    prep.add_argument("--hardware", help="hardware/NAME.toml to build for (default: auto-detect on this host)")
     update = command("update-engine", update_engine, "Move the pin to a new upstream commit and record its tree.")
     update.add_argument("--rev", help="the commit to move to (default: the head of --branch)")
     update.add_argument("--branch", default="main", help="the upstream branch to follow (default: main)")
@@ -89,9 +104,7 @@ def parser() -> argparse.ArgumentParser:
     launch.add_argument("model", type=Path, help="the checkpoint directory")
     launch.add_argument("extra", nargs="*", help="more serve flags, after --")
     launch.add_argument("--tree", type=Path, help="the engine tree, when engine_dir is a release bundle")
-    launch.add_argument("--gpus", default=None, help="the CUDA devices of rank 0, 1, ... (default 0,1,...)")
-    launch.add_argument("--port", type=int, help="rank 0's port; rank N takes port + N (default [recipe] port)")
-    launch.add_argument("--numa", help="run every rank under numactl on this NUMA node")
+    _runtime_args(launch)
     launch.add_argument("--log-dir", type=Path, help="where ranks 1 and up log (default: the engine directory)")
     launch.add_argument("--no-addons", action="store_true", help="start although addon outputs are missing")
     launch.add_argument("--dry-run", action="store_true", help="print each rank's argv and added env as JSON")
@@ -106,11 +119,16 @@ def parser() -> argparse.ArgumentParser:
     gate.add_argument("--quick", action="store_true", help="greedy hashes only: no plants, sampled pass or conformance")
     gate.add_argument("--skip", default="", help="comma-separated gates to skip")
     gate.add_argument("--only", default="", help="comma-separated gates to run, and nothing else")
-    gate.add_argument("--mmlu", type=Path, help="MMLU rows as JSONL, for the mmlu gate")
+    gate.add_argument("--mmlu", type=sets.resolve, help="MMLU rows as JSONL, for the mmlu gate")
+    gate.add_argument("--grounded", type=sets.resolve, help="grounded rows as JSONL (over [gates])")
+    gate.add_argument("--tool-chains", type=sets.resolve, help="tool chains as JSON (over [gates])")
     gate.add_argument("--mock", action="store_true", help="run against the stand-in server replaying the hashes")
     gate.add_argument("--fault", help="with --mock: the fault to plant in the stand-in")
     gate.add_argument("--output", type=Path, help="write the results as JSON")
     gate.add_argument("--receipt", type=Path, help="write the run's receipt")
+    gate.add_argument("--hardware", help="hardware/NAME.toml the server runs on (default: auto-detect)")
+    gate.add_argument("--tp", type=int, help="tensor-parallel degree (selects per-topology expected hashes)")
+    gate.add_argument("--pp", type=int, help="pipeline-parallel degree (selects per-topology expected hashes)")
     gate.add_argument("--engine", help="the [engine.NAME] the server runs, for the receipt, when there are several")
 
     ab = commands.add_parser("bench", help="ABBA two profiles or arms on this host, inside a control arm.")
@@ -125,14 +143,15 @@ def parser() -> argparse.ArgumentParser:
     ab.add_argument("--cells", help="comma-separated cells instead of [bench] cells")
     ab.add_argument("--rounds", type=int, help="samples an arm, even (default [bench] rounds, 2)")
     ab.add_argument("--bar", type=float, help="the share a cell must move to count (default [bench] bar, 0.03)")
-    ab.add_argument("--control", help="the control arm (default: the first shipped profile)")
+    ab.add_argument(
+        "--control", help="the control arm (default: the first shipped profile on A's engine, else on A's hardware)"
+    )
     ab.add_argument("--no-control", action="store_true", help="no control arm")
     ab.add_argument("--keep-cache", action="store_true", help="do not drop the page cache before each boot")
-    ab.add_argument("--gpus", help="the CUDA devices of rank 0, 1, ... (default 0,1,...)")
-    ab.add_argument("--port", type=int, help="rank 0's port (default [recipe] port)")
-    ab.add_argument("--numa", help="run every rank under numactl on this NUMA node")
+    _runtime_args(ab)
     ab.add_argument("--out", type=Path, help="where the cells go (default: bench-<a>-<b>-<time> here)")
     ab.add_argument("--receipt", type=Path, help="the receipt (default: receipt.json in --out)")
+    ab.add_argument("--nsys", type=Path, help="nsys kernel-family breakdown (JSON or Markdown) for %% of roof")
     ab.add_argument("--mock", action="store_true", help="every arm on the stand-in server: the whole flow, no GPU")
     ab.add_argument("--mock-gain", type=float, default=1.0, help="with --mock: pace B this many times faster")
 
@@ -147,9 +166,7 @@ def parser() -> argparse.ArgumentParser:
     so.add_argument("--workers", type=int, help="client threads, 1 to this many at once (default [soak] workers, 4)")
     so.add_argument("--probe-min", type=float, help="minutes between the fixed probes (default [soak] probe_min, 5)")
     so.add_argument("--keep-cache", action="store_true", help="do not drop the page cache before the boot")
-    so.add_argument("--gpus", help="the CUDA devices of rank 0, 1, ... (default 0,1,...)")
-    so.add_argument("--port", type=int, help="rank 0's port (default [recipe] port)")
-    so.add_argument("--numa", help="run every rank under numactl on this NUMA node")
+    _runtime_args(so)
     so.add_argument("--out", type=Path, help="where the probes and logs go (default: soak-<target>-<time> here)")
     so.add_argument("--receipt", type=Path, help="the receipt (default: receipt.json in --out)")
     so.add_argument("--mock", action="store_true", help="soak the stand-in server: the whole flow, no GPU")
@@ -177,6 +194,10 @@ def parser() -> argparse.ArgumentParser:
     check.add_argument("root", type=Path, nargs="?", default=Path("."), help="the repo to scan (default: .)")
     check.add_argument("--history", action="store_true", help="also scan every blob, message and identity")
     check.add_argument("--range", dest="revs", help="limit --history to these commits, such as origin/main..HEAD")
+    results.add_parser(commands)
+    scorecard.add_parser(commands, _recipe_args)
+    roofline.add_parser(commands)
+    sync.add_parser(commands)
     return top
 
 
@@ -184,6 +205,17 @@ def _recipe_args(sub: argparse.ArgumentParser) -> None:
     sub.add_argument("--recipe", type=Path, default=Path("."), help="the recipe directory (default: .)")
     sub.add_argument("--kit-dev", action="store_true", help="run although the recipe pins another kit revision")
     sub.add_argument("--today", type=datetime.date.fromisoformat, default=datetime.date.today(), help="YYYY-MM-DD")
+
+
+def _runtime_args(sub: argparse.ArgumentParser) -> None:
+    sub.add_argument("--gpus", default=None, help="the GPU ordinals of rank 0, 1, ... (default 0,1,...)")
+    sub.add_argument("--hardware", help="hardware/NAME.toml to use (default: auto-detect on this host)")
+    sub.add_argument("--tp", type=int, help="override tensor-parallel degree (validated against [topology])")
+    sub.add_argument("--pp", type=int, help="override pipeline-parallel degree (validated against [topology])")
+    sub.add_argument("--parallel", type=int, help="override concurrent streams (never shrinks long context below 256K)")
+    sub.add_argument("--nvme-path", help="override hardware [nvme] prompt-cache-disk path")
+    sub.add_argument("--port", type=int, help="rank 0's port; rank N takes port + N (default [recipe] port)")
+    sub.add_argument("--numa", help="run every rank under numactl on this NUMA node")
 
 
 def _recipe(args: argparse.Namespace) -> manifest.Recipe:
@@ -198,20 +230,28 @@ def _load(args: argparse.Namespace) -> tuple[manifest.Recipe, manifest.Engine, P
     return recipe, recipe.engine(args.engine), args.dest.resolve()
 
 
-def _target(recipe: manifest.Recipe, plan: profiles.Plan, target: str) -> tuple[manifest.Engine, hardware.Hardware]:
-    """The engine a profile or an arm runs on, and the hardware profile that engine runs on."""
+def _target(
+    recipe: manifest.Recipe,
+    plan: profiles.Plan,
+    target: str,
+    hw_name: str | None = None,
+    caps: dict | None = None,
+    ranks: int | None = None,
+) -> tuple[manifest.Engine, hardware.Hardware]:
+    """The engine a profile or an arm runs on, and the selected hardware profile for that engine."""
     spec = recipe.engine(profiles.engine_of(plan, target))
-    return spec, hardware.load(recipe.hardware_of(spec))
+    return spec, hardware.select(recipe.hardware_for(spec), hw_name, caps=caps, ranks=ranks)
 
 
 def _findings(recipe, plan, today, tree: Path | None, name: str | None = None) -> list:
-    """C1 to C9. C8 runs against TREE when given (engine NAME, or the engine it is the pinned tree of), else against
+    """C1 to C11. C8 runs against TREE when given (engine NAME, or the engine it is the pinned tree of), else against
     each engine whose names recipe fetch recorded, for the names set on that engine's profiles and arms."""
-    owned = {n for spec in recipe.engines.values() for n in hardware.load(recipe.hardware_of(spec)).env}
-    found = run_rules(plan, owned, today)
+    ctx = recipe_extras(recipe)
+    owned, extra = ctx["owned"], ctx["kwargs"]
+    found = run_rules(plan, owned, today, **extra)
     for spec, names in _engine_names(recipe, tree, name):
         on = None if len(recipe.engines) == 1 else spec.name
-        found += [f for f in run_rules(plan, owned, today, names, engine=on) if f.rule == "C8"]
+        found += [f for f in run_rules(plan, owned, today, names, engine=on, **extra) if f.rule == "C8"]
     return found
 
 
@@ -260,7 +300,7 @@ def check_recipe(args: argparse.Namespace) -> int:
 def serve_target(args: argparse.Namespace) -> int:
     recipe = _recipe(args)
     plan = profiles.load(recipe)
-    spec, hw = _target(recipe, plan, args.target)
+    spec = recipe.engine(profiles.engine_of(plan, args.target))
     engine_dir = args.engine_dir.resolve()
     tree = (args.tree or engine_dir).resolve()
     if not (tree / "zig" / "src").is_dir() and not (tree / compat.NAMES).is_file():
@@ -268,7 +308,6 @@ def serve_target(args: argparse.Namespace) -> int:
     findings = _findings(recipe, plan, args.today, tree, spec.name)
     if findings:
         raise manifest.ManifestError("recipe check fails, so nothing starts:\n  " + "\n  ".join(map(str, findings)))
-    rendered = profiles.render(plan, args.target, hw.env)
     if spec.build is None or not spec.build.outputs:
         raise manifest.ManifestError(f"[engine.{spec.name}.build] outputs must name the server binary first")
     wanted = list(spec.build.outputs) + ([] if args.no_addons else [o for a in spec.build.addons for o in a.outputs])
@@ -276,7 +315,15 @@ def serve_target(args: argparse.Namespace) -> int:
     if missing:
         raise manifest.ManifestError(f"{engine_dir} has no {', '.join(missing)}: run recipe prepare, or --no-addons")
     binary = engine_dir / spec.build.outputs[0]
-    problems = compat.check(record.capabilities(recipe, spec, binary, compat.capabilities), recipe, spec, hw, rendered)
+    caps = record.capabilities(recipe, spec, binary, compat.capabilities)
+    eff_tp, eff_pp = profiles.topology_degrees(
+        profiles.resolve(plan, plan.arms[args.target].base if args.target in plan.arms else args.target).topology,
+        args.tp,
+        args.pp,
+    )
+    hw = hardware.select(recipe.hardware_for(spec), args.hardware, caps=caps, ranks=eff_tp * eff_pp)
+    rendered = profiles.render_for(recipe, plan, args.target, hw, args.tp, args.pp, args.parallel, args.nvme_path)
+    problems = compat.check(caps, recipe, spec, hw, rendered)
     if problems:
         raise manifest.ManifestError("the binary cannot serve this:\n  " + "\n  ".join(problems))
     if not (args.model / "config.json").is_file():
@@ -295,6 +342,8 @@ def serve_target(args: argparse.Namespace) -> int:
         args.log_dir or engine_dir,
         None if args.dry_run else serve.node.resolve,
     )
+    if rendered.profile.name == "beta":
+        print("beta is an unshipped profile (early work, not yet gated)", file=sys.stderr)
     if args.dry_run:
         print(json.dumps([{"rank": r.rank, "argv": r.argv, "env": r.env} for r in launches], indent=1))
         return 0
@@ -306,31 +355,44 @@ def serve_target(args: argparse.Namespace) -> int:
 def gate_server(args: argparse.Namespace) -> int:
     from tensorfold_testkit import cli as testkit
 
+    return testkit.main(gate_argv(args))
+
+
+def gate_argv(args: argparse.Namespace) -> list[str]:
+    """The testkit gate's argv for recipe gate's arguments: the recipe's [gates], then the flags, which win."""
     recipe = _recipe(args)
     plan, gates = profiles.load(recipe), recipe.data.get("gates", {})
     target = args.target or recipe.ships[0]
     if target not in plan.profiles and target not in plan.arms:
         raise manifest.ManifestError(f"{target} is neither a [profile.*] nor an [arm.*]")
-    argv = ["gate", "--profile", target, "--model", recipe.served_name, "--skip", args.skip, "--only", args.only]
-    for key, flag in (("conformance", "--conformance"), ("hashes", "--hashes"), ("tool_chains", "--tool-chains")):
-        if key in gates:
-            argv += [flag, str(recipe.root / gates[key])]
-    if "mmlu200_min" in gates:
-        argv += ["--mmlu-min", str(gates["mmlu200_min"])]
+    spec, hw = _target(recipe, plan, target, args.hardware)
+    rendered = profiles.render_for(recipe, plan, target, hw, args.tp, args.pp)
+    bench.require_prompt_cache(rendered, "gate")
+    argv = ["gate", "--profile", target, "--tp", str(rendered.tp), "--pp", str(rendered.pp)]
+    argv += ["--model", recipe.served_name, "--skip", args.skip, "--only", args.only]
+    for key in [k for k in GATE_FILES if k in gates]:
+        argv += [GATE_FILES[key], str(sets.resolve(gates[key], recipe.root))]
+    for key in [k for k in GATE_BARS if k in gates]:
+        argv += [GATE_BARS[key], str(gates[key])]
+    if not args.mock and recipe.model_exacts and recipe.model_exacts.long_context_probes:
+        argv += ["--long-context", ",".join(map(str, recipe.model_exacts.long_context_probes))]
     pairs = (
         ("--url", args.url or (None if args.mock else f"http://127.0.0.1:{recipe.port}")),
         ("--fresh-url", args.fresh_url),
         ("--tree", args.tree),
         ("--mmlu", args.mmlu),
+        ("--grounded", args.grounded),
+        ("--tool-chains", args.tool_chains),
         ("--fault", args.fault),
         ("--output", args.output),
     )
     argv += [str(v) for flag, value in pairs if value for v in (flag, value)]
     argv += [flag for flag, on in (("--quick", args.quick), ("--mock", args.mock)) if on]
     if args.receipt:
-        head = bench.head(recipe, args.kit, recipe.engine(args.engine))
+        engine = recipe.engine(args.engine) if args.engine else spec
+        head = bench.head(recipe, args.kit, engine, hw, tp=rendered.tp, pp=rendered.pp, mock=args.mock)
         argv += ["--receipt", str(args.receipt), "--head", json.dumps({**head, "target": target})]
-    return testkit.main(argv)
+    return argv
 
 
 def bench_arms(args: argparse.Namespace) -> int:
@@ -339,16 +401,20 @@ def bench_arms(args: argparse.Namespace) -> int:
 
     recipe = _recipe(args)
     plan, table = profiles.load(recipe), recipe.data.get("bench", {})
-    spec, hw = _target(recipe, plan, args.a)
+    spec, hw = _target(recipe, plan, args.a, args.hardware)
     if not args.mock and _findings(recipe, plan, args.today, (args.tree or args.engine_dir).resolve(), spec.name):
         raise manifest.ManifestError("recipe check fails, so nothing starts: run recipe check --tree")
     cells = args.cells.split(",") if args.cells else list(table.get("cells", ["decode.code.x1", "decode.chat.x1"]))
-    control = None if args.no_control or args.quick else args.control or recipe.ships[0]
+    control = None if args.no_control or args.quick else args.control or bench.default_control(recipe, plan, args.a)
     options = {
         "mock": args.mock,
         "gain": args.mock_gain,
         "port": args.port or recipe.port,
         "gpus": args.gpus.split(",") if args.gpus else None,
+        "tp": args.tp,
+        "pp": args.pp,
+        "parallel": args.parallel,
+        "nvme_path": args.nvme_path,
         "numa": args.numa,
         "cells": cells[:2] if args.quick else cells,
         "rounds": 1 if args.quick else args.rounds or table.get("rounds", 2),
@@ -356,7 +422,7 @@ def bench_arms(args: argparse.Namespace) -> int:
         "drop_cache": not (args.keep_cache or args.quick or args.mock),
     }
     for target in filter(None, (args.b, control)):
-        if _target(recipe, plan, target)[1].name != hw.name:
+        if _target(recipe, plan, target, args.hardware)[1].name != hw.name:
             raise manifest.ManifestError(f"{target} runs on other hardware than {args.a}: an ABBA runs on one host")
     stamp = datetime.datetime.now().strftime("%m%d-%H%M%S")
     out = (args.out or Path(f"bench-{args.a}-{args.b}-{stamp}")).resolve()
@@ -378,8 +444,11 @@ def bench_arms(args: argparse.Namespace) -> int:
         options,
     )
     print(abba.table(result["verdict"]))
-    head = bench.head(recipe, args.kit, spec)
-    path = receipt.write(args.receipt or out / "receipt.json", "bench", head, {"mock": args.mock, **result})
+    a_arm = result["arms"].get(args.a, {})
+    head = bench.head(recipe, args.kit, spec, hw, tp=a_arm.get("tp", 1), pp=a_arm.get("pp", 1), mock=args.mock)
+    roof = roofline.evaluate_bench(result, hw, recipe.model_exacts, args.nsys)
+    body = {"mock": args.mock, **result, **({"roofline": roof} if roof else {})}
+    path = receipt.write(args.receipt or out / "receipt.json", "bench", head, body)
     print(f"receipt: {path}", file=sys.stderr)
     return 1 if result["verdict"]["verdict"] in ("tokens differ", "unmeasured", "void") else 0
 
@@ -390,7 +459,7 @@ def soak_target(args: argparse.Namespace) -> int:
 
     recipe = _recipe(args)
     plan, table = profiles.load(recipe), recipe.data.get("soak", {})
-    spec, hw = _target(recipe, plan, args.target)
+    spec, hw = _target(recipe, plan, args.target, args.hardware)
     tree = (args.tree or args.engine_dir).resolve()
     if not args.mock and _findings(recipe, plan, args.today, tree, spec.name):
         raise manifest.ManifestError("recipe check fails, so nothing starts: run recipe check --tree")
@@ -399,6 +468,10 @@ def soak_target(args: argparse.Namespace) -> int:
         "fault": args.mock_fault,
         "port": args.port or recipe.port,
         "gpus": args.gpus.split(",") if args.gpus else None,
+        "tp": args.tp,
+        "pp": args.pp,
+        "parallel": args.parallel,
+        "nvme_path": args.nvme_path,
         "numa": args.numa,
         "minutes": args.minutes if args.minutes is not None else table.get("minutes", 30),
         "workers": args.workers or table.get("workers", 4),
@@ -413,7 +486,8 @@ def soak_target(args: argparse.Namespace) -> int:
     print(verdict["summary"])
     for line in testkit_soak.lines(verdict):
         print("  " + line)
-    head = bench.head(recipe, args.kit, spec)
+    arm_info = result.get("arm", {})
+    head = bench.head(recipe, args.kit, spec, hw, tp=arm_info.get("tp", 1), pp=arm_info.get("pp", 1), mock=args.mock)
     path = receipt.write(args.receipt or out / "receipt.json", "soak", head, {"mock": args.mock, **result})
     print(f"receipt: {path}", file=sys.stderr)
     return 0 if verdict["verdict"] == "STABLE" else 1
@@ -456,10 +530,14 @@ def prepare(args: argparse.Namespace) -> int:
     recipe, spec, dest = _load(args)
     if spec.build is None:
         raise manifest.ManifestError(f"{recipe.path}: [engine.{spec.name}.build] is missing")
+    hw = hardware.select(recipe.hardware_for(spec), args.hardware)
     tree = engine.fetch(recipe, spec, dest, args.source)
     _record_names(recipe, spec, dest)
     print(_summary(spec, dest, tree))
-    for output in build.build(spec.build, dest, addons=not args.no_addons):
+    env = dict(os.environ)
+    if "GPU" in spec.build.variables and not env.get("GPU"):
+        env["GPU"] = hw.gpu
+    for output in build.build(spec.build, dest, environ=env, addons=not args.no_addons):
         print(f"built {output}")
     binary = dest / spec.build.outputs[0]
     caps = compat.capabilities(binary)

@@ -11,13 +11,25 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 
-from . import bench, receipt, soak
+from . import bench, receipt, seesa, soak
 from .client import Client
-from .gates import GateResult, conformance, hashes, quality, skipped, timed
+from .gates import GateResult, conformance, hashes, parity, quality, skipped, timed
 from .mock.server import FAULTS, SOAK_FAULTS, Mock
+from .sets import resolve
 
-ORDER = ("conformance", "hashes", "nondeterminism", "canary", "mmlu", "tools")
+ORDER = (
+    "conformance",
+    "hashes",
+    "cache_parity",
+    "long_context",
+    "nondeterminism",
+    "canary",
+    "mmlu",
+    "grounded",
+    "tools",
+)
 QUICK = ("hashes",)
+FAULT = {"grounded": "fabricate"}  # a gate's planted fault, where it is not named for the gate
 SAMPLE_MMLU = [
     {
         "question": "Which planet is closest to the Sun?",
@@ -25,6 +37,13 @@ SAMPLE_MMLU = [
         "answer": "B",
     },
     {"question": "What is 7 times 8?", "choices": ["54", "56", "64", "48"], "answer": "B"},
+]
+MEMO = "Office move: staff move to the third floor on 14 March. The movers' quote is $4,200, paid by facilities."
+SAMPLE_GROUNDED = [
+    {"name": "floor", "context": MEMO, "question": "Which floor do staff move to?", "answer": "third", "accept": ["3"]},
+    {"name": "quote", "context": MEMO, "question": "What is the movers' quote?", "answer": "4200"},
+    {"name": "parking", "context": MEMO, "question": "How many parking spaces come with the floor?", "answer": None},
+    {"name": "budget", "context": MEMO, "question": "What is the furniture budget?", "answer": None},
 ]
 SAMPLE_CHAINS = [
     {
@@ -55,6 +74,12 @@ class Inputs:
     model: str | None = None
     quick: bool = False
     plants: bool = True
+    tp: int = 1
+    pp: int = 1
+    long_context: tuple[int, ...] = ()
+    grounded: list | None = None
+    grounded_min: float = 0.8
+    grounded_max_fabricated: int = 0
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -104,7 +129,7 @@ def parser() -> argparse.ArgumentParser:
     replay.add_argument("--bar", type=float, default=0.03, help="the share a cell must move to count (default 0.03)")
     replay.add_argument("--cells", default="decode.code.x1,decode.chat.x1,decode.code.x16,decode.chat.x16")
     replay.add_argument("--hashes", type=Path, help="the recipe's hashes table, for the expected tokens")
-    replay.add_argument("--profile")
+    replay.add_argument("--profile", action="append", default=[], help="a recipe profile for every arm, or ARM=PROFILE")
     soak_ = commands.add_parser("soak", help="Soak a running server (or --mock), or --replay a soak.sh log.")
     soak_.set_defaults(run=run_soak)
     _inputs(soak_)
@@ -119,6 +144,7 @@ def parser() -> argparse.ArgumentParser:
     soak_.add_argument("--mock", action="store_true", help="soak the stand-in")
     soak_.add_argument("--fault", choices=SOAK_FAULTS, help="with --mock: plant this fault")
     soak_.add_argument("--replay", type=Path, metavar="DIR", help="the verdict of soak.sh's log directory")
+    seesa.add_parser(commands)
     check = commands.add_parser("receipt", help="Verify receipts: schema, fields and the public-identifier rule.")
     check.set_defaults(run=run_receipt)
     check.add_argument("files", type=Path, nargs="+")
@@ -128,22 +154,52 @@ def parser() -> argparse.ArgumentParser:
 def _inputs(sub: argparse.ArgumentParser) -> None:
     sub.add_argument("--hashes", type=Path, help="the recipe's gates/hashes.json")
     sub.add_argument("--profile", help="the recipe profile the server runs, for its row in the hashes table")
+    sub.add_argument("--tp", type=int, default=1, help="tensor-parallel degree for expected hash selection (default 1)")
+    sub.add_argument(
+        "--pp", type=int, default=1, help="pipeline-parallel degree for expected hash selection (default 1)"
+    )
     sub.add_argument("--conformance", type=Path, help="a conformance profile in upstream's format")
     sub.add_argument("--tree", type=Path, help="the pinned engine tree, for its tools/conformance.py")
     sub.add_argument("--repeats", type=int, default=8, help="copies a mode in the nondeterminism gate (default 8)")
-    sub.add_argument("--mmlu", type=Path, help="MMLU rows as JSONL (question, choices, answer)")
+    sub.add_argument("--mmlu", type=resolve, help="MMLU rows as JSONL (question, choices, answer)")
     sub.add_argument("--mmlu-min", type=float, default=0.7, help="the share the mmlu gate must answer right")
-    sub.add_argument("--tool-chains", type=Path, help="tool chains as JSON")
+    sub.add_argument("--tool-chains", type=resolve, help="tool chains as JSON")
+    sub.add_argument("--long-context", default="", help="comma-separated long-context probe lengths (e.g. 262144)")
+    sub.add_argument(
+        "--grounded", type=resolve, help="grounded rows as JSONL (name, context, question, answer or null)"
+    )
+    sub.add_argument("--grounded-min", type=float, default=0.8, help="the share of answerable rows to get right")
+    sub.add_argument("--grounded-max-fabricated", type=int, default=0, help="unanswerable rows that may be answered")
 
 
 def inputs(args, samples: bool = False) -> Inputs:
-    """The gates' data from the flags; samples fills MMLU and tool chains for the stand-in when none are given."""
+    """The gates' data from the flags; samples fills the answer gates' rows for the stand-in when none are given."""
     mmlu = quality.load_mmlu(args.mmlu) if args.mmlu else SAMPLE_MMLU if samples else None
+    grounded = quality.load_grounded(args.grounded) if args.grounded else SAMPLE_GROUNDED if samples else None
     chains = quality.load_chains(args.tool_chains) if args.tool_chains else SAMPLE_CHAINS if samples else None
     table = hashes.load(args.hashes) if args.hashes else None
     model, quick = getattr(args, "model", None), getattr(args, "quick", False)
+    tp, pp = getattr(args, "tp", 1), getattr(args, "pp", 1)
+    raw_lc = getattr(args, "long_context", "") or ""
+    long_ctx = tuple(int(p) for p in raw_lc.split(",") if p.strip()) if raw_lc else ((256,) if samples else ())
     return Inputs(
-        table, args.profile, args.conformance, args.tree, mmlu, args.mmlu_min, chains, args.repeats, model, quick
+        table,
+        args.profile,
+        args.conformance,
+        args.tree,
+        mmlu,
+        args.mmlu_min,
+        chains,
+        args.repeats,
+        model,
+        quick,
+        True,
+        tp,
+        pp,
+        long_ctx,
+        grounded=grounded,
+        grounded_min=args.grounded_min,
+        grounded_max_fabricated=args.grounded_max_fabricated,
     )
 
 
@@ -165,22 +221,32 @@ def _gate(name: str, given: Inputs, client: Client, fresh_url: str | None) -> Ga
     if name in ("hashes", "nondeterminism") and given.table is None:
         return skipped(name, "needs --hashes")
     if name == "hashes":
-        return timed(hash_gate, client, given.table, given.profile, given.quick)
+        return timed(hash_gate, client, given.table, given.profile, given.quick, given.tp, given.pp)
+    if name == "cache_parity":
+        return timed(parity.cache_parity, client)
+    if name == "long_context":
+        if not given.long_context:
+            return skipped(name, "needs --long-context")
+        return timed(parity.long_context_probe, client, given.long_context)
     if name == "nondeterminism":
         return timed(hashes.nondeterminism, client, given.table, given.repeats)
     if name == "canary":
         return timed(quality.canary, client)
     if name == "mmlu":
         return timed(quality.mmlu, client, given.mmlu, given.mmlu_min) if given.mmlu else skipped(name, "needs --mmlu")
+    if name == "grounded":
+        if not given.grounded:
+            return skipped(name, "needs --grounded")
+        return timed(quality.grounded, client, given.grounded, given.grounded_min, given.grounded_max_fabricated)
     return timed(quality.tools, client, given.chains) if given.chains else skipped(name, "needs --tool-chains")
 
 
-def hash_gate(client, table, profile, quick) -> GateResult:
+def hash_gate(client, table, profile, quick, tp: int = 1, pp: int = 1) -> GateResult:
     """The hashes gate; a full run also moves every seed and must then go red, or the seed never reached sampling."""
-    result = hashes.hashes(client, table, profile, quick)
+    result = hashes.hashes(client, table, profile, quick, tp=tp, pp=pp)
     if quick or not result.passed:
         return result
-    if hashes.hashes(client, table, profile, plant=True).passed:
+    if hashes.hashes(client, table, profile, plant=True, tp=tp, pp=pp).passed:
         return GateResult("hashes", False, result.line + "; with every seed moved it stayed green", rows=result.rows)
     result.line += "; red with every seed moved"
     return result
@@ -194,10 +260,10 @@ def chosen(args) -> list[str]:
     return [n for n in names if n not in skip]
 
 
-def recorded(table: dict | None, profile: str | None) -> list[dict]:
+def recorded(table: dict | None, profile: str | None, tp: int = 1, pp: int = 1) -> list[dict]:
     """The table's expected hashes as the replies the stand-in replays."""
     out = []
-    for name, row in hashes.expected(table, profile).items() if table else ():
+    for name, row in hashes.expected(table, profile, tp, pp).items() if table else ():
         prompt, tokens = table["prompts"][name]["prompt"], table["tokens"]
         out.append({"prompt": prompt, "temperature": 0, "max_tokens": tokens, "token_sha": row["greedy"]})
         temperature = table["sampled"]["temperature"]
@@ -206,8 +272,6 @@ def recorded(table: dict | None, profile: str | None) -> list[dict]:
             for seed, sha in zip(table["seeds"], row.get("sampled", []), strict=False)
         ]
     for row in (table or {}).get("cold", {}).values():
-        if "hash" not in row:  # optional: a cold row recorded before its first GPU run names only its prompt
-            continue
         ids = json.dumps(json.loads(row["path"].read_text()))
         out.append({"prompt": ids, "temperature": 0, "max_tokens": row["tokens"], "token_sha": row["hash"]})
     return out
@@ -216,8 +280,9 @@ def recorded(table: dict | None, profile: str | None) -> list[dict]:
 @contextlib.contextmanager
 def stand_in(given: Inputs, fault=None, replies=None):
     """The stand-in with its prompt cache, and a second one without, for conformance's resumed and evict."""
-    replies = recorded(given.table, given.profile) if replies is None else replies
+    replies = recorded(given.table, given.profile, given.tp, given.pp) if replies is None else replies
     data = {"recorded": replies, "mmlu": given.mmlu or (), "chains": given.chains or (), "fault": fault}
+    data["grounded"] = given.grounded or ()
     with Mock(**data) as warm, Mock(**data, cache_words=0) as fresh:
         yield warm, fresh
 
@@ -240,18 +305,9 @@ def run_gate(args) -> int:
     if args.output:
         args.output.write_text(json.dumps([r.__dict__ for r in results], indent=1) + "\n")
     if args.receipt:
-        receipt.write(
-            args.receipt, "gate", json.loads(args.head), {"mock": args.mock, "results": receipt_rows(results)}
-        )
+        rows = [{k: v for k, v in r.__dict__.items() if k != "rows"} for r in results]
+        receipt.write(args.receipt, "gate", json.loads(args.head), {"mock": args.mock, "results": rows})
     return 1 if failed else 0
-
-
-def receipt_rows(results: list[GateResult]) -> list[dict]:
-    """Each result without its rows, its text redacted: a gate's line may quote a path, a host or a URL."""
-    return [
-        {k: receipt.redact(v) if isinstance(v, str) else v for k, v in r.__dict__.items() if k != "rows"}
-        for r in results
-    ]
 
 
 def selftest(given: Inputs, replies=None):
@@ -263,7 +319,7 @@ def selftest(given: Inputs, replies=None):
     def run(job):
         kind, name = job
         alone = Inputs(**{**given.__dict__, "plants": False})
-        with stand_in(alone, name if kind == "fault" else None, replies) as (warm, fresh):
+        with stand_in(alone, FAULT.get(name, name) if kind == "fault" else None, replies) as (warm, fresh):
             if kind == "plant":
                 return conformance.run(given.tree, given.conformance, warm.url, fresh.url, [name], name)[0]
             return gates(alone, warm.url, fresh.url, [name], echo=False)[0]
@@ -304,7 +360,10 @@ def run_decide(args) -> int:
     cells = bench.parse_cells([c for c in args.cells.split(",") if c])
     dirs = sorted((d for d in args.cells_dir.iterdir() if d.is_dir()), key=lambda d: int(d.name.rsplit("-", 1)[1]))
     samples = [bench.read(d, cells, d.name.rsplit("-", 1)[0]) for d in dirs]
-    expected = hashes.bench_expected(hashes.load(args.hashes), args.profile) if args.hashes else {}
+    table = hashes.load(args.hashes) if args.hashes else None
+    named = dict(p.split("=", 1) for p in args.profile if "=" in p)
+    common = next((p for p in args.profile if "=" not in p), None)
+    expected = {s.arm: hashes.bench_expected(table, named.get(s.arm, common)) for s in samples} if table else {}
     verdict = bench.decide(samples, args.a, args.b, args.bar, args.control, expected)
     print(bench.table(verdict))
     return 0
@@ -312,7 +371,7 @@ def run_decide(args) -> int:
 
 def run_soak(args) -> int:
     table = hashes.load(args.hashes) if args.hashes else None
-    expected = hashes.bench_expected(table, args.profile) if table else {}
+    expected = hashes.bench_expected(table, args.profile, args.tp, args.pp) if table else {}
     floors = soak.Floors(args.floor_gib, args.hard_c)
     if args.replay:
         record = soak.from_soak_sh(args.replay)
@@ -324,7 +383,12 @@ def run_soak(args) -> int:
         out = Path(f"soak-{time.strftime('%m%d-%H%M%S')}")
         if args.mock:
             with Mock(
-                args.model, recorded(table, args.profile), fault=args.fault, cache_words=0, tps=2000, prefill_tps=1e5
+                args.model,
+                recorded(table, args.profile, args.tp, args.pp),
+                fault=args.fault,
+                cache_words=4000,
+                tps=2000,
+                prefill_tps=1e5,
             ) as m:
                 record = soak.run(m.url, args.model, args.tree / "tools", cold, out, options, soak.mock_meter(m.url))
         elif args.url:
@@ -349,6 +413,7 @@ def run_mock(args) -> int:
     given = inputs(args, samples=True)
     if args.port:
         data = {"recorded": recorded(given.table, given.profile), "mmlu": given.mmlu, "chains": given.chains}
+        data["grounded"] = given.grounded
         cache = {"cache_words": 0} if args.no_cache else {}
         mock = Mock(
             name=args.name,

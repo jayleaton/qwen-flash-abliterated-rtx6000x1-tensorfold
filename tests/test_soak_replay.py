@@ -60,13 +60,14 @@ class Hardware(unittest.TestCase):
         }
         self.assertEqual(got, want)
 
-    def test_a_single_card_profile_carries_no_comm_env(self):
-        single = hardware.load("rtx6000x1")
-        self.assertEqual((single.ranks, single.transport, single.env), (1, "none", {}))
-
     def test_a_node_without_a_roce_link_refuses(self):
         with tempfile.TemporaryDirectory() as sys_root, self.assertRaises(hardware.ManifestError):
             node.resolve(hardware.load("gb10x2").env, Path(sys_root))
+
+    def test_every_shipped_profile_loads(self):
+        for path in sorted(hardware.HARDWARE_DIR.glob("*.toml")):
+            with self.subTest(profile=path.stem):
+                self.assertEqual(hardware.load(path.stem).name, path.stem)
 
 
 if __name__ == "__main__":

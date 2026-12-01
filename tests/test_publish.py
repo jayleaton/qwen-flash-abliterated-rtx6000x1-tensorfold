@@ -93,6 +93,65 @@ class Publish(unittest.TestCase):
             self.assertIn(f"== {rule}\n{name}:1:", out)
         self.assertNotIn("results/raw/run-1.md", out)
 
+    def test_publish_recipe_in_subdirectory_with_host_kit_and_root_local_list(self):
+        copy_repo = self.base / "copy-repo"
+        sub = copy_repo / "my-recipe"
+        toml = HEAD.replace('rev = "' + "c" * 40 + '"', f'rev = "{self.kit_rev}"')
+        toml += f'[engine.cuda]\nrepo = "https://github.com/example/TensorFold.git"\nrev = "{"a" * 40}"\n'
+        toml += f'tree = "{"b" * 40}"\n\n[publish]\nexclude = ["results/raw/"]\n'
+        repo_files = {
+            "kit/recipe_kit/__init__.py": '__version__ = "0.2.12"\n',
+            ".gitignore": ".check-public.local\n",
+            "my-recipe/recipe.toml": toml,
+            "my-recipe/README.md": "# Hosted recipe\n",
+            "my-recipe/results/summary.md": "ok\n",
+            "my-recipe/results/raw/private.md": "10." + "0.0.9\n",
+        }
+        for name, text in repo_files.items():
+            path = copy_repo / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(text)
+        git(copy_repo, "init", "-q")
+        git(copy_repo, "add", ".")
+        git(copy_repo, "commit", "-qm", "hosted recipe")
+        (copy_repo / ".check-public.local").write_text("coral" + "reef\n")
+
+        dest = self.base / "pub-sub"
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+            code = cli.main(["publish", "--recipe", str(sub), "--kit-dev", str(dest)])
+        self.assertEqual(code, 0, out.getvalue())
+        self.assertTrue((dest / "recipe.toml").is_file())
+        self.assertTrue((dest / "README.md").is_file())
+        self.assertTrue((dest / "kit" / "recipe").is_file())
+        self.assertFalse((dest / "results" / "raw" / "private.md").exists())
+        self.assertFalse((dest / "kit" / "recipe_kit").exists())
+
+        # Root .check-public.local catches leaks inside the subdirectory
+        (sub / "README.md").write_text("hosted on " + "coral" + "reef\n")
+        git(copy_repo, "commit", "-qam", "leak")
+        dest2 = self.base / "pub-sub-leak"
+        out2 = io.StringIO()
+        with contextlib.redirect_stdout(out2), contextlib.redirect_stderr(io.StringIO()):
+            code2 = cli.main(["publish", "--recipe", str(sub), "--kit-dev", str(dest2)])
+        self.assertEqual(code2, 1)
+        self.assertFalse(dest2.exists())
+        self.assertIn("local list (.check-public.local)", out2.getvalue())
+
+    def test_publish_with_kit_rev_self_packs_clean_kit_head(self):
+        toml = HEAD.replace('rev = "' + "c" * 40 + '"', 'rev = "self"')
+        toml += f'[engine.cuda]\nrepo = "https://github.com/example/TensorFold.git"\nrev = "{"a" * 40}"\n'
+        toml += f'tree = "{"b" * 40}"\n\n[publish]\nexclude = ["results/raw/", "notes/*.txt"]\n'
+        self.commit({"recipe.toml": toml})
+        dest = self.base / "pub-self"
+        # Fake a clean KIT_ROOT HEAD via publish.revision.current
+        from unittest import mock
+
+        with mock.patch.object(publish.revision, "current", return_value=(self.kit_rev, "")):
+            code, out = self.publish(dest)
+        self.assertEqual(code, 0, out)
+        self.assertTrue((dest / "kit" / f"tensorfold-recipe-kit-{self.kit_rev[:12]}.tar.gz").is_file())
+
 
 if __name__ == "__main__":
     unittest.main()

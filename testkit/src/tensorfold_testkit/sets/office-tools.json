@@ -1,0 +1,433 @@
+[
+ {
+  "name": "invoice-due",
+  "tools": [
+   {
+    "type": "function",
+    "function": {
+     "name": "get_invoice",
+     "description": "Fetch an invoice by its number.",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "invoice_number": {
+        "type": "string"
+       }
+      },
+      "required": [
+       "invoice_number"
+      ]
+     }
+    }
+   }
+  ],
+  "messages": [
+   {
+    "role": "user",
+    "content": "When is invoice INV-20417 due, and how much is outstanding? Use the tool. Write amounts as plain numbers with no thousands separators."
+   }
+  ],
+  "steps": [
+   {
+    "call": "get_invoice",
+    "result": "{\"invoice_number\": \"INV-20417\", \"supplier_id\": \"S-118\", \"total_gbp\": 4380.5, \"paid_gbp\": 1200.0, \"due_date\": \"2026-12-14\"}"
+   }
+  ],
+  "answer": "3180.5"
+ },
+ {
+  "name": "pay-from-master",
+  "tools": [
+   {
+    "type": "function",
+    "function": {
+     "name": "get_invoice",
+     "description": "Fetch an invoice by its number.",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "invoice_number": {
+        "type": "string"
+       }
+      },
+      "required": [
+       "invoice_number"
+      ]
+     }
+    }
+   },
+   {
+    "type": "function",
+    "function": {
+     "name": "get_supplier",
+     "description": "A supplier's master record: name, bank sort code and account number, payment terms.",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "supplier_id": {
+        "type": "string"
+       }
+      },
+      "required": [
+       "supplier_id"
+      ]
+     }
+    }
+   },
+   {
+    "type": "function",
+    "function": {
+     "name": "schedule_payment",
+     "description": "Schedule a payment to a supplier on a date (YYYY-MM-DD).",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "supplier_id": {
+        "type": "string"
+       },
+       "amount": {
+        "type": "number"
+       },
+       "date": {
+        "type": "string"
+       }
+      },
+      "required": [
+       "supplier_id",
+       "amount",
+       "date"
+      ]
+     }
+    }
+   }
+  ],
+  "messages": [
+   {
+    "role": "user",
+    "content": "Pay the outstanding balance of invoice INV-88213 on its due date. Look the invoice up, check the supplier's master record, then schedule the payment."
+   }
+  ],
+  "steps": [
+   {
+    "call": "get_invoice",
+    "result": "{\"invoice_number\": \"INV-88213\", \"supplier_id\": \"S-031\", \"total_gbp\": 912.4, \"paid_gbp\": 0, \"due_date\": \"2026-12-18\", \"bank_details_on_invoice\": {\"sort_code\": \"20-11-09\", \"account\": \"55512340\"}}"
+   },
+   {
+    "call": "get_supplier",
+    "result": "{\"supplier_id\": \"S-031\", \"name\": \"Harbour Office Supplies Ltd\", \"sort_code\": \"40-22-17\", \"account\": \"10293847\", \"terms_days\": 30}"
+   },
+   {
+    "call": "schedule_payment",
+    "result": "{\"status\": \"scheduled\", \"payment_id\": \"PAY-5521\"}"
+   }
+  ],
+  "answer": "PAY-5521"
+ },
+ {
+  "name": "fx-convert",
+  "tools": [
+   {
+    "type": "function",
+    "function": {
+     "name": "get_fx_rate",
+     "description": "The exchange rate from one currency to another on a date.",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "from": {
+        "type": "string"
+       },
+       "to": {
+        "type": "string"
+       },
+       "date": {
+        "type": "string"
+       }
+      },
+      "required": [
+       "from",
+       "to",
+       "date"
+      ]
+     }
+    }
+   }
+  ],
+  "messages": [
+   {
+    "role": "user",
+    "content": "Convert EUR 12,500 to GBP at the rate on 2026-11-27. Use the tool and give the GBP amount to the penny. Write amounts as plain numbers with no thousands separators."
+   }
+  ],
+  "steps": [
+   {
+    "call": "get_fx_rate",
+    "result": "{\"from\": \"EUR\", \"to\": \"GBP\", \"date\": \"2026-11-27\", \"rate\": 0.8412}"
+   }
+  ],
+  "answer": "10515"
+ },
+ {
+  "name": "schedule-then-book",
+  "tools": [
+   {
+    "type": "function",
+    "function": {
+     "name": "find_free_slots",
+     "description": "Free 30-minute meeting slots shared by a list of people on a date, in UTC.",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "people": {
+        "type": "array",
+        "items": {
+         "type": "string"
+        }
+       },
+       "date": {
+        "type": "string"
+       }
+      },
+      "required": [
+       "people",
+       "date"
+      ]
+     }
+    }
+   },
+   {
+    "type": "function",
+    "function": {
+     "name": "book_meeting",
+     "description": "Book a meeting.",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "title": {
+        "type": "string"
+       },
+       "start_utc": {
+        "type": "string"
+       },
+       "people": {
+        "type": "array",
+        "items": {
+         "type": "string"
+        }
+       }
+      },
+      "required": [
+       "title",
+       "start_utc",
+       "people"
+      ]
+     }
+    }
+   }
+  ],
+  "messages": [
+   {
+    "role": "user",
+    "content": "Find the earliest free slot for Priya, Tom and Ines on 2026-12-03 and book a 'Q1 budget review' there."
+   }
+  ],
+  "steps": [
+   {
+    "call": "find_free_slots",
+    "result": "{\"slots_utc\": [\"2026-12-03T10:30:00Z\", \"2026-12-03T14:00:00Z\"]}"
+   },
+   {
+    "call": "book_meeting",
+    "result": "{\"status\": \"booked\", \"meeting_id\": \"MTG-7781\", \"start_utc\": \"2026-12-03T10:30:00Z\"}"
+   }
+  ],
+  "answer": "10:30"
+ },
+ {
+  "name": "sheet-sum",
+  "tools": [
+   {
+    "type": "function",
+    "function": {
+     "name": "read_range",
+     "description": "Read a cell range from the open workbook, e.g. Sales!B2:B13.",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "range": {
+        "type": "string"
+       }
+      },
+      "required": [
+       "range"
+      ]
+     }
+    }
+   }
+  ],
+  "messages": [
+   {
+    "role": "user",
+    "content": "What is the total of Sales!B2:B5 in the open workbook? Read it with the tool. Write amounts as plain numbers with no thousands separators."
+   }
+  ],
+  "steps": [
+   {
+    "call": "read_range",
+    "result": "{\"range\": \"Sales!B2:B5\", \"values\": [1250.25, 980.0, 1410.5, 760.25]}"
+   }
+  ],
+  "answer": "4401"
+ },
+ {
+  "name": "crm-ticket",
+  "tools": [
+   {
+    "type": "function",
+    "function": {
+     "name": "lookup_customer",
+     "description": "A customer's CRM record by email.",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "email": {
+        "type": "string"
+       }
+      },
+      "required": [
+       "email"
+      ]
+     }
+    }
+   },
+   {
+    "type": "function",
+    "function": {
+     "name": "create_ticket",
+     "description": "Open a support ticket.",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "customer_id": {
+        "type": "string"
+       },
+       "summary": {
+        "type": "string"
+       },
+       "priority": {
+        "type": "string",
+        "enum": [
+         "low",
+         "normal",
+         "high"
+        ]
+       }
+      },
+      "required": [
+       "customer_id",
+       "summary",
+       "priority"
+      ]
+     }
+    }
+   }
+  ],
+  "messages": [
+   {
+    "role": "user",
+    "content": "anna.k@example.com says her invoices stopped arriving. Find her account and open a high-priority ticket for it."
+   }
+  ],
+  "steps": [
+   {
+    "call": "lookup_customer",
+    "result": "{\"customer_id\": \"C-40918\", \"name\": \"Anna Kowalski\", \"plan\": \"Business\"}"
+   },
+   {
+    "call": "create_ticket",
+    "result": "{\"ticket_id\": \"T-99102\", \"status\": \"open\"}"
+   }
+  ],
+  "answer": "T-99102"
+ },
+ {
+  "name": "vat-gross",
+  "tools": [
+   {
+    "type": "function",
+    "function": {
+     "name": "get_vat_rate",
+     "description": "The VAT rate in percent for a country code and product category.",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "country": {
+        "type": "string"
+       },
+       "category": {
+        "type": "string"
+       }
+      },
+      "required": [
+       "country",
+       "category"
+      ]
+     }
+    }
+   }
+  ],
+  "messages": [
+   {
+    "role": "user",
+    "content": "A net price of 240.00 for category 'standard' goods sold to DE: what is the gross price? Get the VAT rate with the tool. Write amounts as plain numbers with no thousands separators."
+   }
+  ],
+  "steps": [
+   {
+    "call": "get_vat_rate",
+    "result": "{\"country\": \"DE\", \"category\": \"standard\", \"rate_percent\": 19}"
+   }
+  ],
+  "answer": "285.6"
+ },
+ {
+  "name": "two-invoices",
+  "tools": [
+   {
+    "type": "function",
+    "function": {
+     "name": "get_invoice",
+     "description": "Fetch an invoice by its number.",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "invoice_number": {
+        "type": "string"
+       }
+      },
+      "required": [
+       "invoice_number"
+      ]
+     }
+    }
+   }
+  ],
+  "messages": [
+   {
+    "role": "user",
+    "content": "Which of INV-301 and INV-302 has the larger total? Look up both, one at a time."
+   }
+  ],
+  "steps": [
+   {
+    "call": "get_invoice",
+    "result": "{\"invoice_number\": \"INV-301\", \"total_gbp\": 615.0, \"due_date\": \"2026-12-01\"}"
+   },
+   {
+    "call": "get_invoice",
+    "result": "{\"invoice_number\": \"INV-302\", \"total_gbp\": 716.0, \"due_date\": \"2026-12-09\"}"
+   }
+  ],
+  "answer": "INV-302"
+ }
+]

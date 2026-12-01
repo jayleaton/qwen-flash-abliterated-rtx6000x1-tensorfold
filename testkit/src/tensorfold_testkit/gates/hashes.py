@@ -11,6 +11,7 @@ cold cell to bench_cache's checks instead of this hash.
 
 from __future__ import annotations
 
+import base64
 import json
 import re
 from pathlib import Path
@@ -19,7 +20,8 @@ from ..client import Client, Reply
 from . import GateResult
 
 HEX = re.compile(r"[0-9a-f]{12}|[0-9a-f]{64}")
-PATHS = {"chat": "/v1/chat/completions", "completion": "/v1/completions"}
+PATHS = {"chat": "/v1/chat/completions", "completion": "/v1/completions", "image": "/v1/chat/completions"}
+IMAGE_MIME = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".webp": "image/webp"}
 
 
 class TableError(ValueError):
@@ -38,7 +40,13 @@ def load(path: Path) -> dict:
             raise TableError(f"{path}: no {key}")
     for name, prompt in table["prompts"].items():
         if prompt.get("kind") not in PATHS or not isinstance(prompt.get("prompt"), str):
-            raise TableError(f"{path}: prompt {name} needs kind chat or completion and a prompt")
+            raise TableError(f"{path}: prompt {name} needs kind chat, completion or image and a prompt")
+        if prompt["kind"] == "image":
+            img = prompt.get("image")
+            if not isinstance(img, str) or not img:
+                raise TableError(f"{path}: image prompt {name} needs an image path or data URL")
+            if not img.startswith("data:"):
+                prompt["image_path"] = Path(path).parent / img
     for profile, rows in table["expected"].items():
         for name, row in rows.items():
             if name not in table["prompts"]:
@@ -56,17 +64,53 @@ def load(path: Path) -> dict:
     return table
 
 
-def bench_expected(table: dict, profile: str | None) -> dict[str, str]:
+def topology_tag(tp: int = 1, pp: int = 1) -> str | None:
+    """The topology suffix for expected hash rows: None at 1x1, else tpN, ppN or tpN-ppM."""
+    if tp > 1 and pp > 1:
+        return f"tp{tp}-pp{pp}"
+    if tp > 1:
+        return f"tp{tp}"
+    if pp > 1:
+        return f"pp{pp}"
+    return None
+
+
+def bench_expected(table: dict, profile: str | None, tp: int = 1, pp: int = 1) -> dict[str, str]:
     """The hash each bench decode cell must carry: the greedy rows of upstream bench_openai's prompts."""
     sets = {"fibonacci-raw": "code", "gpu-chat-no-think": "chat"}
-    return {f"decode.{sets[name]}": row["greedy"] for name, row in expected(table, profile).items() if name in sets}
+    return {
+        f"decode.{sets[name]}": row["greedy"] for name, row in expected(table, profile, tp, pp).items() if name in sets
+    }
 
 
-def expected(table: dict, profile: str | None) -> dict:
-    rows = table["expected"].get(profile) if profile else None
-    if rows is None and "*" not in table["expected"]:
-        raise TableError(f"no expected hashes for profile {profile} and no '*' row")
-    return rows if rows is not None else table["expected"]["*"]
+def expected(table: dict, profile: str | None, tp: int = 1, pp: int = 1) -> dict:
+    """Each prompt's hashes for profile and topology: layers '*', profile, topology tag and 'profile@tag'."""
+    by = table["expected"]
+    tag = topology_tag(tp, pp)
+    keys = ["*"]
+    if profile:
+        keys.append(profile)
+    if tag:
+        keys.append(tag)
+        if profile:
+            keys.append(f"{profile}@{tag}")
+    found = [by[k] for k in keys if k in by]
+    if not found:
+        label = f"{profile or '*'}" + (f"@{tag}" if tag else "")
+        raise TableError(f"no expected hashes for profile {label} and no '*' row")
+    merged: dict = {}
+    for layer in found:
+        merged.update(layer)
+    return merged
+
+
+def _image_url(prompt: dict) -> str:
+    img = prompt["image"]
+    if img.startswith("data:"):
+        return img
+    img_path = Path(prompt["image_path"])
+    mime = IMAGE_MIME.get(img_path.suffix.lower(), "image/png")
+    return f"data:{mime};base64,{base64.b64encode(img_path.read_bytes()).decode('ascii')}"
 
 
 def request(table: dict, name: str, seed: int, sampled: bool) -> tuple[str, dict]:
@@ -75,7 +119,19 @@ def request(table: dict, name: str, seed: int, sampled: bool) -> tuple[str, dict
     body = {"max_tokens": table["tokens"], "temperature": 0, "ignore_eos": True, "seed": seed}
     if sampled:
         body.update(table["sampled"])
-    if prompt["kind"] == "chat":
+    if prompt["kind"] == "image":
+        body["messages"] = [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "image_url", "image_url": {"url": _image_url(prompt)}},
+                    {"type": "text", "text": prompt["prompt"]},
+                ],
+            }
+        ]
+        if prompt.get("thinking") is False:
+            body["chat_template_kwargs"] = {"enable_thinking": False}
+    elif prompt["kind"] == "chat":
         body["messages"] = [{"role": "user", "content": prompt["prompt"]}]
         if prompt.get("thinking") is False:
             body["chat_template_kwargs"] = {"enable_thinking": False}
@@ -84,9 +140,17 @@ def request(table: dict, name: str, seed: int, sampled: bool) -> tuple[str, dict
     return PATHS[prompt["kind"]], body
 
 
-def hashes(client: Client, table: dict, profile: str | None, quick: bool = False, plant: bool = False) -> GateResult:
+def hashes(
+    client: Client,
+    table: dict,
+    profile: str | None,
+    quick: bool = False,
+    plant: bool = False,
+    tp: int = 1,
+    pp: int = 1,
+) -> GateResult:
     """Greedy then seeded hashes against the table. quick: greedy only. plant: every seed moves by one."""
-    want, rows, bad = expected(table, profile), [], []
+    want, rows, bad = expected(table, profile, tp, pp), [], []
     for name, row in want.items():
         cases = [("greedy", table["greedy_seed"], False, row["greedy"])]
         if not quick:

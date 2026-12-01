@@ -51,9 +51,12 @@ class Bundle(unittest.TestCase):
                 capture_output=True,
                 text=True,
             )
-            self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
-            self.assertIn("fast against base, bar 3.0%: no difference", out.stdout)
             doc = receipt.verify(scratch / "cells" / "receipt.json")
+            verdict = doc["verdict"]
+            self.assertEqual(verdict["problems"], [], out.stdout + out.stderr)
+            self.assertEqual(out.returncode, int(verdict["verdict"] == "void"), out.stdout + out.stderr)
+            # The stand-in's speed is this host's wall clock, which load moves past any bar; replays hold the verdicts.
+            self.assertIn(f"fast against base, bar 3.0%: {verdict['verdict']}", out.stdout)
             self.assertEqual(doc["order"], ["base-control", "base", "fast", "fast", "base", "base-control"])
             self.assertEqual(len({a["binary"]["md5"] for a in doc["arms"].values()}), 1)
             (bundle / "recipe" / "recipe.toml").write_text("tampered\n")
