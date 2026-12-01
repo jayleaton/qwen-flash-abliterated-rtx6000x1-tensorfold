@@ -1,0 +1,31 @@
+From da5921a3851f98bacf05924214bae4a562e19564 Mon Sep 17 00:00:00 2001
+From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
+Date: Tue, 1 Dec 2026 05:18:57 +0000
+Subject: [PATCH 1/2] flashnext cuda: a pass uploads its staged rows from the
+ scratch pinned buffer in place
+
+---
+ zig/src/families/flashnext/cuda_batch_state.zig | 6 +++++-
+ 1 file changed, 5 insertions(+), 1 deletion(-)
+
+diff --git a/zig/src/families/flashnext/cuda_batch_state.zig b/zig/src/families/flashnext/cuda_batch_state.zig
+index c1e1ba3..0ca48f3 100644
+--- a/zig/src/families/flashnext/cuda_batch_state.zig
++++ b/zig/src/families/flashnext/cuda_batch_state.zig
+@@ -190,8 +190,12 @@ pub const Uploads = struct {
+     stream: cuda.Stream,
+     event: cuda.Event,
+ 
++    /// The scratch's own pinned bytes, which the fence keeps unchanged until the copy has read them: no private copy.
+     pub fn copy(u: Uploads, dst: u64, bytes: []const u8) !void {
+-        try cuda.copy_source.enqueue(u.stream.d, dst, bytes, u.stream);
++        if (bytes.len == 0) return;
++        if (try cuda.graph.captureStatus(u.stream) != .none) return error.UnownedCaptureSource;
++        const d = u.stream.d;
++        try d.check(d.api.cuMemcpyHtoDAsync_v2(dst, bytes.ptr, bytes.len, u.stream.handle), "cuMemcpyHtoDAsync staged");
+     }
+     pub fn record(u: Uploads) !void {
+         try u.event.record(u.stream);
+-- 
+2.43.0
+

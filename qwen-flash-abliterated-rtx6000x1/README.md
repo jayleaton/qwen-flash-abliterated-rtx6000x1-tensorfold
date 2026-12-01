@@ -474,6 +474,31 @@ Measured on one RTX PRO 6000 (GPU 0), engine tree `75187db1`, a fresh server a c
 - `moe-fp4` A B B A against tree `05f54cda`, two rounds: cold 8K 13,717, 13,623, 13,639 and 13,705, then 13,672,
   13,654, 13,673 and 13,477. The x1 suite's best tok/s is x1.001 (95% 0.999-1.002) and x1.002 (1.001-1.003).
 
+## The n-gram stall at layer 1
+
+A prompt pass gathers its n-gram (PLE) rows on the host while layer 0 runs, and layer 1 waits for them: on a 6000,
+77-83 ms of a cold 8K pass (13%). The main thread joined the gather, then each upload went through the engine's
+private pinned copy, whose spares are capped at 64 MB, so a 64 MB bounce was pinned and freed every pass (27 ms).
+`patches/ple-stall`, always on and bit for bit: a pass's staged uploads copy from the scratch's pinned buffer in place
+(its fence keeps those bytes until the copies read them; a copy during capture is refused as before), and the gather
+hashes and sums its rows on the PLE worker pool, each row in one thread's order.
+
+One RTX PRO 6000 (600 W), main against main with the series, the recipe's profiles A B B A, then `moe-fp4` at
+`--context 65536 --parallel 4` O N N O for 32K; a fresh server a cell, cold prompts, tok/s:
+
+| arm | cold 8K | cold 32K |
+| --- | --- | --- |
+| `moe-fp4` | 13,558 and 13,648 | 13,628 and 13,667 |
+| `moe-fp4` + ple-stall | 14,775 and 14,583: **+7.9%** | 14,606 and 14,676: **+7.3%** |
+| `fast` | 11,664 and 11,735 | |
+| `fast` + ple-stall | 12,458 and 12,453: **+6.5%** | |
+
+Decode (x1 suite, x12 mixed) is unchanged within noise. Every profile keeps its 12 hashes and cold rows (8K
+`16307318`, `da812e06`, `4fbb686c`; 32K `967812e7`) and passes nondeterminism; resumed prompts match fresh (42/42);
+eval as main (`moe-fp4` MMLU 83.5, HumanEval 82.5; `fast` 85.5, 82.5); a 30-minute `moe-fp4` soak is stable (1,891
+requests, none failed). A GB10 gains +2.0% cold 8K and +2.1% 32K, tokens unchanged: its longer pass hides most of the
+gather. About 43 ms remain at layer 1: the gather's reads miss the page cache and its sort is serial.
+
 ## The `moe-fp4` profile
 
 `TF_FLASHNEXT_MOE_FP4` (`patches/moe-fp4`) replaces the `--precision checkpoint` prompt routed experts with SM120/SM121

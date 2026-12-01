@@ -1,0 +1,113 @@
+From c9ee348f24e8e1385b95bf0c6463b4c42bd58d87 Mon Sep 17 00:00:00 2001
+From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
+Date: Tue, 1 Dec 2026 05:18:57 +0000
+Subject: [PATCH 2/2] flashnext cuda: the n-gram gather hashes and sums its
+ rows on the PLE worker pool
+
+---
+ zig/src/families/flashnext/cuda_ple.zig | 79 ++++++++++++++++++++-----
+ 1 file changed, 63 insertions(+), 16 deletions(-)
+
+diff --git a/zig/src/families/flashnext/cuda_ple.zig b/zig/src/families/flashnext/cuda_ple.zig
+index 2bdbba0..1a527a7 100644
+--- a/zig/src/families/flashnext/cuda_ple.zig
++++ b/zig/src/families/flashnext/cuda_ple.zig
+@@ -519,13 +519,10 @@ pub const Ngram = struct {
+         const items = tokens.len * heads;
+         const ids = try g.gpa.alloc(i64, items);
+         defer g.gpa.free(ids);
+-        var hist: [max_n]i64 = undefined;
+-        @memcpy(hist[0..history.len], history);
+-        for (tokens, 0..) |token, t| {
+-            try lastIds(g.hash, hist[0..history.len], @intCast(token), ids[t * heads ..][0..heads]);
+-            for (0..history.len - 1) |i| hist[i] = hist[i + 1];
+-            hist[history.len - 1] = token;
+-        }
++        const parts = if (g.pool == null) 1 else @max(1, @min(ple_pool.max_parts, tokens.len / 64));
++        const per = (tokens.len + parts - 1) / parts;
++        const hashes: Hashes = .{ .g = g, .history = history, .tokens = tokens, .ids = ids, .per = per };
++        if (parts > 1) try g.pool.?.run(parts, .{ .ctx = &hashes, .run = Hashes.part }) else try Hashes.part(&hashes, 0);
+         const n_threads = @min(ple_pool.max_parts, items / 4);
+         if (g.format != .mlx and items > 1) {
+             try @import("cuda_ple_gather.zig").run(g, ids, out);
+@@ -535,18 +532,68 @@ pub const Ngram = struct {
+             const split: Split = .{ .g = g, .ids = ids, .out = out, .per = (items + n_threads - 1) / n_threads };
+             try g.pool.?.run(n_threads, .{ .ctx = &split, .run = Split.part });
+         }
+-        for (0..tokens.len) |t| {
+-            const row = out[t * w ..][0..w];
+-            if (g.format == .mlx and g.scale != 1) {
+-                for (row) |*v| {
+-                    const f: f32 = @bitCast(@as(u32, v.*) << 16);
+-                    v.* = toBf16(f * g.scale);
++        const sums: Sums = .{ .g = g, .out = out, .xs = xs, .n = tokens.len, .per = per };
++        if (parts > 1) try g.pool.?.run(parts, .{ .ctx = &sums, .run = Sums.part }) else try Sums.part(&sums, 0);
++        const n1 = history.len;
++        var last: [max_n]i64 = undefined;
++        for (0..n1) |j| last[j] = before(history, tokens, tokens.len, j);
++        @memcpy(history, last[0..n1]);
++    }
++
++    /// Token `at - n1 + j` of history ++ tokens (n1 = history.len): the j-th of the n1 tokens before position `at`.
++    fn before(history: []const i64, tokens: []const u32, at: usize, j: usize) i64 {
++        const k = at + j;
++        return if (k < history.len) history[k] else tokens[k - history.len];
++    }
++
++    /// Token ranges' row ids, each range starting from the n - 1 tokens before it.
++    const Hashes = struct {
++        g: *const Ngram,
++        history: []const i64,
++        tokens: []const u32,
++        ids: []i64,
++        per: usize,
++
++        fn part(ctx: *const anyopaque, i: usize) anyerror!void {
++            const s: *const Hashes = @ptrCast(@alignCast(ctx));
++            const lo = @min(s.tokens.len, i * s.per);
++            const hi = @min(s.tokens.len, lo + s.per);
++            const n1 = s.history.len;
++            const heads = s.g.hash.heads;
++            var hist: [max_n]i64 = undefined;
++            for (0..n1) |j| hist[j] = before(s.history, s.tokens, lo, j);
++            for (s.tokens[lo..hi], lo..) |token, t| {
++                try lastIds(s.g.hash, hist[0..n1], @intCast(token), s.ids[t * heads ..][0..heads]);
++                for (0..n1 - 1) |k| hist[k] = hist[k + 1];
++                hist[n1 - 1] = token;
++            }
++        }
++    };
++
++    /// Token ranges' rows scaled (MLX tables) and summed in 32-value groups, row by row as one thread would.
++    const Sums = struct {
++        g: *const Ngram,
++        out: []u16,
++        xs: []f32,
++        n: usize,
++        per: usize,
++
++        fn part(ctx: *const anyopaque, i: usize) anyerror!void {
++            const s: *const Sums = @ptrCast(@alignCast(ctx));
++            const w = s.g.width();
++            const lo = @min(s.n, i * s.per);
++            for (lo..@min(s.n, lo + s.per)) |t| {
++                const row = s.out[t * w ..][0..w];
++                if (s.g.format == .mlx and s.g.scale != 1) {
++                    for (row) |*v| {
++                        const f: f32 = @bitCast(@as(u32, v.*) << 16);
++                        v.* = toBf16(f * s.g.scale);
++                    }
+                 }
++                sumGroups(row, s.xs[t * (w / 32) ..][0 .. w / 32]);
+             }
+-            sumGroups(row, xs[t * (w / 32) ..][0 .. w / 32]);
+         }
+-        @memcpy(history, hist[0..history.len]);
+-    }
++    };
+ };
+ 
+ test "a fresh window hashes token 7 into sixteen rows" {
+-- 
+2.43.0
+
