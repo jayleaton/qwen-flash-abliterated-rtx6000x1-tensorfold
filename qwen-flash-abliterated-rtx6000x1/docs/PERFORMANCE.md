@@ -127,3 +127,105 @@ At one GPU the series links the changed load functions into `tf_load` as before 
 Every interval reaches 1.000. Other jobs shared the box in all four rounds. The `fast` confirm's second B cell read
 cold 8K at 3,272 and 4,298 on two repeats, and the `moe-fp4` confirm's x12 mixed fell to 478 on a B cell and 498 on
 an A cell (about 653 otherwise).
+
+## Two and three ranks
+
+`patches/tpx` 0005-0011 serve `--tp 2` and `--tp 3`. Each rank runs its share of every layer: Megatron for the
+mixers and expert-parallel for the MoE. A layer ends in two BF16 all-reduces, one for the out projections and one for
+the MoE branch. Each is summed in rank order (0003), so every rank holds the same bits on every run:
+
+- attention: the rank's query heads and the KV heads they read. Two ranks hold one KV head each. Three ranks hold KV
+  heads {0}, {0,1} and {1}, with eight query heads a rank; two ranks share a head's group.
+- DeltaNet: the rank's value heads and the key heads they read. At two ranks this is the `_h8` kernels' half. At three
+  ranks each rank takes an 8-key-head window (starting at key heads 0, 5 and 8) so the same kernels run; each rank owns
+  16 value heads and skips the others' columns in its out projection.
+- out projections: row-parallel over the rank's K columns. The BF16 product is summed, then widened back into the
+  write-back's FP32 slice.
+- MoE: routed experts are expert-parallel (171, 171 and 170 of 512 at three ranks). The shared expert runs whole on one
+  rank a layer (`layer % world`). HC_SLOT16's BF16 branch is summed by the same all-reduce.
+- head: the vocabulary is cut in 128-column slices. Each rank's columns are gathered into zeroed rows and summed; each
+  column has one non-zero term, so the sum is exact.
+- levers: every prompt lever is on, and DENSE_TMA runs on the rank's cuts. A forward frame now tells every rank that
+  its rows are prompt rows (0011), so all ranks take the same prompt kernels. Before 0011, follower ranks ran prompt
+  chunks with the decode kernels, and a cold prompt's first pass differed from its second.
+
+Not on at TP > 1 yet: GDN_LANES, SHARED_SIDE, the decode round and window graphs, the graph tail and KV pages. Each
+refuses or falls back as before.
+
+### One GPU stays exact
+
+At TP=1 the series takes none of these paths. Measured with bin-m3g (tree 64ceaf62) against bin-m2b on GPU 1.
+`default`, `fast` and `moe-fp4` keep their 12/12 hashes and pass nondeterminism, and their cold 8K hashes are
+unchanged. Best tok/s of 16 prompts, A B B A:
+
+| profile | first round | confirm round |
+| --- | --- | --- |
+| `fast` | x1.004 (95% 1.003-1.004) | |
+| `moe-fp4` | x0.996 (95% 0.995-0.998) | x1.002 (95% 0.999-1.005) |
+
+### Two and three ranks are stable
+
+Both GPUs of one box (2x RTX PRO 6000, PCIe). Each profile boots twice and gives the same 12 decode hashes (greedy and
+sampled) and the same cold rows both times. Those hashes are its `gates/hashes.json` row. Eval uses `--no-thinking`,
+as the one-GPU references do:
+
+| profile | GPUs | boots equal | cold 8K | MMLU (TP=1) | HumanEval (TP=1) |
+| --- | --- | --- | --- | --- | --- |
+| `tp2` | 0, 1 | yes | `5b651938` | | |
+| `tp2-fast` | 0, 1 | yes | `16307318` | 85.0 (85.5) | 82.5 (82.5) |
+| `tp2-moe-fp4` | 0, 1 | yes | `16307318` | 84.0 (83.5) | 85.0 (82.5) |
+| `tp3` | 0, 1, 1 | yes | `3bb42732` | 85.0 (85.5) | 85.0 (82.5) |
+
+`tp3` puts ranks 1 and 2 on one card, so it checks correctness only. Its references are `fast`'s, the nearest
+one-GPU eval. `tp2` (thinking on) has hash rows only.
+
+### Against the roof and vLLM
+
+Every row is one cold prompt at a 139,264-token window with `--prompt-cache-gib 0`, or 256 greedy tokens of the code
+or chat prompt (x1 is the median of 3 reps, x16 the aggregate). % of roof uses the kit's roofline (`roofline.py`) with
+the measured ceilings of 396 BF16 TFLOP/s and 1,522 GB/s. Flash Next's families give a prefill roof of 34,055 tok/s on
+one card and 68,110 on two. The decode x1 roof is 10.3 GB a token: 147.8 tok/s on one card, 295.6 on two. MTP drafts
+can take decode past 100%, and the kit has no x16 roof. vLLM is 0.34.0 on the same NVFP4 pack and box, with prefix
+caching off.
+
+One card (`moe-fp4`, GPU 1):
+
+| cell | ours | vLLM | % of roof (vLLM) | xvLLM |
+| --- | --- | --- | --- | --- |
+| cold 8K | 14,876 | 12,356 | 43.7 (36.3) | 1.20 |
+| cold 32K | 14,768 | 11,873 | 43.4 (34.9) | 1.24 |
+| cold 128K | 14,228 | 11,827 | 41.8 (34.7) | 1.20 |
+| code x1 | 216.3 | 174.9 | 146.4 (118.3) | 1.24 |
+| chat x1 | 164.6 | 138.0 | 111.4 (93.4) | 1.19 |
+| code x16 | 935.5 | 733.4 | n/a | 1.28 |
+| chat x16 | 778.2 | 649.6 | n/a | 1.20 |
+
+Two cards (`tp2-moe-fp4`, GPUs 0 and 1):
+
+| cell | ours | vLLM TP2 | % of roof (vLLM) | xvLLM |
+| --- | --- | --- | --- | --- |
+| cold 8K | 11,706 | 11,031 | 17.2 (16.2) | 1.06 |
+| cold 32K | 12,043 | 10,495 | 17.7 (15.4) | 1.15 |
+| cold 128K | 11,844 | 10,777 | 17.4 (15.8) | 1.10 |
+| code x1 | 232.1 | 230.1 | 78.5 (77.8) | 1.01 |
+| chat x1 | 176.6 | 197.5 | 59.7 (66.8) | 0.89 |
+| code x16 | 701.3 | 1,624.2 | n/a | 0.43 |
+| chat x16 | 636.4 | 1,396.4 | n/a | 0.46 |
+
+vLLM decode uses the one-card V arms' flags (a 16,384-token window, 16 sequences, MTP) and keeps the better of
+k=3 and k=2 for each cell: k=3 for code and chat x1 and code x16, k=2 for chat x16 (1,396.4 against 1,393.1).
+
+The 128K prompt is `prompts/ids-131072.json`. It is built the way the 8K and 32K prompts were: one window of the
+engine's `docs/*.md`, sorted and joined, then tokenized without special tokens. It takes ids 47,516-178,587, after the
+8K and 32K windows. `default` at one card gives 8,057 / 8,002 / 7,616 tok/s for cold 8K, 32K and 128K. Its 128K row is
+`gates/hashes.json`'s `cold.131072`. On two cards `tp2-moe-fp4` gives 32K `03292998dcaa` and 128K `9d090d5dd36c`.
+
+Two cards are slower than one: prefill reaches 0.79-0.83x of one card, and x16 decode 0.75-0.82x. Each layer's two
+all-reduces are serial with the layer's work. A prompt chunk's sums are larger than 256 KiB, so they take NCCL's
+rank-order path. Decode at TP > 1 runs without the round and window graphs, and vLLM's two-card x16 is 2.3x
+ours. On two cards prefill stands at 17% of the roof against 44% on one, so tuning these paths cannot close a quarter
+of the gap. The next steps are bigger changes:
+
+- sequence-parallel layers, with a reduce-scatter and an all-gather in place of each all-reduce and the
+  hyper-connection state sharded, overlapped with the next layer's GEMMs; or a two-stage pipeline for prompts;
+- decode rounds that batch verify rows across streams under one graph at TP > 1.

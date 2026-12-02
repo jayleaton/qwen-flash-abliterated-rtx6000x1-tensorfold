@@ -1,0 +1,668 @@
+From 231371b7ef81edc58c3cb0a4d24552a4c5a26dc5 Mon Sep 17 00:00:00 2001
+From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
+Date: Tue, 1 Dec 2026 19:47:43 +0000
+Subject: [PATCH 08/11] flashnext: cuda: three ranks, attention KV groups by
+ rank and the DeltaNet on 8-key-head windows
+
+A shard now places its heads where they start in the checkpoint (Shard.place): its first query, KV and key head.
+Attention needs no new kernel at three ranks: each rank's 8 query heads read its KV heads ({0} / {0,1} / {1}) as one
+group a KV head (8, 4, 8), and kernelHeads checks exactly that. The DeltaNet runs the smallest kernel set that holds
+the rank's key heads: half of them (the _h8 twins) from key head 0, 5 or 8. Its value heads past the rank's own run
+for their key heads and add nothing: the out projection's input skips them (Layer.out_skip, out_ld), its K columns
+stay the rank's 16 value heads. The stitched in-projections, conv channels and gates are cut at those places
+(heads_cut's *At forms; the even-cut forms stay for two ranks).
+
+--tp 3 is admitted (the worlds list, the loaders' world checks); the dense split applies past one rank; the memory
+estimate counts the largest rank's experts and heads. A three-rank world on two cards (ranks 1 and 2 on one)
+opens no NCCL communicator and runs every sum over the peers.
+
+TP=1 and TP=2 cut the same rows as before; TP=1 loads the whole layer.
+---
+ .../families/flashnext/cuda_batch_kernels.zig | 10 +--
+ .../families/flashnext/cuda_dense_split.zig   | 26 +++++---
+ .../families/flashnext/cuda_lanes_bytes.zig   |  6 +-
+ .../families/flashnext/cuda_lanes_explain.zig |  4 +-
+ .../families/flashnext/cuda_lanes_load.zig    |  2 +-
+ .../flashnext/cuda_projection_load_test.zig   | 30 +++++++--
+ zig/src/families/flashnext/cuda_prompt.zig    |  2 +-
+ .../families/flashnext/cuda_prompt_load.zig   | 18 ++++--
+ .../families/flashnext/cuda_rank_memory.zig   |  9 +--
+ zig/src/families/flashnext/cuda_shard.zig     | 46 +++++++++++---
+ .../families/flashnext/cuda_split_lane.zig    |  4 +-
+ .../flashnext/cuda_split_lane_test.zig        | 26 ++++++++
+ zig/src/families/flashnext/heads_cut.zig      | 63 ++++++++++++++-----
+ zig/src/native/cuda_refusal.zig               |  2 +-
+ zig/tests/fixtures/gradient-serving.tsv       | 10 +--
+ 15 files changed, 193 insertions(+), 65 deletions(-)
+
+diff --git a/zig/src/families/flashnext/cuda_batch_kernels.zig b/zig/src/families/flashnext/cuda_batch_kernels.zig
+index f522af1..59129cf 100644
+--- a/zig/src/families/flashnext/cuda_batch_kernels.zig
++++ b/zig/src/families/flashnext/cuda_batch_kernels.zig
+@@ -277,16 +277,16 @@ pub const Kernels = struct {
+         return @import("sys").environment.read(bool, "TF_FLASHNEXT_PROFILE", false) catch false;
+     }
+ 
+-    /// The DeltaNet kernels for a layer's heads `h`: the full set, or the `_h8` twins for half; any other is refused.
++    /// The DeltaNet kernels for a layer's key and value heads: the full set, or the `_h8` twins for 8 key heads.
+     pub fn gdnSet(k: *const Kernels, h: Heads) error{RowShape}!*const Gdn {
+-        if (h.eql(.full)) return &k.gdn;
+-        if (h.eql(.half)) return &k.gdn_h8;
++        if (h.nk == Heads.full.nk and h.nv == Heads.full.nv) return &k.gdn;
++        if (h.nk == Heads.half.nk and h.nv == Heads.half.nv) return &k.gdn_h8;
+         return error.RowShape;
+     }
+ 
+     pub fn wySet(k: *const Kernels, h: Heads) ?*const WyGdn {
+-        if (h.eql(.full)) return if (k.wy) |*w| w else null;
+-        if (h.eql(.half)) return if (k.wy_h8) |*w| w else null;
++        if (h.nk == Heads.full.nk and h.nv == Heads.full.nv) return if (k.wy) |*w| w else null;
++        if (h.nk == Heads.half.nk and h.nv == Heads.half.nv) return if (k.wy_h8) |*w| w else null;
+         return null;
+     }
+ 
+diff --git a/zig/src/families/flashnext/cuda_dense_split.zig b/zig/src/families/flashnext/cuda_dense_split.zig
+index 8df5ce5..84a447a 100644
+--- a/zig/src/families/flashnext/cuda_dense_split.zig
++++ b/zig/src/families/flashnext/cuda_dense_split.zig
+@@ -32,9 +32,9 @@ pub fn enabled() !bool {
+     return setting(@import("sys").getenv("TF_FLASHNEXT_SPLIT_DENSE"));
+ }
+ 
+-/// At two ranks with the setting on, a checkpoint whose deciders are BF16 splits; world 1 never reads the setting.
++/// Past one rank with the setting on, a checkpoint whose deciders are BF16 splits; world 1 never reads the setting.
+ pub fn applies(store: anytype, world: usize) !bool {
+-    if (world != 2 or !try enabled()) return false;
++    if (world < 2 or !try enabled()) return false;
+     for (deciders) |name| if (!store.has(name)) return false;
+     for (deciders) |name| if ((try store.tensor(name)).dtype != .bf16) return false;
+     return true;
+@@ -48,7 +48,7 @@ pub fn heads(store: anytype, shard: Shard) !Heads {
+ }
+ 
+ pub fn appliesDir(gpa: std.mem.Allocator, io: std.Io, dir: []const u8, world: usize) !bool {
+-    if (world != 2) return false;
++    if (world < 2) return false;
+     var store = try wt.Store.open(gpa, io, dir);
+     defer store.deinit();
+     return applies(&store, world);
+@@ -70,14 +70,24 @@ pub fn residentBytes(n: usize, k: usize, axis: Axis, world: usize) !u64 {
+     return try std.math.mul(u64, try std.math.mul(u64, cuda.nvfp4.padded(rows), cols), 2);
+ }
+ 
+-/// One rank's device bytes of a tensor the head split cuts (in-projection parts, conv1d, A_log, dt_bias); null: none.
++/// The most device bytes any rank keeps of a tensor the head split cuts (in-projection parts, conv1d, A_log, dt_bias).
+ pub fn headBytes(name: []const u8, e: Entry, world: usize) !?u64 {
+-    const h = try Heads.split(world);
++    var most: ?u64 = null;
++    for (0..world) |rank| {
++        const sh = Shard.init(world, rank, .flash) catch return error.UnevenHeadSplit;
++        if (!sh.kernelHeads(.flash)) return error.UnevenHeadSplit;
++        const got = try rankHeadBytes(name, e, sh.heads(), sh.place()) orelse return null;
++        most = @max(most orelse 0, got);
++    }
++    return most;
++}
++
++fn rankHeadBytes(name: []const u8, e: Entry, h: Heads, p: @import("cuda_shard.zig").Place) !?u64 {
+     const bytes: u64 = e.end - e.begin;
+     inline for (.{ .{ ".linear_attn", heads_cut.delta_parts }, .{ ".self_attn", heads_cut.attention_parts } }) |class| {
+         inline for (class[1], 0..) |part, i| if (std.mem.endsWith(u8, name, class[0] ++ part ++ ".weight")) {
+             if (e.dtype != .bf16 or e.rank != 2) return null;
+-            const s = if (comptime std.mem.eql(u8, class[0], ".linear_attn")) try heads_cut.delta(h, 0) else try heads_cut.attention(h, 0);
++            const s = if (comptime std.mem.eql(u8, class[0], ".linear_attn")) try heads_cut.deltaAt(h, p) else try heads_cut.attentionAt(h, p);
+             const k: u64 = e.dim(1);
+             // the stitched weight packs as one: its rows past the last part's padded once, counted with the first
+             const pad: u64 = if (i == 0) cuda.nvfp4.padded(s.n) - s.n else 0;
+@@ -128,6 +138,7 @@ test "the dense split applies at two ranks to BF16 layers only, and world 1 neve
+     _ = env.unsetenv("TF_FLASHNEXT_SPLIT_DENSE");
+     const bf16: Fake = .{ .dtypes = .{ .bf16, .bf16 } };
+     try std.testing.expect(try applies(&bf16, 2));
++    try std.testing.expect(try applies(&bf16, 3));
+     try std.testing.expect(!try applies(&bf16, 1));
+     try std.testing.expect(!try applies(&Fake{ .dtypes = .{ .f8_e4m3, .f8_e4m3 } }, 2));
+     try std.testing.expect(!try applies(&Fake{ .dtypes = .{ .bf16, .f8_e4m3 } }, 2));
+@@ -197,7 +208,8 @@ test "the head split's per-rank bytes: stitched parts as packed once, half the c
+     fp8.dtype = .f8_e4m3;
+     try std.testing.expectEqual(@as(?u64, null), try headBytes(root ++ ".in_proj_qkv.weight", fp8, 2));
+     try std.testing.expectError(error.UnexpectedTensor, headBytes(root ++ ".conv1d.weight", bf.entry(64, 4), 2));
+-    try std.testing.expectError(error.UnevenHeadSplit, headBytes(root ++ ".A_log", gates, 3));
++    // three ranks run 8-key-head windows: 24 value heads each, the most a rank keeps
++    try std.testing.expectEqual(@as(?u64, 24 * 4), try headBytes(root ++ ".A_log", gates, 3));
+ }
+ 
+ test "the split cuts the out projections' K columns and keeps the shared expert whole" {
+diff --git a/zig/src/families/flashnext/cuda_lanes_bytes.zig b/zig/src/families/flashnext/cuda_lanes_bytes.zig
+index 022c70c..326da5a 100644
+--- a/zig/src/families/flashnext/cuda_lanes_bytes.zig
++++ b/zig/src/families/flashnext/cuda_lanes_bytes.zig
+@@ -14,7 +14,7 @@ pub fn deviceWeightBytes(gpa: std.mem.Allocator, io: std.Io, dir: []const u8) u6
+ }
+ 
+ pub fn placementWeightBytes(gpa: std.mem.Allocator, io: std.Io, dir: []const u8, world: usize, rank: usize, drafts: bool) !u64 {
+-    if ((world != 1 and world != 2) or rank >= world) return error.BadRank;
++    if (world == 0 or world > @import("cuda_rank_wire.zig").max_ranks or rank >= world) return error.BadRank;
+     const mode = try config.mode(gpa, io, dir);
+     if (mode == .tfq3) {
+         if (world != 1) return error.UnsupportedQuantization;
+@@ -66,8 +66,8 @@ fn form(t: core.safetensors.Tensor) mtp.Format {
+ 
+ /// The worlds Flash Next serves on CUDA; `native/cuda_refusal.place` refuses others by name before admission.
+ pub const worlds = struct {
+-    pub const ids = [_]u32{ 1, 2 };
+-    pub const refusal = "Flash Next on CUDA runs on one GPU or at --tp 2 (two ranks): serve with --tp 1 or --tp 2";
++    pub const ids = [_]u32{ 1, 2, 3 };
++    pub const refusal = "Flash Next on CUDA runs on one GPU or at --tp 2 or 3: serve with --tp 1, 2 or 3";
+ };
+ 
+ /// The tower's weights and one call's scratch, which rank zero holds beside the text weights with --vision.
+diff --git a/zig/src/families/flashnext/cuda_lanes_explain.zig b/zig/src/families/flashnext/cuda_lanes_explain.zig
+index dab45e1..e691a4f 100644
+--- a/zig/src/families/flashnext/cuda_lanes_explain.zig
++++ b/zig/src/families/flashnext/cuda_lanes_explain.zig
+@@ -3,7 +3,7 @@
+ /// A load this engine refuses before it serves, in words (cuda.zig asks with no engine: `explains_open`).
+ pub fn open(err: anyerror) ?[]const u8 {
+     return switch (err) {
+-        error.FlashNextRanksOverTwo => "Flash Next on CUDA runs on one GPU or at --tp 2 (two ranks): serve with --tp 1 or --tp 2",
++        error.FlashNextTooManyRanks => @import("cuda_lanes_bytes.zig").worlds.refusal,
+         error.FlashNextRanksNeedModelopt => "--tp 2 splits Flash Next's ModelOpt checkpoints only; serve this MLX checkpoint on one GPU, without --tp",
+         error.FlashNextRanksOnCapturedGlue => "--tp 2 runs Flash Next's own glue, not a captured set: set TENSORFOLD_CUDA_KERNELS=native, or serve on one GPU",
+         error.BadFlashNextKvPages, error.BadFlashNextPageTest, error.FlashNextPagesUnsupported, error.UnsupportedCheckpoint => explain(err),
+@@ -36,7 +36,7 @@ pub fn explain(err: anyerror) ?[]const u8 {
+ 
+ test "--tp refusals at load are worded, and a request's words stay out of a load's" {
+     const t = @import("std").testing;
+-    for ([_]anyerror{ error.FlashNextRanksOverTwo, error.FlashNextRanksNeedModelopt, error.FlashNextRanksOnCapturedGlue }) |e|
++    for ([_]anyerror{ error.FlashNextTooManyRanks, error.FlashNextRanksNeedModelopt, error.FlashNextRanksOnCapturedGlue }) |e|
+         try t.expect(open(e) != null);
+     try t.expectEqualStrings(explain(error.UnsupportedLearningFormat).?, open(error.UnsupportedLearningFormat).?);
+     // generic errors other load paths raise at one GPU too, and a request's out-of-memory, keep cuda.zig's own words
+diff --git a/zig/src/families/flashnext/cuda_lanes_load.zig b/zig/src/families/flashnext/cuda_lanes_load.zig
+index e19f1c4..9cef47e 100644
+--- a/zig/src/families/flashnext/cuda_lanes_load.zig
++++ b/zig/src/families/flashnext/cuda_lanes_load.zig
+@@ -21,7 +21,7 @@ pub fn open(comptime F: type, gpa: std.mem.Allocator, io: std.Io, ctx: *const cu
+ 
+     if (o.context > prompt.max_tokens) return error.ContextOverWindow;
+     if (o.segments != 1) return error.UnsupportedOption;
+-    if (o.tp != 1 and o.tp != 2) return error.FlashNextRanksOverTwo;
++    if (std.mem.indexOfScalar(u32, &@import("cuda_lanes_bytes.zig").worlds.ids, @intCast(o.tp)) == null) return error.FlashNextTooManyRanks;
+     if (o.rank >= o.tp) return error.BadRank;
+     // refused before the stream, the glue or a captured set loads: the largest pass, wider at --parallel 1 on one rank
+     const chunk = try @import("cuda_chunk.zig").soloRows(try prompt.chunkRows(), o.one_stream and o.tp == 1);
+diff --git a/zig/src/families/flashnext/cuda_projection_load_test.zig b/zig/src/families/flashnext/cuda_projection_load_test.zig
+index 432b2bb..0a219e4 100644
+--- a/zig/src/families/flashnext/cuda_projection_load_test.zig
++++ b/zig/src/families/flashnext/cuda_projection_load_test.zig
+@@ -271,6 +271,26 @@ test "a cut projection pins the whole stitched shape's K slices, so each kept ro
+     }
+ }
+ 
++test "three ranks: each runs a window of 8 key heads with their 24 value heads, its 8 query heads and its KV heads" {
++    const Shard = @import("cuda_shard.zig").Shard;
++    const kv = [_][2]usize{ .{ 0, 256 }, .{ 0, 512 }, .{ 256, 512 } };
++    for (0..3, [_]usize{ 0, 5, 8 }) |r, k| {
++        const sh = try Shard.init(3, r, .flash);
++        const d = try heads_cut.deltaAt(sh.heads(), sh.place());
++        const qkv = [_][2]usize{ .{ 128 * k, 128 * k + 1024 }, .{ 2048 + 128 * k, 3072 + 128 * k }, .{ 4096 + 384 * k, 7168 + 384 * k } };
++        try expectRanges(&qkv, d.ranges[0]);
++        try expectRanges(&.{.{ 384 * k, 384 * k + 3072 }}, d.ranges[1]);
++        for (d.ranges[2..]) |kept| try expectRanges(&.{.{ 3 * k, 3 * k + 24 }}, kept);
++        try std.testing.expectEqual(@as(usize, 8240), d.n);
++        const t = try heads_cut.attentionAt(sh.heads(), sh.place());
++        try expectRanges(&.{.{ 4096 * r, 4096 * r + 4096 }}, t.ranges[0]);
++        for (t.ranges[1..3]) |kept| try expectRanges(&.{kv[r]}, kept);
++        try expectRanges(&.{.{ 0, 640 }}, t.ranges[3]);
++    }
++    try std.testing.expectError(error.UnevenHeadSplit, heads_cut.deltaAt(.half, .{ .k = 9 }));
++    try std.testing.expectError(error.UnevenHeadSplit, heads_cut.attentionAt(.{ .nk = 8, .nv = 24, .q = 8, .kv = 2 }, .{ .q = 8, .kv = 1 }));
++}
++
+ test "conv1d keeps the rank's q, k and v channels, and A_log and dt_bias its 24 value heads" {
+     const a = std.testing.allocator;
+     const whole = try a.alloc(u8, 10240 * 4 * 2);
+@@ -280,24 +300,24 @@ test "conv1d keeps the rank's q, k and v channels, and A_log and dt_bias its 24
+     var values: [48]f32 = undefined;
+     for (&values, 0..) |*v, i| v.* = @floatFromInt(i);
+     for (0..2) |r| {
+-        const local = try heads_cut.convRows(a, t, .half, r);
++        const local = try heads_cut.convRows(a, t, .half, try heads_cut.placeOf(.half, r));
+         defer a.free(local);
+         try std.testing.expectEqual(@as(usize, 5120 * 4 * 2), local.len);
+         for (0..5120) |row| {
+             const channel = if (row < 1024) 1024 * r + row else if (row < 2048) 2048 + 1024 * r + row - 1024 else 4096 + 3072 * r + row - 2048;
+             try std.testing.expectEqualSlices(u8, whole[channel * 8 ..][0..8], local[row * 8 ..][0..8]);
+         }
+-        const kept = try heads_cut.valueSlice(&values, .half, r);
++        const kept = try heads_cut.valueSlice(&values, .half, try heads_cut.placeOf(.half, r));
+         try std.testing.expectEqual(@as(usize, 24), kept.len);
+         for (kept, 0..) |v, i| try std.testing.expectEqual(@as(f32, @floatFromInt(24 * r + i)), v);
+     }
+     var short = t;
+     short.bytes = whole[0 .. whole.len - 2];
+-    try std.testing.expectError(error.UnexpectedTensor, heads_cut.convRows(a, short, .half, 0));
++    try std.testing.expectError(error.UnexpectedTensor, heads_cut.convRows(a, short, .half, .{}));
+     var other = t;
+     other.dtype = .f32;
+-    try std.testing.expectError(error.UnexpectedTensor, heads_cut.convRows(a, other, .half, 0));
+-    try std.testing.expectError(error.UnexpectedTensor, heads_cut.valueSlice(values[0..24], .half, 0));
++    try std.testing.expectError(error.UnexpectedTensor, heads_cut.convRows(a, other, .half, .{}));
++    try std.testing.expectError(error.UnexpectedTensor, heads_cut.valueSlice(values[0..24], .half, .{}));
+ }
+ 
+ test "stitched cuts refuse MXFP8 and affine parts, other widths and a wrong local row count" {
+diff --git a/zig/src/families/flashnext/cuda_prompt.zig b/zig/src/families/flashnext/cuda_prompt.zig
+index b3d74e4..90db4ff 100644
+--- a/zig/src/families/flashnext/cuda_prompt.zig
++++ b/zig/src/families/flashnext/cuda_prompt.zig
+@@ -133,7 +133,7 @@ pub const Engine = struct {
+     pub fn initRank(gpa: std.mem.Allocator, io: std.Io, driver: *cuda.Driver, stream: *cuda.Stream, model_dir: []const u8, world: usize, rank: usize, checkpoint: bool) linksection(place.section) !*Engine {
+         place.hold(28384); // the bytes it took in .text before the series (cuda/load_place.zig)
+         if (!cuda.kernels.available) return error.BuiltWithoutKernels;
+-        if ((world != 1 and world != 2) or rank >= world) return error.BadRank;
++        if (world == 0 or world > @import("cuda_rank_wire.zig").max_ranks or rank >= world) return error.BadRank;
+         // refused before anything loads: a bad TF_FLASHNEXT_CHUNK leaves no module or buffer behind
+         const busy = try chunkRows();
+         const chunk = try chunks.soloRows(busy, false);
+diff --git a/zig/src/families/flashnext/cuda_prompt_load.zig b/zig/src/families/flashnext/cuda_prompt_load.zig
+index 8b99f03..e162e4e 100644
+--- a/zig/src/families/flashnext/cuda_prompt_load.zig
++++ b/zig/src/families/flashnext/cuda_prompt_load.zig
+@@ -90,6 +90,9 @@ pub const Layer = struct {
+     native_experts: ?mixed.Owned = null,
+     /// The input columns of `out` this rank keeps under the dense split (null: the whole projection).
+     dense_cut: ?Cut = null,
++    /// The out projection's input under the cut: columns ahead of the rank's own (a DeltaNet window's), the row width.
++    out_skip: u32 = 0,
++    out_ld: u32 = 0,
+     /// The heads this rank computes of the layer: the whole layer unless the head split cuts it.
+     heads: Heads = .full,
+ 
+@@ -288,11 +291,14 @@ fn loadLayerAtRank(gpa: std.mem.Allocator, driver: *cuda.Driver, stream: *cuda.S
+     const rank = shard.rank;
+     // decided before any view is held: deciding maps layer 0's shard; the split halves the heads and cuts the outs
+     const heads = try dense_split.heads(store, shard.*);
+-    const cut: ?Cut = if (!heads.eql(.full)) try Cut.init(dims, world, rank) else null;
+-    // the rank's place among the heads' holders: 0 when one rank holds them all
+-    const at: usize = if (cut != null) rank else 0;
++    const cut: ?Cut = if (!heads.eql(.full)) .{ .from = 0, .to = dims } else null;
++    // the rank's place among the heads' holders: the checkpoint's first heads when one rank holds them all
++    const at: @import("cuda_shard.zig").Place = if (cut != null) shard.place() else .{};
+     // a sharded layer's out projection is row-parallel: its K columns are the rank's value heads' (or query heads')
+     const out_cut: ?Cut = if (cut == null) null else if (linear) .{ .from = shard.gdn_v.from * gdn.dv, .to = shard.gdn_v.to * gdn.dv } else .{ .from = shard.q_heads.from * head_dim, .to = shard.q_heads.to * head_dim };
++    // value heads the rank's DeltaNet window runs ahead of its own: the out projection's input starts past them
++    const out_skip: usize = if (cut != null and linear) shard.outSkip(.flash) * gdn.dv else 0;
++    const out_ld: usize = if (cut == null) 0 else if (linear) heads.valueDim() else heads.q * head_dim;
+     var buf: [200]u8 = undefined;
+     var base_buf: [80]u8 = undefined;
+     @memcpy(base_buf[0..base.len], base);
+@@ -365,7 +371,7 @@ fn loadLayerAtRank(gpa: std.mem.Allocator, driver: *cuda.Driver, stream: *cuda.S
+         @memcpy(pre_buf[0..pre.len], pre);
+         const lp = pre_buf[0..pre.len];
+         if (cut != null) {
+-            const st = try heads_cut.delta(heads, at);
++            const st = try heads_cut.deltaAt(heads, at);
+             proj_q = try projections.loadStitchedCut(gpa, driver, store, lp, &heads_cut.delta_parts, &st.ranges, st.n, dims, st.sk);
+         } else proj_q = try projections.loadStitched(gpa, driver, store, lp, &heads_cut.delta_parts, gdn.proj_width, dims);
+         const out_name = try std.fmt.bufPrint(&buf, "{s}.out_proj", .{lp});
+@@ -393,7 +399,7 @@ fn loadLayerAtRank(gpa: std.mem.Allocator, driver: *cuda.Driver, stream: *cuda.S
+         @memcpy(pre_buf[0..pre.len], pre);
+         const ap = pre_buf[0..pre.len];
+         if (cut != null) {
+-            const st = try heads_cut.attention(heads, at);
++            const st = try heads_cut.attentionAt(heads, at);
+             proj_q = try projections.loadStitchedCut(gpa, driver, store, ap, &heads_cut.attention_parts, &st.ranges, st.n, dims, st.sk);
+         } else proj_q = try projections.loadStitched(gpa, driver, store, ap, &heads_cut.attention_parts, proj_n, dims);
+         const out_name = try std.fmt.bufPrint(&buf, "{s}.o_proj", .{ap});
+@@ -509,6 +515,8 @@ fn loadLayerAtRank(gpa: std.mem.Allocator, driver: *cuda.Driver, stream: *cuda.S
+         .experts_down = experts_down,
+         .native_experts = native_experts,
+         .dense_cut = out_cut,
++        .out_skip = @intCast(out_skip),
++        .out_ld = @intCast(out_ld),
+         .heads = heads,
+     };
+ }
+diff --git a/zig/src/families/flashnext/cuda_rank_memory.zig b/zig/src/families/flashnext/cuda_rank_memory.zig
+index a002768..281f434 100644
+--- a/zig/src/families/flashnext/cuda_rank_memory.zig
++++ b/zig/src/families/flashnext/cuda_rank_memory.zig
+@@ -7,7 +7,7 @@ const dense_split = @import("cuda_dense_split.zig");
+ const Entry = core.safetensors.Entry;
+ 
+ pub fn estimate(a: std.mem.Allocator, io: std.Io, dir: []const u8, world: usize, rank: usize) !u64 {
+-    if ((world != 1 and world != 2) or rank >= world) return error.BadRank;
++    if (world == 0 or world > @import("cuda_rank_wire.zig").max_ranks or rank >= world) return error.BadRank;
+     var store = try wt.Store.open(a, io, dir);
+     defer store.deinit();
+     const split = try dense_split.applies(&store, world);
+@@ -40,9 +40,10 @@ fn tensorBytes(name: []const u8, e: Entry, world: usize, split: bool) !u64 {
+     if (std.mem.indexOf(u8, name, ".mlp.experts.") != null) {
+         if (std.mem.endsWith(u8, name, ".weight_scale_2")) return bytes;
+         if (!std.mem.endsWith(u8, name, ".weight")) return 0;
+-        if (e.dtype != .u8 or e.rank != 2 or bytes % (8 * world) != 0) return error.UnexpectedTensor;
+-        // NVFP4 device blocks hold 128 code words and 16 scale words; a rank's whole experts average bytes / world.
+-        return try std.math.mul(u64, bytes / (8 * world), 9);
++        if (e.dtype != .u8 or e.rank != 2 or bytes % 8 != 0) return error.UnexpectedTensor;
++        // NVFP4 device blocks hold 128 code words and 16 scale words; the rank with the most experts holds its share
++        const most: u64 = std.math.divCeil(u64, wt.experts_n, world) catch unreachable;
++        return std.math.divCeil(u64, try std.math.mul(u64, bytes / 8 * 9, most), wt.experts_n);
+     }
+     if (std.mem.indexOf(u8, name, ".weight_scale") != null or std.mem.endsWith(u8, name, ".input_scale")) return 0;
+     if (e.dtype == .f8_e4m3 and e.rank == 2 and std.mem.endsWith(u8, name, ".weight")) {
+diff --git a/zig/src/families/flashnext/cuda_shard.zig b/zig/src/families/flashnext/cuda_shard.zig
+index 2441c85..96ee774 100644
+--- a/zig/src/families/flashnext/cuda_shard.zig
++++ b/zig/src/families/flashnext/cuda_shard.zig
+@@ -5,6 +5,9 @@ const wt = @import("cuda_prompt_wt.zig");
+ const gdn = @import("cuda_gdn.zig");
+ const Heads = @import("cuda_heads.zig").Heads;
+ 
++/// Where a rank's heads start among the checkpoint's: its first key head (GDN), query head and KV head.
++pub const Place = struct { k: usize = 0, q: usize = 0, kv: usize = 0 };
++
+ /// Indices [from, to) of one of the model's counts.
+ pub const Range = struct {
+     from: usize,
+@@ -117,16 +120,38 @@ pub const Shard = struct {
+         return out;
+     }
+ 
+-    /// The head counts the attention and DeltaNet launches take.
+-    pub fn heads(s: Shard) Heads {
+-        return .{ .nk = @intCast(s.gdn_k.len()), .nv = @intCast(s.gdn_v.len()), .q = @intCast(s.q_heads.len()), .kv = @intCast(s.kv_heads.len()) };
++    /// The key heads the rank's DeltaNet runs: the smallest kernel set (all or half) holding `gdn_k`, all their values.
++    pub fn gdnWindow(s: Shard, m: Model) Range {
++        const w = if (2 * s.gdn_k.len() <= m.gdn_k) m.gdn_k / 2 else m.gdn_k;
++        const from = @min(s.gdn_k.from, m.gdn_k - w);
++        return .{ .from = from, .to = from + w };
+     }
+ 
+-    /// Whether today's kernels take these heads: whole key heads, each with the model's value heads in order.
++    /// The head counts the attention and DeltaNet launches take: the GDN window's key and value heads.
++    pub fn heads(s: Shard) Heads {
++        const k = s.gdnWindow(.flash);
++        return .{ .nk = @intCast(k.len()), .nv = @intCast(k.len() * (gdn.nv / gdn.nk)), .q = @intCast(s.q_heads.len()), .kv = @intCast(s.kv_heads.len()) };
++    }
++
++    /// Where the rank's heads start in the checkpoint's: the GDN window's first key head, the first q and KV heads.
++    pub fn place(s: Shard) Place {
++        return .{ .k = s.gdnWindow(.flash).from, .q = s.q_heads.from, .kv = s.kv_heads.from };
++    }
++
++    /// Value heads the GDN window runs ahead of the rank's own (`gdn_v`): the out projection's input skips them.
++    pub fn outSkip(s: Shard, m: Model) usize {
++        return s.gdn_v.from - s.gdnWindow(m).from * (m.gdn_v / m.gdn_k);
++    }
++
++    /// Whether the kernels take these heads: the GDN window holds the value heads, each KV head one group of queries.
+     pub fn kernelHeads(s: Shard, m: Model) bool {
+         const per_key = m.gdn_v / m.gdn_k;
+-        if (s.gdn_k.len() * per_key != s.gdn_v.len() or s.kv_heads.len() * (m.q_heads / m.kv_heads) != s.q_heads.len()) return false;
+-        for (0..s.gdn_v.len()) |i| if (s.gdn_kmap[i] != s.gdn_k.from + i / per_key) return false;
++        const k = s.gdnWindow(m);
++        if (k.from * per_key > s.gdn_v.from or k.to * per_key < s.gdn_v.to) return false;
++        const g = m.q_heads / m.kv_heads;
++        if (s.q_heads.len() % s.kv_heads.len() != 0) return false;
++        const local = s.q_heads.len() / s.kv_heads.len();
++        for (0..s.q_heads.len()) |i| if ((s.q_heads.from + i) / g != s.kv_heads.from + i / local) return false;
+         return true;
+     }
+ 
+@@ -182,8 +207,13 @@ test "three ranks: KV {0}/{0,1}/{1}, 16 value heads each with key heads 5 and 10
+         try std.testing.expectEqual(@as(usize, 82816), s.vocabWidth(m));
+         try std.testing.expectEqual(@as(usize, if (r < 2) 82816 else 248320 - 2 * 82816), s.vocab.len());
+         for (0..6) |l| try std.testing.expectEqual(l % 3 == r, s.layer(l).shared_on);
+-        // no kernel takes a third of the heads yet: the loaders refuse it
+-        try std.testing.expect(!s.kernelHeads(m));
++        // the GDN runs half the key heads (the _h8 kernels): 0-7, 5-12, 8-15, the value heads past gdn_v add nothing
++        const window = [_]usize{ 0, 5, 8 };
++        try std.testing.expect(s.gdnWindow(m).eql(.{ .from = window[r], .to = window[r] + 8 }));
++        try std.testing.expect(s.heads().eql(.{ .nk = 8, .nv = 24, .q = 8, .kv = @intCast(kv[r].len()) }) and s.kernelHeads(m));
++        const skip = [_]usize{ 0, 1, 8 };
++        try std.testing.expectEqual(skip[r], s.outSkip(m));
++        try std.testing.expectEqual(Place{ .k = window[r], .q = 8 * r, .kv = kv[r].from }, s.place());
+         experts = s.experts.to;
+         vocab = s.vocab.to;
+     }
+diff --git a/zig/src/families/flashnext/cuda_split_lane.zig b/zig/src/families/flashnext/cuda_split_lane.zig
+index 7933ce6..5ca8525 100644
+--- a/zig/src/families/flashnext/cuda_split_lane.zig
++++ b/zig/src/families/flashnext/cuda_split_lane.zig
+@@ -13,9 +13,9 @@ pub fn out(self: anytype, x: u64, xs: u64, lw: *const Layer) !usize {
+     const native = lw.out.native orelse return error.UnexpectedTensor;
+     const c = self.m.collective orelse return error.TensorParallelUnavailable;
+     const r = c.reduce orelse return error.TensorParallelUnavailable;
+-    if (n == 0 or n > s.cap or native.n != dims or native.k != cut.width() or native.k != lw.heads.valueDim()) return error.UnexpectedTensor;
++    if (n == 0 or n > s.cap or native.n != dims or native.k != cut.width() or lw.out_skip + native.k > lw.out_ld) return error.UnexpectedTensor;
+     // the rank's heads times its K columns, rounded once to BF16; the sum widens back into part's first slice
+-    try self.k.nativeMatmul(self.stream, x, native.k, n, native, s.rank_output, s.native_part, .bf16, self.hooks.prompt);
++    try self.k.nativeMatmul(self.stream, x + lw.out_skip * 2, lw.out_ld, n, native, s.rank_output, s.native_part, .bf16, self.hooks.prompt);
+     try r.sumWide(c, self.stream, s.rank_output, n * dims, s.part);
+     return 1;
+ }
+diff --git a/zig/src/families/flashnext/cuda_split_lane_test.zig b/zig/src/families/flashnext/cuda_split_lane_test.zig
+index 7a6c702..651c9e7 100644
+--- a/zig/src/families/flashnext/cuda_split_lane_test.zig
++++ b/zig/src/families/flashnext/cuda_split_lane_test.zig
+@@ -186,6 +186,8 @@ const Rig = struct {
+             if (native) lw.out.native = cuda.modelopt.bf16Weight(0x2000, dims, k / 2);
+         }
+         lw.dense_cut = cut;
++        lw.out_skip = 0;
++        lw.out_ld = if (cut != null) @intCast(k / 2) else 0;
+         return lw;
+     }
+ };
+@@ -223,6 +225,30 @@ test "split out lane: a sharded layer's K columns in BF16, summed over the ranks
+     };
+ }
+ 
++test "split out lane: a DeltaNet window past the rank's value heads: the product starts at its own, the row stays whole" {
++    if (builtin.os.tag == .windows) return error.SkipZigTest;
++    var r: Rig = undefined;
++    try r.init();
++    defer r.deinit();
++    // three ranks: 16 value heads of a 24-head window, 0, 1 or 8 heads in
++    for ([_]u32{ 0, 1, 8 }, 0..) |skip, rank| {
++        r.c.rank = rank;
++        r.reduce.peers.?.rank = rank;
++        var lw = r.layer(out_k, true, .{ .from = rank * out_k / 3, .to = (rank + 1) * out_k / 3 });
++        lw.out.k = out_k / 3;
++        lw.out.native = cuda.modelopt.bf16Weight(0x2000, dims, out_k / 3);
++        lw.out_skip = skip * 128;
++        lw.out_ld = @intCast(out_k / 2);
++        var p = r.pass(4, true);
++        p.hooks.prompt = false;
++        Rec.n = 0;
++        try std.testing.expectEqual(@as(usize, 1), try split_lane.out(&p, x_at, 0x20, &lw));
++        try std.testing.expectEqual(@as(i64, @intCast(x_at + skip * 128 * 2)), recorded()[0].a[0]);
++        lw.out_ld = @intCast(out_k / 3 + skip * 128 - 1);
++        try std.testing.expectError(error.UnexpectedTensor, split_lane.out(&p, x_at, 0x20, &lw));
++    }
++}
++
+ test "split out lane: an unsplit layer launches exactly what Pass.lane launches, with or without a collective" {
+     if (builtin.os.tag == .windows) return error.SkipZigTest;
+     var r: Rig = undefined;
+diff --git a/zig/src/families/flashnext/heads_cut.zig b/zig/src/families/flashnext/heads_cut.zig
+index 1da3348..413a91e 100644
+--- a/zig/src/families/flashnext/heads_cut.zig
++++ b/zig/src/families/flashnext/heads_cut.zig
+@@ -9,6 +9,7 @@ const Heads = @import("cuda_heads.zig").Heads;
+ const load = @import("cuda_projection_load.zig");
+ const Cut = @import("cuda_modelopt_experts.zig").Cut;
+ const Ranges = load.Ranges;
++const Place = @import("cuda_shard.zig").Place;
+ 
+ /// The stitched parts of each class, in the order their rows are kept.
+ pub const delta_parts = [_][]const u8{ ".in_proj_qkv", ".in_proj_z", ".in_proj_b", ".in_proj_a" };
+@@ -17,12 +18,25 @@ pub const attention_parts = [_][]const u8{ ".q_proj", ".k_proj", ".v_proj", ".in
+ /// One rank's cut of a stitched in-projection: each part's kept rows, the local width, the whole shape's K slices.
+ pub const Stitch = struct { ranges: [4]Ranges, n: usize, sk: u32 };
+ 
+-/// `h` divides every count of the full heads by one world, and `rank` is one of its ranks.
+-fn check(h: Heads, rank: usize) error{UnevenHeadSplit}!void {
++/// `h` divides every count of the full heads by one world, and `rank` is one of its ranks: its place in even cuts.
++fn uniform(h: Heads, rank: usize) error{UnevenHeadSplit}!Place {
+     const f = Heads.full;
+     if (h.nk == 0 or f.nk % h.nk != 0) return error.UnevenHeadSplit;
+     const w: usize = f.nk / h.nk;
+     if (f.nv != w * h.nv or f.q != w * h.q or f.kv != w * h.kv or rank >= w) return error.UnevenHeadSplit;
++    return .{ .k = rank * h.nk, .q = rank * h.q, .kv = rank * h.kv };
++}
++
++/// The place of `rank` among even cuts of `h`.
++pub fn placeOf(h: Heads, rank: usize) !Place {
++    return uniform(h, rank);
++}
++
++/// `h` at `p` lies inside the full heads, each key head with all its value heads.
++fn inside(h: Heads, p: Place) error{UnevenHeadSplit}!void {
++    const f = Heads.full;
++    if (h.nk == 0 or h.kv == 0 or h.nv != h.nk * (f.nv / f.nk)) return error.UnevenHeadSplit;
++    if (p.k + h.nk > f.nk or p.q + h.q > f.q or p.kv + h.kv > f.kv) return error.UnevenHeadSplit;
+ }
+ 
+ fn span(from: usize, width: usize) Cut {
+@@ -31,25 +45,38 @@ fn span(from: usize, width: usize) Cut {
+ 
+ /// The q, k and v channels of the rank's key and value heads, in the layout `in_proj_qkv` and conv1d share.
+ pub fn convChannels(h: Heads, rank: usize) !Ranges {
+-    try check(h, rank);
++    return convAt(h, try uniform(h, rank));
++}
++
++pub fn convAt(h: Heads, p: Place) !Ranges {
++    try inside(h, p);
+     const qk = h.nk * gdn.dk;
+     const v = h.nv * gdn.dv;
+     const whole_qk = Heads.full.nk * gdn.dk;
+-    return Ranges.of(&.{ span(rank * qk, qk), span(whole_qk + rank * qk, qk), span(2 * whole_qk + rank * v, v) });
++    const v0 = p.k * (h.nv / h.nk) * gdn.dv;
++    return Ranges.of(&.{ span(p.k * gdn.dk, qk), span(whole_qk + p.k * gdn.dk, qk), span(2 * whole_qk + v0, v) });
+ }
+ 
+ /// The rank's value heads, the rows of `in_proj_b` and `in_proj_a` and the entries of `A_log` and `dt_bias`.
+ pub fn valueHeads(h: Heads, rank: usize) !Cut {
+-    try check(h, rank);
+-    return span(rank * h.nv, h.nv);
++    return valuesAt(h, try uniform(h, rank));
++}
++
++pub fn valuesAt(h: Heads, p: Place) !Cut {
++    try inside(h, p);
++    return span(p.k * (h.nv / h.nk), h.nv);
+ }
+ 
+ /// The DeltaNet in-projection: q, k and v channels, z of each value head, then b and a.
+ pub fn delta(h: Heads, rank: usize) !Stitch {
+-    const vh = try valueHeads(h, rank);
++    return deltaAt(h, try uniform(h, rank));
++}
++
++pub fn deltaAt(h: Heads, p: Place) !Stitch {
++    const vh = try valuesAt(h, p);
+     const z = h.nv * gdn.dv;
+     const s: Stitch = .{
+-        .ranges = .{ try convChannels(h, rank), Ranges.of(&.{span(rank * z, z)}), Ranges.of(&.{vh}), Ranges.of(&.{vh}) },
++        .ranges = .{ try convAt(h, p), Ranges.of(&.{span(vh.from * gdn.dv, z)}), Ranges.of(&.{vh}), Ranges.of(&.{vh}) },
+         .n = h.projWidth(),
+         .sk = cuda.qmmf.splitK(Heads.full.projWidth(), wt.dims),
+     };
+@@ -59,14 +86,18 @@ pub fn delta(h: Heads, rank: usize) !Stitch {
+ 
+ /// The attention in-projection: each query head's q and gate rows, k and v of the KV head, the indexer whole.
+ pub fn attention(h: Heads, rank: usize) !Stitch {
+-    try check(h, rank);
++    return attentionAt(h, try uniform(h, rank));
++}
++
++pub fn attentionAt(h: Heads, p: Place) !Stitch {
++    try inside(h, p);
+     const q = h.q * 2 * wt.head_dim;
+     const kv = h.kv * wt.head_dim;
+     const s: Stitch = .{
+         .ranges = .{
+-            Ranges.of(&.{span(rank * q, q)}),
+-            Ranges.of(&.{span(rank * kv, kv)}),
+-            Ranges.of(&.{span(rank * kv, kv)}),
++            Ranges.of(&.{span(p.q * 2 * wt.head_dim, q)}),
++            Ranges.of(&.{span(p.kv * wt.head_dim, kv)}),
++            Ranges.of(&.{span(p.kv * wt.head_dim, kv)}),
+             Ranges.of(&.{span(0, wt.index_heads * wt.index_dim + wt.index_dim)}),
+         },
+         .n = h.projN(),
+@@ -83,8 +114,8 @@ fn rows(ranges: [4]Ranges) usize {
+ }
+ 
+ /// The rank's channels of a BF16 conv1d weight (channel-major, `taps` per channel), copied before the store moves on.
+-pub fn convRows(a: std.mem.Allocator, t: core.safetensors.Tensor, h: Heads, rank: usize) ![]u8 {
+-    const kept = try convChannels(h, rank);
++pub fn convRows(a: std.mem.Allocator, t: core.safetensors.Tensor, h: Heads, p: Place) ![]u8 {
++    const kept = try convAt(h, p);
+     const row = gdn.taps * 2;
+     if (t.dtype != .bf16 or t.rank == 0 or t.dim(0) != Heads.full.convDim() or t.bytes.len != t.dim(0) * row)
+         return error.UnexpectedTensor;
+@@ -95,8 +126,8 @@ pub fn convRows(a: std.mem.Allocator, t: core.safetensors.Tensor, h: Heads, rank
+ }
+ 
+ /// The rank's entries of a per-value-head vector (`A_log`, `dt_bias`) of the full heads.
+-pub fn valueSlice(values: []const f32, h: Heads, rank: usize) ![]const f32 {
++pub fn valueSlice(values: []const f32, h: Heads, p: Place) ![]const f32 {
+     if (values.len != Heads.full.nv) return error.UnexpectedTensor;
+-    const c = try valueHeads(h, rank);
++    const c = try valuesAt(h, p);
+     return values[c.from..c.to];
+ }
+diff --git a/zig/src/native/cuda_refusal.zig b/zig/src/native/cuda_refusal.zig
+index a17c2a8..0073603 100644
+--- a/zig/src/native/cuda_refusal.zig
++++ b/zig/src/native/cuda_refusal.zig
+@@ -502,7 +502,7 @@ test "a rank outside its world and a world the family does not serve refuse by n
+     defer arena.deinit();
+     const a = arena.allocator();
+     const fnx = @import("flashnext").native;
+-    try std.testing.expectEqualStrings(fnx.worlds.refusal, (try place(fnx, a, .{ .dir = "d", .model_type = "m", .tp = 3, .given = .{ .tp = true } })).?);
++    try std.testing.expectEqualStrings(fnx.worlds.refusal, (try place(fnx, a, .{ .dir = "d", .model_type = "m", .tp = 4, .given = .{ .tp = true } })).?);
+     try std.testing.expectEqualStrings("argument --rank: 1 is not below --tp 1", (try place(fnx, a, .{ .dir = "d", .model_type = "m", .rank = 1, .given = .{ .rank = true } })).?);
+     try std.testing.expect(try place(fnx, a, .{ .dir = "d", .model_type = "m", .tp = 2, .rank = 1, .given = .{ .tp = true, .rank = true } }) == null);
+     try std.testing.expect(try place(fnx, a, .{ .dir = "d", .model_type = "m" }) == null);
+diff --git a/zig/tests/fixtures/gradient-serving.tsv b/zig/tests/fixtures/gradient-serving.tsv
+index 7233723..80f5a3e 100644
+--- a/zig/tests/fixtures/gradient-serving.tsv
++++ b/zig/tests/fixtures/gradient-serving.tsv
+@@ -133,7 +133,7 @@ zig/src/families/flashnext/cuda_images.zig	4696ef29dc81f30882f964d69a71c5378b247
+ zig/src/families/flashnext/cuda_images_test.zig	4278e5241f6c7e0e710e9a8ddf0482855db158eeee2463200a2c2de32c9dadd7	raw	#3164 (resumed image rows tested)
+ zig/src/families/flashnext/cuda_lanes.zig	a5c77756597cb839d9cdcc07a24d3d8cde7a58a0f9df319045e169693df8b284	raw	main 4f6017ced (marks inside the pass), fbca90714 (shared solo-chunk rule, #2391), 80e0fd72c (#2753: non-finite draft rows refused by name; finite rows unchanged), dfd9ac5ef4 (#2585: TF_FLASHNEXT_* read through platform/environment.zig, malformed text refused at startup; valid values keep their meaning), #1953: the ladder's values through snap_intermediate, #3308 (loader host test updates the named startup-refusal expectations; no runtime edit to this pinned file); #3135 (kept_disk renamed kept_view for the shared kept image; no served change), this change (the page pool opens with the load's device and io, for its arena mapped as pages are used; a new paged stream's first prompt step waits while the arena's thread maps its pieces; paging off: unchanged), #2917: one launch description and rank flags change this source; #3164 (resumed image rows passed to the tower), #3219, #2919 (the resolved rank and world reach visionBytes); TF_FLASHNEXT_KV_PAGES_ALL=1 puts the engine's own stream on pages too and the pool is named for /metrics; paging off or pages without _ALL: unchanged
+ zig/src/families/flashnext/cuda_lanes_admission_test.zig	eef300305c40846de8d362f32d1f5274fd3896fa3959a658cf72b86a394949cc	raw	this branch: the admission test's capacity expects the load's window buffers (mtp.bufferRows())
+-zig/src/families/flashnext/cuda_lanes_load.zig	c3880103e9266e5afa4a15572ff2bf3a58185d146f4971681fa1b95164740ec2	raw	main dfd9ac5ef4 (#2585: TF_FLASHNEXT_* read through platform/environment.zig, malformed text refused at startup; valid values keep their meaning), #3467: after load a shard drops its page cache except the n-gram ranges, and the sweep reaches nested shards; tensors and replies are unchanged, this change (the load's device and io handed to the page pool's arena; paging off: unchanged); main dfd9ac5ef4 (#2585: TF_FLASHNEXT_* read through platform/environment.zig, malformed text refused at startup; valid values keep their meaning), #3467: after load a shard drops its page cache except the n-gram ranges, and the sweep reaches nested shards; tensors and replies are unchanged, this change (the load's device and io handed to the page pool's arena; paging off: unchanged); #3456: a checkpoint's vision tower loads only with --vision, images without it are refused by the shared gate; text replies are unchanged; #3368 (a captured kernel set with another shape refused by name; default-shape replies unchanged); #3368 (a captured kernel set with another shape refused by name; default-shape replies unchanged); main dfd9ac5ef4 (#2585: TF_FLASHNEXT_* read through platform/environment.zig, malformed text refused at startup; valid values keep their meaning), #3467: after load a shard drops its page cache except the n-gram ranges, and the sweep reaches nested shards; tensors and replies are unchanged, this change (the load's device and io handed to the page pool's arena; paging off: unchanged); #3368 (a captured kernel set with another shape refused by name; the head load takes the engine's widths; default-shape replies unchanged); TF_FLASHNEXT_KV_PAGES_ALL=1 puts the engine's own stream on pages too and the pool is named for /metrics; paging off or pages without _ALL: unchanged
++zig/src/families/flashnext/cuda_lanes_load.zig	9aab9900003798688c3e43c3cfb297f572bc13edd3a65adedea56e20c1bf67e7	raw	main dfd9ac5ef4 (#2585: TF_FLASHNEXT_* read through platform/environment.zig, malformed text refused at startup; valid values keep their meaning), #3467: after load a shard drops its page cache except the n-gram ranges, and the sweep reaches nested shards; tensors and replies are unchanged, this change (the load's device and io handed to the page pool's arena; paging off: unchanged); main dfd9ac5ef4 (#2585: TF_FLASHNEXT_* read through platform/environment.zig, malformed text refused at startup; valid values keep their meaning), #3467: after load a shard drops its page cache except the n-gram ranges, and the sweep reaches nested shards; tensors and replies are unchanged, this change (the load's device and io handed to the page pool's arena; paging off: unchanged); #3456: a checkpoint's vision tower loads only with --vision, images without it are refused by the shared gate; text replies are unchanged; #3368 (a captured kernel set with another shape refused by name; default-shape replies unchanged); #3368 (a captured kernel set with another shape refused by name; default-shape replies unchanged); main dfd9ac5ef4 (#2585: TF_FLASHNEXT_* read through platform/environment.zig, malformed text refused at startup; valid values keep their meaning), #3467: after load a shard drops its page cache except the n-gram ranges, and the sweep reaches nested shards; tensors and replies are unchanged, this change (the load's device and io handed to the page pool's arena; paging off: unchanged); #3368 (a captured kernel set with another shape refused by name; the head load takes the engine's widths; default-shape replies unchanged); TF_FLASHNEXT_KV_PAGES_ALL=1 puts the engine's own stream on pages too and the pool is named for /metrics; paging off or pages without _ALL: unchanged
+ zig/src/families/flashnext/cuda_lanes_restore_test.zig	d5d07de22add7d9b9696a3f7b00d228f889040ae8292573638b285fb35d6cc13	raw
+ zig/src/families/flashnext/cuda_launch.zig	fbf5e3f1c966bb3df7059560fb304e8291e31caa4a2ad73549ccf5f710b661ac	raw	exports cuda_moe_exchange.zig for its device test; no served change; #2837 (Flash Next TP=2 graph replay); #3413 exports cuda_tiles.zig and readout_fused.zig for their tests; #3368 (topkMany takes the slot count, a captured set serves the default shape only; default-shape replies unchanged); exports cuda_moe_exchange.zig for its device test; no served change; #2837 (Flash Next TP=2 graph replay); #3413 exports cuda_tiles.zig and readout_fused.zig for their tests; D1040 (opt-in TF_FLASHNEXT_GRAPH_TAIL); hc-slot16 series
+ zig/src/families/flashnext/cuda_media.zig	394601e8a807f5516f501efcaefa6fb3308f392ee322db7296b11c90814f8eea	raw
+@@ -154,16 +154,16 @@ zig/src/families/flashnext/cuda_ple_check.zig	e8b7cac1e0d3718f106482f6cff7375c00
+ zig/src/families/flashnext/cuda_ple_nvfp4_test.zig	742bef48f8ddbf7257c18ad78911d519d8a49a2d9fce5885df7377875bf8008c	raw
+ zig/src/families/flashnext/cuda_projection.zig	42e553d337ee5b2acd2146018a4db96bc471a5cc7bc2a87f567ace934b1b40d5	raw
+ zig/src/families/flashnext/cuda_projection_load.zig	8c415a070d7dada62f98646bc72c7b7cc29b3ac018a6638684d23a16d959681e	raw
+-zig/src/families/flashnext/cuda_projection_load_test.zig	bcbd6ed2753c863916a2163d1cf72544429c776365702e860f52cd22449354a1	raw
+-zig/src/families/flashnext/cuda_prompt.zig	448e45f0be48f23428a778730d2d844775a8d504b3f305a1712c12a9c896d033	raw	TF_FLASHNEXT_FUSED_SPLIT read at engine init; sets only its own native_lane; #3368 (the widths config.json selects size the scratch, a layer's shared rows checked against them; default-shape replies unchanged); TF_FLASHNEXT_FUSED_SPLIT read at engine init; sets only its own native_lane; D1040 (opt-in TF_FLASHNEXT_GRAPH_TAIL)
+-zig/src/families/flashnext/cuda_prompt_load.zig	a0f4f942231ffcd91e97e417065fdf4ff2bd07f7d5812f82e563d6e5053a2733	raw	the fused experts names select the modelopt MLP load; other layers unchanged
++zig/src/families/flashnext/cuda_projection_load_test.zig	6314ef4d3beeba610f02e97648fc8acd6578e1bba39bd8969f2f811a086401da	raw
++zig/src/families/flashnext/cuda_prompt.zig	c14f56f2c62361b4f8e8b8b0fc3818c902b4a4b34cff4a7bf056a6e877bfe929	raw	TF_FLASHNEXT_FUSED_SPLIT read at engine init; sets only its own native_lane; #3368 (the widths config.json selects size the scratch, a layer's shared rows checked against them; default-shape replies unchanged); TF_FLASHNEXT_FUSED_SPLIT read at engine init; sets only its own native_lane; D1040 (opt-in TF_FLASHNEXT_GRAPH_TAIL)
++zig/src/families/flashnext/cuda_prompt_load.zig	63d34831e8f2abdcd1b94a0b834666e770c05a2d65486ba008f800f8908f8e54	raw	the fused experts names select the modelopt MLP load; other layers unchanged
+ zig/src/families/flashnext/cuda_prompt_main.zig	2543cd166dc80cd97b1ca1ce930a6150f9d36b52ee231744606f83bf54f0669d	raw	main dfd9ac5ef4 (#2585: the TF_FLASHNEXT_* startup check), c274b45cc1 (the check through the flashnext module)
+ zig/src/families/flashnext/cuda_prompt_step.zig	df47388a65fd1b79d91418cde75857cc00bde38dd543e82689eabd71a72368fa	raw	#3368 (the MLX row write-back's 10 and 11 named by the default slot count; its arguments unchanged)
+ zig/src/families/flashnext/cuda_prompt_wt.zig	b78d85a90c729f2f558505e8ef1784c238e3f0ee171a61b5bcfe549cc0834daa	raw	#3467: after load a shard drops its page cache except the n-gram ranges, and the sweep reaches nested shards; tensors and replies are unchanged#3413 (an MLX affine read-out refuses TF_FLASHNEXT_READOUT_FUSED=1 by name; unchanged when unset); the fused read-out is on by default, and only an explicit 1 is refused
+ zig/src/families/flashnext/cuda_qmm.zig	6d035feb053691cc9750a369c86a5463d41ed942764ad85b861bb628c106dccf	raw
+ zig/src/families/flashnext/cuda_rank_engine.zig	8a733e4ed1d54fd4a67807a9033b020bf14bcf6303d126a882fa7b739b9eea12	raw
+ zig/src/families/flashnext/cuda_rank_media.zig	e5c268c8cf257934bb49fe401ba6213ea8b108258bbfd4d06edb990d568c3c2b	raw
+-zig/src/families/flashnext/cuda_rank_memory.zig	3544070a8409f6ea776096d189af03ec24b384873b185cabe0e040f2290b9f58	raw
++zig/src/families/flashnext/cuda_rank_memory.zig	b0da374126595b4701a9b963ae42a708148efc4ced540c7bd6dc903a7f5a8065	raw
+ zig/src/families/flashnext/cuda_rank_wire.zig	c6bf701a363c3c6bb9abe4996cb84ede0512873542a2acc3c8a04d2a95ce218f	raw	a control-link wait polls with a 50 us timeout for its first 50 ms, then blocks; how the host waits only, replies unchanged
+ zig/src/families/flashnext/cuda_round_graph.zig	7fa3a54e93c81de36cf3962d0a68eb72a7dd81b8869f47b6d9ed8b9a6cc325cd	raw	main dfd9ac5ef4 (#2585: TF_FLASHNEXT_* read through platform/environment.zig, malformed text refused at startup; valid values keep their meaning)
+ zig/src/families/flashnext/cuda_rows.zig	735fc8915036e47d09f533f4e5948e5fc4b61556172ebe2c6bfdaad3e0373216	raw	main dfd9ac5ef4 (#2585: TF_FLASHNEXT_* read through platform/environment.zig, malformed text refused at startup; valid values keep their meaning)
+-- 
+2.56.0
+

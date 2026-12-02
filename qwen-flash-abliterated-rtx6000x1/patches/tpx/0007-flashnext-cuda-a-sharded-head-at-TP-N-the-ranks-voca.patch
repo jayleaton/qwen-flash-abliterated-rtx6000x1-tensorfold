@@ -1,0 +1,120 @@
+From c5fe90e97171a8b8a9b3b196fd721b070f7ea250 Mon Sep 17 00:00:00 2001
+From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
+Date: Tue, 1 Dec 2026 19:36:11 +0000
+Subject: [PATCH 07/11] flashnext: cuda: a sharded head at TP=N, the ranks'
+ vocabulary columns gathered by the all-reduce
+
+TF_FLASHNEXT_SHARD_HEAD (off by default) keeps each rank's vocabulary columns: vocabCut's 128-padded equal
+widths, the last rank's ending at the vocabulary (82,816 / 82,816 / 82,688 at three ranks), where it took two
+equal halves before. Each rank projects its columns, writes them in place in zeroed logits rows and the layers'
+all-reduce sums the rows in rank order: one non-zero term a column, so the gather is exact. It runs over the
+peers where NCCL cannot serve (ranks sharing a device), which the two-rank NCCL allGather could not.
+
+TP=1 is unchanged: a whole head projects straight into the logits.
+---
+ .../families/flashnext/cuda_batch_head.zig    | 18 +++++++++++++--
+ zig/src/families/flashnext/cuda_head.zig      | 23 ++++++++++++++-----
+ zig/tests/fixtures/gradient-serving.tsv       |  2 +-
+ 3 files changed, 34 insertions(+), 9 deletions(-)
+
+diff --git a/zig/src/families/flashnext/cuda_batch_head.zig b/zig/src/families/flashnext/cuda_batch_head.zig
+index 57f7b0b..b779c98 100644
+--- a/zig/src/families/flashnext/cuda_batch_head.zig
++++ b/zig/src/families/flashnext/cuda_batch_head.zig
+@@ -81,8 +81,22 @@ pub fn projectHead(self: anytype, out: u64, n: usize) !void {
+         _ = try self.lane(s.mixed, s.xsm, self.m.head, out, s.dummy, n, 1);
+         return;
+     }
+-    if (self.m.head.n != vocab / 2 or n > s.cap or n > s.head_rows) return error.UnexpectedTensor;
++    return gatherHead(self, out, n);
++}
++
++/// A sharded head's rows: the rank's columns, zero elsewhere, summed over the ranks (one term a column: exact).
++fn gatherHead(self: anytype, out: u64, n: usize) !void {
++    const s = self.s;
+     const c = self.m.collective orelse return error.TensorParallelUnavailable;
++    const r = c.reduce orelse return error.TensorParallelUnavailable;
++    const cols = @import("cuda_shard.zig").vocabCut(vocab, r.world.world, r.world.rank);
++    if (self.m.head.n != cols.len() or n > s.cap or n > s.head_rows or r.max_count < vocab) return error.UnexpectedTensor;
+     _ = try self.lane(s.mixed, s.xsm, self.m.head, s.head_local, s.dummy, n, 1);
+-    for (0..n) |r| try c.gather(self.stream, s.head_local + r * vocab, out + r * vocab * 2, vocab / 2);
++    const d = self.stream.d;
++    try d.check(d.api.cuMemsetD8Async(out, 0, n * vocab * 2, self.stream.handle), "cuMemsetD8Async");
++    const p: cuda.abi.Memcpy2D = .{ .src = s.head_local, .src_pitch = cols.len() * 2, .dst = out + cols.from * 2, .dst_pitch = vocab * 2, .width = cols.len() * 2, .height = n };
++    try d.check(d.api.cuMemcpy2DAsync_v2(&p, self.stream.handle), "cuMemcpy2DAsync");
++    const most = r.max_count / vocab;
++    var at: usize = 0;
++    while (at < n) : (at += most) try r.sum(c, self.stream, out + at * vocab * 2, @min(most, n - at) * vocab);
+ }
+diff --git a/zig/src/families/flashnext/cuda_head.zig b/zig/src/families/flashnext/cuda_head.zig
+index 08e7b72..fd08d02 100644
+--- a/zig/src/families/flashnext/cuda_head.zig
++++ b/zig/src/families/flashnext/cuda_head.zig
+@@ -4,7 +4,7 @@ const Tensor = @import("core").safetensors.Tensor;
+ const Range = @import("cuda_shard.zig").Range;
+ const vocabCut = @import("cuda_shard.zig").vocabCut;
+ 
+-/// TF_FLASHNEXT_SHARD_HEAD: unset, blank or 0 keeps the whole output head on each rank, 1 keeps only its half.
++/// TF_FLASHNEXT_SHARD_HEAD: unset, blank or 0 keeps the whole output head on each rank, 1 keeps only its columns.
+ pub fn setting(value: ?[]const u8) !bool {
+     return @import("sys").environment.value(bool, "TF_FLASHNEXT_SHARD_HEAD", value, false) catch return error.BadHeadSharding;
+ }
+@@ -13,9 +13,9 @@ pub fn enabled() !bool {
+     return setting(@import("sys").getenv("TF_FLASHNEXT_SHARD_HEAD"));
+ }
+ 
+-/// The head rows of a shard's vocabulary columns `cols`; the two-rank gather takes two equal halves only.
++/// The head rows of a shard's vocabulary columns `cols` (vocabCut's, at any world past one).
+ pub fn shard(t: Tensor, world: usize, cols: Range) !Tensor {
+-    if (world != 2 or t.rank != 2 or t.dtype != .bf16 or t.dim(0) == 0 or t.dim(0) % 256 != 0 or cols.to > t.dim(0) or cols.len() * world != t.dim(0))
++    if (world < 2 or t.rank != 2 or t.dtype != .bf16 or t.dim(0) == 0 or cols.len() == 0 or cols.to > t.dim(0))
+         return error.BadHeadSharding;
+     const bytes = try std.math.mul(usize, try std.math.mul(usize, t.dim(0), t.dim(1)), 2);
+     if (t.bytes.len != bytes) return error.UnexpectedTensor;
+@@ -39,9 +39,6 @@ test "head partitions preserve every BF16 byte in global vocabulary order" {
+     try std.testing.expectError(error.BadHeadSharding, shard(t, 2, vocabCut(256, 2, 2)));
+     try std.testing.expectError(error.BadHeadSharding, shard(t, 2, .{ .from = 128, .to = 384 }));
+     var bad = t;
+-    bad.shape[0] = 255;
+-    try std.testing.expectError(error.BadHeadSharding, shard(bad, 2, vocabCut(255, 2, 0)));
+-    bad = t;
+     bad.bytes = bytes[1..];
+     try std.testing.expectError(error.UnexpectedTensor, shard(bad, 2, vocabCut(256, 2, 0)));
+     try std.testing.expect(!try setting(null));
+@@ -54,6 +51,20 @@ test "head partitions preserve every BF16 byte in global vocabulary order" {
+     try std.testing.expectError(error.BadHeadSharding, setting("on"));
+ }
+ 
++test "a three-rank head: padded equal cuts, the last rank's ending at the vocabulary, every row once" {
++    var bytes: [1000 * 2 * 2]u8 = undefined;
++    for (&bytes, 0..) |*v, i| v.* = @truncate(i * 7 + i / 253);
++    const t: Tensor = .{ .dtype = .bf16, .rank = 2, .shape = .{ 1000, 2, 0, 0, 0 }, .bytes = &bytes };
++    var at: usize = 0;
++    for (0..3, [_]usize{ 384, 384, 232 }) |rank, rows| {
++        const part = try shard(t, 3, vocabCut(1000, 3, rank));
++        try std.testing.expectEqual(rows, part.dim(0));
++        try std.testing.expectEqualSlices(u8, bytes[at..][0 .. rows * 4], part.bytes);
++        at += rows * 4;
++    }
++    try std.testing.expectEqual(bytes.len, at);
++}
++
+ test "head split: the production reader takes its own environment, blank as unset and junk refused" {
+     const env = @import("sys").env;
+     defer _ = env.unsetenv("TF_FLASHNEXT_SHARD_HEAD");
+diff --git a/zig/tests/fixtures/gradient-serving.tsv b/zig/tests/fixtures/gradient-serving.tsv
+index 00729a5..7233723 100644
+--- a/zig/tests/fixtures/gradient-serving.tsv
++++ b/zig/tests/fixtures/gradient-serving.tsv
+@@ -128,7 +128,7 @@ zig/src/families/flashnext/cuda_embed_main.zig	2b596788cccd420368fe803676e8ad45a
+ zig/src/families/flashnext/cuda_gdn.zig	017bf5d52085a7a2cfcb899fc26d08fe92ed21ba1673f9e1a1476a1e2e2dc45a	raw
+ zig/src/families/flashnext/cuda_glue.zig	dc994a680c1c29dffbc687acb00dd4fe57193711c6bdb5ec75aae6f9e9aa7938	raw	#3368 (topkMany takes the slot count; default-shape replies unchanged); hc-slot16 series; hc-slot16 series; qsa-tc series
+ zig/src/families/flashnext/cuda_hc.zig	01f897ac65d6edd2cd6ac76d97cb4d96619c25ffa85bd619d6d76f4f465cda9a	raw
+-zig/src/families/flashnext/cuda_head.zig	aae8205c35966ea54b3b966897d516a6da240046e2cb99e468ef682fbb0eadad	raw	#3749: TF_FLASHNEXT_SHARD_HEAD read through platform/environment.zig, blank as unset
++zig/src/families/flashnext/cuda_head.zig	f9ff1ac7730a90db804ac8fd090fac17f1ed49d517072d26b2d844929de1500d	raw	#3749: TF_FLASHNEXT_SHARD_HEAD read through platform/environment.zig, blank as unset
+ zig/src/families/flashnext/cuda_images.zig	4696ef29dc81f30882f964d69a71c5378b247bfb772b51b354569639bf5a8812	raw	#3164 (a resumed prompt sends only the images past its kept state); #3164 (a resumed prompt sends only the images past its kept state); #3456: a checkpoint's vision tower loads only with --vision, images without it are refused by the shared gate; text replies are unchanged
+ zig/src/families/flashnext/cuda_images_test.zig	4278e5241f6c7e0e710e9a8ddf0482855db158eeee2463200a2c2de32c9dadd7	raw	#3164 (resumed image rows tested)
+ zig/src/families/flashnext/cuda_lanes.zig	a5c77756597cb839d9cdcc07a24d3d8cde7a58a0f9df319045e169693df8b284	raw	main 4f6017ced (marks inside the pass), fbca90714 (shared solo-chunk rule, #2391), 80e0fd72c (#2753: non-finite draft rows refused by name; finite rows unchanged), dfd9ac5ef4 (#2585: TF_FLASHNEXT_* read through platform/environment.zig, malformed text refused at startup; valid values keep their meaning), #1953: the ladder's values through snap_intermediate, #3308 (loader host test updates the named startup-refusal expectations; no runtime edit to this pinned file); #3135 (kept_disk renamed kept_view for the shared kept image; no served change), this change (the page pool opens with the load's device and io, for its arena mapped as pages are used; a new paged stream's first prompt step waits while the arena's thread maps its pieces; paging off: unchanged), #2917: one launch description and rank flags change this source; #3164 (resumed image rows passed to the tower), #3219, #2919 (the resolved rank and world reach visionBytes); TF_FLASHNEXT_KV_PAGES_ALL=1 puts the engine's own stream on pages too and the pool is named for /metrics; paging off or pages without _ALL: unchanged
+-- 
+2.56.0
+

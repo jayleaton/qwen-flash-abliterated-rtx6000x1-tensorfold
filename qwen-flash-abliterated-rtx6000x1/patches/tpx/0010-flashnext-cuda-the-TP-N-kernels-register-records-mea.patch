@@ -1,0 +1,28 @@
+From 0e23115f39c0978374afcd8d47857434eb273a30 Mon Sep 17 00:00:00 2001
+From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
+Date: Tue, 1 Dec 2026 22:00:14 +0000
+Subject: [PATCH 10/11] flashnext: cuda: the TP=N kernels' register records,
+ measured on every contract SM
+
+tf_tpx_moe16_branch and tf_widen_bf16 were recorded before their first build; cuobjdump on sm_80, 86, 89, 120 and 121
+reads 32/40/40/40/40 and 22/22/22/40/40 registers.
+---
+ zig/src/core/contract/peer_reduce_records.zig | 4 ++--
+ 1 file changed, 2 insertions(+), 2 deletions(-)
+
+diff --git a/zig/src/core/contract/peer_reduce_records.zig b/zig/src/core/contract/peer_reduce_records.zig
+index d422eb5..ec760f6 100644
+--- a/zig/src/core/contract/peer_reduce_records.zig
++++ b/zig/src/core/contract/peer_reduce_records.zig
+@@ -11,6 +11,6 @@ fn usage(regs: [5]u32) [limits.sms.len]limits.Usage {
+ pub const records = [_]registry.CudaRecord{
+     .{ .launch = .{ .name = "peer_reduce tf_peer_sum_bf16", .symbol = "tf_peer_sum_bf16", .image = "peer_reduce", .threads = 256 }, .usage = usage(.{ 48, 40, 40, 40, 40 }) },
+     .{ .launch = .{ .name = "peer_reduce tf_rank_sum_bf16", .symbol = "tf_rank_sum_bf16", .image = "peer_reduce", .threads = 256 }, .usage = usage(.{ 32, 37, 37, 34, 34 }) },
+-    .{ .launch = .{ .name = "tpx_layer tf_tpx_moe16_branch", .symbol = "tf_tpx_moe16_branch", .image = "tpx_layer", .threads = 256 }, .usage = usage(.{ 24, 24, 24, 24, 24 }) },
+-    .{ .launch = .{ .name = "peer_reduce tf_widen_bf16", .symbol = "tf_widen_bf16", .image = "peer_reduce", .threads = 256 }, .usage = usage(.{ 16, 16, 16, 16, 16 }) },
++    .{ .launch = .{ .name = "tpx_layer tf_tpx_moe16_branch", .symbol = "tf_tpx_moe16_branch", .image = "tpx_layer", .threads = 256 }, .usage = usage(.{ 32, 40, 40, 40, 40 }) },
++    .{ .launch = .{ .name = "peer_reduce tf_widen_bf16", .symbol = "tf_widen_bf16", .image = "peer_reduce", .threads = 256 }, .usage = usage(.{ 22, 22, 22, 40, 40 }) },
+ };
+-- 
+2.56.0
+

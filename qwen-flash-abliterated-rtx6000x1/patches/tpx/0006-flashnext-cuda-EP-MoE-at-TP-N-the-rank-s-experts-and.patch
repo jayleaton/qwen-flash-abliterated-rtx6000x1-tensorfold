@@ -1,0 +1,640 @@
+From 21986400609d94d66dedac2abf21bdcd1aded6cb Mon Sep 17 00:00:00 2001
+From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
+Date: Tue, 1 Dec 2026 19:25:55 +0000
+Subject: [PATCH 06/11] flashnext: cuda: EP MoE at TP=N, the rank's experts and
+ the rotating shared expert summed by the layer's all-reduce
+
+A sharded layer's routed experts are expert-parallel: each rank loads a contiguous range of whole experts (the
+checkpoint and ModelOpt loaders name them from the range's first, so the FP8 checkpoint path no longer refuses
+TP > 1), runs the picks that land on them, and writes a partial MoE branch. The shared expert sits whole on one
+rank a layer (layer % world) and only that rank adds it. The partial branch rounds once to BF16, the layer's second
+all-reduce sums it in rank order and the sum widens back into moe_f32 for the write-back (pending_f32).
+
+HC_SLOT16 now serves at TP > 1: tf_tpx_moe16_branch (tpx_layer.cu, a late image in tf_images) applies MODE 3's
+slot order and rounding to the rank's BF16 slots, plus the shared FP32 rows on the shared rank only, then the same
+sum. This retires the MoE exchange's gathers (sumBlock / gatherF32) and the shared expert's output-row cut; the rank
+memory estimate counts the shared expert whole on every rank, its largest share.
+
+TP=1 takes none of these paths: one rank owns every expert and the shared expert, and the branch is unchanged.
+---
+ zig/build/cuda_kernels.zig                    |  1 +
+ zig/kernels/cuda/tpx_layer.cu                 | 18 ++++++
+ zig/src/core/contract/peer_reduce_records.zig |  3 +-
+ zig/src/cuda/kernels.zig                      |  1 +
+ .../families/flashnext/cuda_ck_experts.zig    | 20 +++----
+ .../families/flashnext/cuda_dense_split.zig   |  9 +--
+ .../families/flashnext/cuda_lanes_explain.zig |  3 +-
+ .../families/flashnext/cuda_mixed_experts.zig | 12 ++--
+ .../flashnext/cuda_modelopt_threads.zig       | 13 ++--
+ .../families/flashnext/cuda_moe_native.zig    | 23 +++++--
+ .../families/flashnext/cuda_moe_slot16.zig    |  7 ++-
+ .../families/flashnext/cuda_prompt_load.zig   |  2 +-
+ .../families/flashnext/cuda_rank_memory.zig   | 60 ++++++++++---------
+ zig/src/families/flashnext/cuda_reduce.zig    | 15 +++++
+ .../families/flashnext/cuda_shared_split.zig  |  2 +-
+ .../flashnext/cuda_split_lane_test.zig        |  2 +
+ zig/tests/cuda/contract_limits.zig            |  2 +-
+ zig/tests/fixtures/gradient-serving.tsv       |  8 +--
+ 18 files changed, 127 insertions(+), 74 deletions(-)
+ create mode 100644 zig/kernels/cuda/tpx_layer.cu
+
+diff --git a/zig/build/cuda_kernels.zig b/zig/build/cuda_kernels.zig
+index 3db53de..1398a31 100644
+--- a/zig/build/cuda_kernels.zig
++++ b/zig/build/cuda_kernels.zig
+@@ -110,6 +110,7 @@ pub const kernels = [_]Kernel{
+     .{ .name = "nvfp4_experts32", .flags = &.{"-O3"} }, // ours: GLM's routed experts at block 32 with csf0 scales
+     .{ .name = "rank_sum", .flags = &.{"-O3"} }, // ours: the rank-order sum of a reduce-scatter (rank_scatter.zig)
+     .{ .name = "peer_reduce", .flags = &.{"-O3"} }, // ours: the N-rank BF16 all-reduce's rank-order sums (peer_reduce.zig)
++    .{ .name = "tpx_layer", .flags = &.{"-O3"} }, // ours: a sharded layer's BF16 branches before its all-reduce
+     .{ .name = "lane_gemv", .flags = &.{"-O3"} }, // ours: qmm_group's arithmetic, a column tile's K slices in one CTA
+     .{ .name = "sample", .flags = &.{ "-O3", "--fmad=false", "--ftz=false" } }, // ours: the Metal engine's keyed draws
+     .{ .name = "train", .flags = &.{"-O3"} }, // ours: Sliding Weights' learning step (train.metal's kernels)
+diff --git a/zig/kernels/cuda/tpx_layer.cu b/zig/kernels/cuda/tpx_layer.cu
+new file mode 100644
+index 0000000..5416ad7
+--- /dev/null
++++ b/zig/kernels/cuda/tpx_layer.cu
+@@ -0,0 +1,18 @@
++// A sharded layer's branches before its all-reduce (tpx_layer.zig): what a rank adds of the hidden rows, in BF16.
++#include <cuda_bf16.h>
++#include <stdint.h>
++
++// HC_SLOT16's MoE branch in MODE 3's slot order and rounding; `shared` 0: the layer's shared rows are another rank's.
++extern "C" __global__ void __launch_bounds__(256)
++    tf_tpx_moe16_branch(const __nv_bfloat16* __restrict__ y16, const float* __restrict__ sh, const float* __restrict__ wts,
++                        __nv_bfloat16* __restrict__ out, int d, int topk, int slots, int shared) {
++    const int r = blockIdx.x, col = blockIdx.y * blockDim.x + threadIdx.x;
++    if (col >= d) return;
++    float acc = 0.0f;
++    for (int k = 0; k < topk; ++k) {
++        const long long at = static_cast<long long>(r) * slots + k;
++        acc = __fmaf_rn(__bfloat162float(y16[at * d + col]), wts[at], acc);
++    }
++    if (shared != 0) acc = __fmaf_rn(sh[static_cast<long long>(r) * d + col], wts[static_cast<long long>(r) * slots + topk], acc);
++    out[static_cast<long long>(r) * d + col] = __float2bfloat16_rn(acc);
++}
+diff --git a/zig/src/core/contract/peer_reduce_records.zig b/zig/src/core/contract/peer_reduce_records.zig
+index 7ac6d81..d422eb5 100644
+--- a/zig/src/core/contract/peer_reduce_records.zig
++++ b/zig/src/core/contract/peer_reduce_records.zig
+@@ -1,4 +1,4 @@
+-//! The N-rank BF16 all-reduce's kernels (peer_reduce.cu): the sums and the widen.
++//! The N-rank BF16 all-reduce's kernels (peer_reduce.cu, tpx_layer.cu): the sums, the widen and the MoE branch.
+ const registry = @import("registry.zig");
+ const limits = @import("limits.zig");
+ 
+@@ -11,5 +11,6 @@ fn usage(regs: [5]u32) [limits.sms.len]limits.Usage {
+ pub const records = [_]registry.CudaRecord{
+     .{ .launch = .{ .name = "peer_reduce tf_peer_sum_bf16", .symbol = "tf_peer_sum_bf16", .image = "peer_reduce", .threads = 256 }, .usage = usage(.{ 48, 40, 40, 40, 40 }) },
+     .{ .launch = .{ .name = "peer_reduce tf_rank_sum_bf16", .symbol = "tf_rank_sum_bf16", .image = "peer_reduce", .threads = 256 }, .usage = usage(.{ 32, 37, 37, 34, 34 }) },
++    .{ .launch = .{ .name = "tpx_layer tf_tpx_moe16_branch", .symbol = "tf_tpx_moe16_branch", .image = "tpx_layer", .threads = 256 }, .usage = usage(.{ 24, 24, 24, 24, 24 }) },
+     .{ .launch = .{ .name = "peer_reduce tf_widen_bf16", .symbol = "tf_widen_bf16", .image = "peer_reduce", .threads = 256 }, .usage = usage(.{ 16, 16, 16, 16, 16 }) },
+ };
+diff --git a/zig/src/cuda/kernels.zig b/zig/src/cuda/kernels.zig
+index 1550c33..669f9cb 100644
+--- a/zig/src/cuda/kernels.zig
++++ b/zig/src/cuda/kernels.zig
+@@ -98,6 +98,7 @@ pub const nvfp4_experts: []const u8 = if (available) &Blob("fatbin_nvfp4_experts
+ pub const nvfp4_experts32: []const u8 = if (available) &Blob("fatbin_nvfp4_experts32").bytes else &.{};
+ pub const rank_sum: []const u8 = if (available) &Blob("fatbin_rank_sum").bytes else &.{};
+ pub const peer_reduce: []const u8 = if (available) LateBlob("fatbin_peer_reduce").bytes else &.{};
++pub const tpx_layer: []const u8 = if (available) LateBlob("fatbin_tpx_layer").bytes else &.{};
+ pub const sample: []const u8 = if (available) &Blob("fatbin_sample").bytes else &.{};
+ pub const train: []const u8 = if (available) &Blob("fatbin_train").bytes else &.{};
+ pub const qwen35: []const u8 = if (available) &Blob("fatbin_qwen35").bytes else &.{};
+diff --git a/zig/src/families/flashnext/cuda_ck_experts.zig b/zig/src/families/flashnext/cuda_ck_experts.zig
+index fbdf06d..7c9a691 100644
+--- a/zig/src/families/flashnext/cuda_ck_experts.zig
++++ b/zig/src/families/flashnext/cuda_ck_experts.zig
+@@ -93,9 +93,8 @@ fn inputScale(store: anytype, name: []const u8) !f32 {
+     return v;
+ }
+ 
+-/// One GPU's experts packed for ck.zig on the threaded loader, with every input scale and factor (no W4A16 copy).
+-pub fn load(a: std.mem.Allocator, d: *const cuda.Driver, store: anytype, prefix: []const u8, world: usize, dims: usize, width: usize, count: usize) !routed.Owned {
+-    if (world != 1) return error.CheckpointMathOneRank;
++/// A rank's experts [first, first + count) packed for ck.zig on the threaded loader, with every input scale and factor.
++pub fn load(a: std.mem.Allocator, d: *const cuda.Driver, store: anytype, prefix: []const u8, first: usize, dims: usize, width: usize, count: usize) !routed.Owned {
+     if (dims % 64 != 0 or width % 64 != 0) return error.UnexpectedTensor;
+     // scales first: a checkpoint without them is refused before any expert is read
+     const factors = try a.alloc(f32, 7 * count);
+@@ -107,22 +106,23 @@ pub fn load(a: std.mem.Allocator, d: *const cuda.Driver, store: anytype, prefix:
+     const down_w = factors[6 * count ..][0..count];
+     var buf: [512]u8 = undefined;
+     errdefer store.release();
++    // one quantization of the layer's rows serves every expert's gate and up: expert 0's scale on every rank
+     const act = try inputScale(store, try std.fmt.bufPrint(&buf, "{s}.experts.0.gate_proj", .{prefix}));
+-    for (0..count) |e| {
+-        // one quantization of the layer's rows serves every expert's gate and up
++    for (0..count) |i| {
++        const e = first + i;
+         for ([_][]const u8{ "gate_proj", "up_proj" }) |proj|
+             if (try inputScale(store, try std.fmt.bufPrint(&buf, "{s}.experts.{d}.{s}", .{ prefix, e, proj })) != act) return error.UnsupportedQuantization;
+         const d_act = try inputScale(store, try std.fmt.bufPrint(&buf, "{s}.experts.{d}.down_proj", .{ prefix, e }));
+-        down_alpha[e] = d_act;
+-        down_g[e] = ck.inverse(d_act);
++        down_alpha[i] = d_act;
++        down_g[i] = ck.inverse(d_act);
+     }
+     store.release();
+     const n = try threads.configured();
+     const direct = comptime @hasDecl(std.meta.Child(@TypeOf(store)), "sources");
+     var bufs = if (direct and core.direct_gather.enabled())
+-        try threads.loadLayout(Layout, a, d, store, prefix, dims, width, count, n, threads.staging_bytes, true, up_w, down_w)
++        try threads.loadLayout(Layout, a, d, store, prefix, first, dims, width, count, n, threads.staging_bytes, true, up_w, down_w)
+     else
+-        try threads.loadLayout(Layout, a, d, store, prefix, dims, width, count, n, threads.staging_bytes, false, up_w, down_w);
++        try threads.loadLayout(Layout, a, d, store, prefix, first, dims, width, count, n, threads.staging_bytes, false, up_w, down_w);
+     errdefer for (&bufs) |*b| b.free();
+     for (up_alpha, up_w) |*al, w| al.* = ck.alpha(act, w);
+     for (down_alpha, down_w) |*al, w| al.* = ck.alpha(al.*, w);
+@@ -131,7 +131,7 @@ pub fn load(a: std.mem.Allocator, d: *const cuda.Driver, store: anytype, prefix:
+     var da = try cuda.DeviceBuffer.fromHost(d, std.mem.sliceAsBytes(down_alpha));
+     errdefer da.free();
+     const dg = try cuda.DeviceBuffer.fromHost(d, std.mem.sliceAsBytes(down_g));
+-    return .{ .up = bufs[0], .down = bufs[1], .up_scale = bufs[2], .down_scale = bufs[3], .width = width, .dims = dims, .count = count, .ck = .{ .up_alpha = ua, .down_alpha = da, .down_g = dg, .up_act = act } };
++    return .{ .up = bufs[0], .down = bufs[1], .up_scale = bufs[2], .down_scale = bufs[3], .width = width, .dims = dims, .count = count, .first = first, .ck = .{ .up_alpha = ua, .down_alpha = da, .down_g = dg, .up_act = act } };
+ }
+ 
+ /// The routed pairs of an n-row pass: the layer's rows to NVFP4 once, SwiGLU up to NVFP4 pair rows, fp32 down into y.
+diff --git a/zig/src/families/flashnext/cuda_dense_split.zig b/zig/src/families/flashnext/cuda_dense_split.zig
+index a5224ae..8df5ce5 100644
+--- a/zig/src/families/flashnext/cuda_dense_split.zig
++++ b/zig/src/families/flashnext/cuda_dense_split.zig
+@@ -54,14 +54,11 @@ pub fn appliesDir(gpa: std.mem.Allocator, io: std.Io, dir: []const u8, world: us
+     return applies(&store, world);
+ }
+ 
+-/// The split's cut of a checkpoint projection: out projections by K columns, the shared expert by output rows.
++/// The split's cut of a checkpoint projection: out projections by K columns (row-parallel); null keeps it whole.
+ pub fn axisOf(name: []const u8) ?Axis {
+     for ([_][]const u8{ ".linear_attn.out_proj.weight", ".self_attn.o_proj.weight" }) |suffix| {
+         if (std.mem.endsWith(u8, name, suffix)) return .cols;
+     }
+-    for ([_][]const u8{ ".mlp.shared_expert.gate_proj.weight", ".mlp.shared_expert.up_proj.weight", ".mlp.shared_expert.down_proj.weight" }) |suffix| {
+-        if (std.mem.endsWith(u8, name, suffix)) return .rows;
+-    }
+     return null;
+ }
+ 
+@@ -203,7 +200,7 @@ test "the head split's per-rank bytes: stitched parts as packed once, half the c
+     try std.testing.expectError(error.UnevenHeadSplit, headBytes(root ++ ".A_log", gates, 3));
+ }
+ 
+-test "the split cuts the out projections' K columns and the shared expert's output rows" {
++test "the split cuts the out projections' K columns and keeps the shared expert whole" {
+     try std.testing.expectEqual(Axis.cols, axisOf("model.language_model.layers.0.linear_attn.out_proj.weight").?);
+     try std.testing.expectEqual(Axis.cols, axisOf("model.language_model.layers.3.self_attn.o_proj.weight").?);
+     try std.testing.expectEqual(@as(?Axis, null), axisOf("model.language_model.layers.0.linear_attn.in_proj_qkv.weight"));
+@@ -212,7 +209,7 @@ test "the split cuts the out projections' K columns and the shared expert's outp
+     try std.testing.expectEqual(@as(u64, 1280 * 6144 * 2), try residentBytes(2560, 6144, .rows, 2));
+     for ([_][]const u8{ "gate_proj", "up_proj", "down_proj" }) |name| {
+         var buf: [160]u8 = undefined;
+-        try std.testing.expectEqual(Axis.rows, axisOf(try std.fmt.bufPrint(&buf, "model.language_model.layers.0.mlp.shared_expert.{s}.weight", .{name})).?);
++        try std.testing.expectEqual(@as(?Axis, null), axisOf(try std.fmt.bufPrint(&buf, "model.language_model.layers.0.mlp.shared_expert.{s}.weight", .{name})));
+     }
+     try std.testing.expectEqual(@as(u64, 384 * 2560 * 2), try residentBytes(640, 2560, .rows, 2));
+     try std.testing.expectEqual(@as(u64, 2560 * 320 * 2), try residentBytes(2560, 640, .cols, 2));
+diff --git a/zig/src/families/flashnext/cuda_lanes_explain.zig b/zig/src/families/flashnext/cuda_lanes_explain.zig
+index 7a3235d..dab45e1 100644
+--- a/zig/src/families/flashnext/cuda_lanes_explain.zig
++++ b/zig/src/families/flashnext/cuda_lanes_explain.zig
+@@ -9,7 +9,7 @@ pub fn open(err: anyerror) ?[]const u8 {
+         error.BadFlashNextKvPages, error.BadFlashNextPageTest, error.FlashNextPagesUnsupported, error.UnsupportedCheckpoint => explain(err),
+         error.UnsupportedLearningFormat, error.TrainingOnCapturedGlue => explain(err),
+         error.VisionWithoutTower => @import("engine_api").visionWords("this Flash Next checkpoint", err),
+-        error.CheckpointMathNeedsBlackwell, error.PrecisionNotBuilt, error.CheckpointMathOneRank => explain(err),
++        error.CheckpointMathNeedsBlackwell, error.PrecisionNotBuilt => explain(err),
+         else => null,
+     };
+ }
+@@ -26,7 +26,6 @@ pub fn explain(err: anyerror) ?[]const u8 {
+         error.DecodeGraphWithDenseSplit => "TF_FLASHNEXT_DECODE_GRAPH is not qualified with the dense split: unset it or set TF_FLASHNEXT_SPLIT_DENSE=0",
+         error.RankDisconnected, error.RankTimeout, error.RemoteRank, error.BadRankFrame => "a tensor-parallel rank failed; restart both ranks from the same checkpoint before retrying",
+         error.CheckpointMathNeedsBlackwell => "--precision checkpoint: NVIDIA's FP4 math runs on Blackwell (compute capability 12.x); serve with --precision full",
+-        error.CheckpointMathOneRank => "--precision checkpoint runs Flash Next on one GPU so far: serve without --tp or with --precision full",
+         error.PrecisionNotBuilt => "--precision checkpoint needs NVFP4 routed experts with input scales; serve this checkpoint with --precision full",
+         else => @import("cuda_images.zig").Vision.explain(err),
+         error.PocketOfAnotherSize => "a lesson's pocket is wider than the layer's loaded one: restart the server on the folder",
+diff --git a/zig/src/families/flashnext/cuda_mixed_experts.zig b/zig/src/families/flashnext/cuda_mixed_experts.zig
+index 2c50e56..7cbabd5 100644
+--- a/zig/src/families/flashnext/cuda_mixed_experts.zig
++++ b/zig/src/families/flashnext/cuda_mixed_experts.zig
+@@ -14,6 +14,8 @@ pub const Owned = struct {
+     rank: usize,
+     world: usize,
+     split_shared: bool = false,
++    /// This rank holds and adds the layer's shared expert whole (rank `layer % world`; every layer at world 1).
++    shared_on: bool = true,
+     /// The shared expert's intermediate width: its gate_proj's rows (cuda_widths.zig's supported shared widths).
+     shared_width: usize = wt.moe_w,
+ 
+@@ -28,8 +30,8 @@ pub const Owned = struct {
+ pub fn load(a: std.mem.Allocator, d: *cuda.Driver, store: *wt.Store, prefix: []const u8, shard: Shard, split: bool, checkpoint: bool) !Owned {
+     const world = shard.world;
+     const rank = shard.rank;
+-    // the checkpoint math is one rank's, its experts whole: a comptime count keeps the load code as it was
+-    var e = if (checkpoint) try @import("cuda_ck_experts.zig").load(a, d, store, prefix, world, wt.dims, wt.moe_w, wt.experts_n) else try routed.load(a, d, store, prefix, shard);
++    // the checkpoint math's experts: the rank's whole experts, as the other formats take them
++    var e = if (checkpoint) try @import("cuda_ck_experts.zig").load(a, d, store, prefix, shard.experts.from, wt.dims, wt.moe_w, shard.experts.len()) else try routed.load(a, d, store, prefix, shard);
+     errdefer e.free();
+     var shared: [3]wt.Q4 = @splat(wt.Q4.empty(d));
+     errdefer for (&shared) |*p| p.free();
+@@ -40,8 +42,8 @@ pub fn load(a: std.mem.Allocator, d: *cuda.Driver, store: *wt.Store, prefix: []c
+         std.log.err("flashnext: {s} has {d} rows; the supported shared expert widths are 640 and 1280", .{ gate, width });
+         return error.UnexpectedTensor;
+     }
+-    // The shared branch participates exactly once in the sum across ranks: world 2 keeps rank 0's (or each half).
+-    if (if (world == 1) shard.shared_on else rank == 0 or split) {
++    // The shared branch participates exactly once in the sum across ranks: its layer's rank's whole (or each half).
++    if (shard.shared_on or split) {
+         for ([_][]const u8{ "gate_proj", "up_proj", "down_proj" }, 0..) |name, i| {
+             const n = if (i == 2) wt.dims else width;
+             const k = if (i == 2) width else wt.dims;
+@@ -50,5 +52,5 @@ pub fn load(a: std.mem.Allocator, d: *cuda.Driver, store: *wt.Store, prefix: []c
+             if (shared[i].native == null) return error.UnsupportedQuantization;
+         }
+     }
+-    return .{ .experts = e, .shared = shared, .rank = rank, .world = world, .split_shared = split, .shared_width = width };
++    return .{ .experts = e, .shared = shared, .rank = rank, .world = world, .split_shared = split, .shared_on = shard.shared_on, .shared_width = width };
+ }
+diff --git a/zig/src/families/flashnext/cuda_modelopt_threads.zig b/zig/src/families/flashnext/cuda_modelopt_threads.zig
+index 23b5dcb..898747f 100644
+--- a/zig/src/families/flashnext/cuda_modelopt_threads.zig
++++ b/zig/src/families/flashnext/cuda_modelopt_threads.zig
+@@ -226,7 +226,7 @@ pub fn loadMode(a: std.mem.Allocator, d: *const cuda.Driver, store: anytype, pre
+     defer a.free(up_globals);
+     const down_globals = try a.alloc(f32, count);
+     defer a.free(down_globals);
+-    var bufs = try loadLayout(W4a16, a, d, store, prefix, dims, width, count, n, stage_cap, direct, up_globals, down_globals);
++    var bufs = try loadLayout(W4a16, a, d, store, prefix, 0, dims, width, count, n, stage_cap, direct, up_globals, down_globals);
+     errdefer for (&bufs) |*b| b.free();
+     var us = try cuda.DeviceBuffer.fromHost(d, std.mem.sliceAsBytes(up_globals));
+     errdefer us.free();
+@@ -234,8 +234,8 @@ pub fn loadMode(a: std.mem.Allocator, d: *const cuda.Driver, store: anytype, pre
+     return .{ .up = bufs[0], .down = bufs[1], .up_scale = us, .down_scale = ds, .width = width, .dims = dims, .count = count };
+ }
+ 
+-/// loadChunked's planes and pinned chunks in layout L; globals: gate, up at 2i, 2i + 1 and down at i.
+-pub fn loadLayout(comptime L: type, a: std.mem.Allocator, d: *const cuda.Driver, store: anytype, prefix: []const u8, dims: usize, width: usize, count: usize, n: usize, stage_cap: usize, comptime direct: bool, up_globals: []f32, down_globals: []f32) ![L.parts]cuda.DeviceBuffer {
++/// loadChunked's planes of experts [first, first + count) in layout L; globals: gate, up at 2i, 2i + 1, down at i.
++pub fn loadLayout(comptime L: type, a: std.mem.Allocator, d: *const cuda.Driver, store: anytype, prefix: []const u8, first: usize, dims: usize, width: usize, count: usize, n: usize, stage_cap: usize, comptime direct: bool, up_globals: []f32, down_globals: []f32) ![L.parts]cuda.DeviceBuffer {
+     if (up_globals.len != 2 * count or down_globals.len != count) return error.UnexpectedTensor;
+     const per = try L.bytes(width, dims);
+     var each: usize = 0;
+@@ -251,9 +251,10 @@ pub fn loadLayout(comptime L: type, a: std.mem.Allocator, d: *const cuda.Driver,
+     defer store.release();
+     var buf: [512]u8 = undefined;
+     for (0..count) |i| {
+-        views[3 * i] = try viewOf(store, try std.fmt.bufPrint(&buf, "{s}.experts.{d}.gate_proj", .{ prefix, i }), width, dims, direct);
+-        views[3 * i + 1] = try viewOf(store, try std.fmt.bufPrint(&buf, "{s}.experts.{d}.up_proj", .{ prefix, i }), width, dims, direct);
+-        views[3 * i + 2] = try viewOf(store, try std.fmt.bufPrint(&buf, "{s}.experts.{d}.down_proj", .{ prefix, i }), dims, width, direct);
++        const e = first + i;
++        views[3 * i] = try viewOf(store, try std.fmt.bufPrint(&buf, "{s}.experts.{d}.gate_proj", .{ prefix, e }), width, dims, direct);
++        views[3 * i + 1] = try viewOf(store, try std.fmt.bufPrint(&buf, "{s}.experts.{d}.up_proj", .{ prefix, e }), width, dims, direct);
++        views[3 * i + 2] = try viewOf(store, try std.fmt.bufPrint(&buf, "{s}.experts.{d}.down_proj", .{ prefix, e }), dims, width, direct);
+     }
+     // two arenas: chunk k packs from one while chunk k + 1 is gathered into the other
+     var pair = core.direct_gather.Pair.init(a, direct_readers);
+diff --git a/zig/src/families/flashnext/cuda_moe_native.zig b/zig/src/families/flashnext/cuda_moe_native.zig
+index a2709a6..a3c3d1d 100644
+--- a/zig/src/families/flashnext/cuda_moe_native.zig
++++ b/zig/src/families/flashnext/cuda_moe_native.zig
+@@ -1,4 +1,4 @@
+-//! The MoE pass's native experts: NVFP4 or block-FP8 pairs (whole experts a rank at --tp), shared on rank 0, rank sum.
++//! The MoE pass's native experts: NVFP4 or block-FP8 pairs (whole experts a rank at --tp), shared rotating, rank sum.
+ const cuda = @import("cuda");
+ const wt = @import("cuda_prompt_wt.zig");
+ const mixed = @import("cuda_mixed_experts.zig");
+@@ -46,11 +46,24 @@ pub fn run(self: anytype, native: *const mixed.Owned, n: usize, pairs: usize, pl
+         else => return error.UnsupportedQuantization,
+     }
+     if (side != null) try shared.join(self, side, native, n) else try @import("cuda_shared_split.zig").run(self, native, n);
+-    if (native.world != 1) {
+-        const collective = self.m.collective orelse return error.TensorParallelUnavailable;
+-        if (exchange.rowSplit(native.world, n)) return exchange.run(self, collective, n);
+-        try collective.sum(self.stream, s.y, pairs * dims);
++    if (native.world != 1) return rankSum(self, native, n);
++}
++
++/// The rank's weighted slots (its experts' and, on its layer's rank, the shared one's) summed over the ranks in BF16.
++fn rankSum(self: anytype, native: *const mixed.Owned, n: usize) !void {
++    const s = self.s;
++    const c = self.m.collective orelse return error.TensorParallelUnavailable;
++    const r = c.reduce orelse return error.TensorParallelUnavailable;
++    if (@import("cuda_moe_slot16.zig").on(self)) {
++        // HC_SLOT16: the bf16 routed rows and the shared fp32 rows in MODE 3's order, the write-back then reads moe_f32
++        try r.moe16Branch(self.stream, s.y, s.shared_out, s.wts, s.rank_output, n, dims, s.slots, native.shared_on);
++        self.slot16 = false;
++    } else {
++        try @import("cuda_batch_moe.zig").sumSlots(self, 0, n);
++        try @import("cuda_batch_ops.zig").sumSlices(self.k, self.stream, s.moe_f32, s.rank_output, true, n * dims, 1);
+     }
++    try r.sumWide(c, self.stream, s.rank_output, n * dims, s.moe_f32);
++    self.pending_f32 = true;
+ }
+ 
+ /// `picks` as this rank's expert ids into `out`: its own experts from 0, every other id (and the shared slot) `count`.
+diff --git a/zig/src/families/flashnext/cuda_moe_slot16.zig b/zig/src/families/flashnext/cuda_moe_slot16.zig
+index 99a2936..325ec2a 100644
+--- a/zig/src/families/flashnext/cuda_moe_slot16.zig
++++ b/zig/src/families/flashnext/cuda_moe_slot16.zig
+@@ -1,4 +1,4 @@
+-//! TF_FLASHNEXT_HC_SLOT16: a prompt pass's routed expert rows in bf16 in y, its shared rows fp32 in shared_out.
++//! TF_FLASHNEXT_HC_SLOT16: a prompt pass's routed rows in bf16 in y, its shared rows fp32 in shared_out (any TP).
+ const cuda = @import("cuda");
+ const wt = @import("cuda_prompt_wt.zig");
+ const nvfp4_tile = @import("cuda_nvfp4_tile.zig");
+@@ -14,12 +14,13 @@ pub fn wanted() bool {
+     return (rt4 or fp4) and (env.read(bool, "TF_FLASHNEXT_HC_SLOT16", false) catch false);
+ }
+ 
+-/// A prompt pass on one GPU, NVFP4 experts on the RT4 down, prompt tiles, native glue, nothing keeping the MoE output.
++/// A prompt pass, NVFP4 experts on the RT4 down, prompt tiles, native glue, nothing keeping the MoE output.
+ pub fn eligible(pass: anytype, native: anytype, n: usize) bool {
+     if (!pass.k.forms.hc_slot16 or pass.tri.own == null) return false;
+     // a decode or verify window keeps the fp32 slots, so a shared verify pass's rows never hang on its batchmates
+     if (pass.hooks.moe_add != null or pass.m.pocket != null or !pass.hooks.prompt) return false;
+-    if (native.world != 1 or native.tfq3 != null or native.split_shared) return false;
++    // a sharded layer sums the same bf16 branch before its all-reduce (cuda_moe_native.rankSum)
++    if (native.tfq3 != null or native.split_shared) return false;
+     const owned = &native.experts;
+     if (owned.format != .nvfp4) return false;
+     if (owned.ck != null) {
+diff --git a/zig/src/families/flashnext/cuda_prompt_load.zig b/zig/src/families/flashnext/cuda_prompt_load.zig
+index 3e2f7c8..8b99f03 100644
+--- a/zig/src/families/flashnext/cuda_prompt_load.zig
++++ b/zig/src/families/flashnext/cuda_prompt_load.zig
+@@ -445,7 +445,7 @@ fn loadLayerAtRank(gpa: std.mem.Allocator, driver: *cuda.Driver, stream: *cuda.S
+         if (world != 1 or rank != 0) return error.UnsupportedQuantization;
+         native_experts = try @import("cuda_tfq3.zig").loadMixed(gpa, driver, store, mlp_root, tffpw_path, try @import("cuda_tfq3.zig").expectedLayer(root));
+     } else if (store.has(try std.fmt.bufPrint(&buf, "{s}.experts.0.gate_proj.weight", .{mlp_root})) or @import("cuda_fused_experts_load.zig").present(store, mlp_root)) {
+-        native_experts = try mixed.load(gpa, driver, store, mlp_root, shard.*, cut != null, checkpoint);
++        native_experts = try mixed.load(gpa, driver, store, mlp_root, shard.*, false, checkpoint);
+     } else {
+         if (world != 1 or rank != 0) return error.UnsupportedQuantization;
+         if (checkpoint) return error.PrecisionNotBuilt;
+diff --git a/zig/src/families/flashnext/cuda_rank_memory.zig b/zig/src/families/flashnext/cuda_rank_memory.zig
+index bad76b1..a002768 100644
+--- a/zig/src/families/flashnext/cuda_rank_memory.zig
++++ b/zig/src/families/flashnext/cuda_rank_memory.zig
+@@ -1,4 +1,4 @@
+-//! Conservative rank-local checkpoint bytes: replicated dense operators, partitioned routed weights, one shared branch.
++//! Conservative rank-local checkpoint bytes: replicated dense operators, partitioned routed weights, the shared branch.
+ const std = @import("std");
+ const core = @import("core");
+ const cuda = @import("cuda");
+@@ -25,18 +25,18 @@ pub fn estimate(a: std.mem.Allocator, io: std.Io, dir: []const u8, world: usize,
+         defer file.close(io);
+         var tensors = file.names.iterator();
+         while (tensors.next()) |tensor| {
+-            total = try std.math.add(u64, total, try tensorBytes(tensor.key_ptr.*, tensor.value_ptr.*, world, rank, split));
++            total = try std.math.add(u64, total, try tensorBytes(tensor.key_ptr.*, tensor.value_ptr.*, world, split));
+         }
+     }
+     return total;
+ }
+ 
+-fn tensorBytes(name: []const u8, e: Entry, world: usize, rank: usize, split: bool) !u64 {
++fn tensorBytes(name: []const u8, e: Entry, world: usize, split: bool) !u64 {
+     const bytes: u64 = e.end - e.begin;
+     if (wt.hostOnly(name)) return 0;
+     if (split) if (try dense_split.headBytes(name, e, world)) |cut| return cut;
+     if (split and e.dtype == .bf16 and e.rank == 2) if (dense_split.axisOf(name)) |axis| return dense_split.residentBytes(e.dim(0), e.dim(1), axis, world);
+-    if (rank != 0 and std.mem.indexOf(u8, name, ".mlp.shared_expert.") != null) return 0;
++    // a layer's shared expert sits whole on its rank (layer % world): counted on every rank, its largest share
+     if (std.mem.indexOf(u8, name, ".mlp.experts.") != null) {
+         if (std.mem.endsWith(u8, name, ".weight_scale_2")) return bytes;
+         if (!std.mem.endsWith(u8, name, ".weight")) return 0;
+@@ -64,32 +64,32 @@ fn centered(name: []const u8) bool {
+     return false;
+ }
+ 
+-test "rank estimates partition routed storage while retaining replicated and rank-zero shared operators" {
++test "rank estimates partition routed storage while retaining replicated operators and every rank's shared expert" {
+     const e: Entry = .{ .dtype = .u8, .rank = 2, .shape = .{ 640, 1280, 1, 1, 1 }, .begin = 0, .end = 640 * 1280 };
+     const name = "model.language_model.layers.0.mlp.experts.0.gate_proj.weight";
+-    try std.testing.expectEqual(@as(u64, cuda.experts.Nvfp4Experts.bytes(1, 320, 2560, 1)), try tensorBytes(name, e, 2, 0, false));
+-    try std.testing.expectEqual(try tensorBytes(name, e, 2, 0, false), try tensorBytes(name, e, 2, 1, false));
++    try std.testing.expectEqual(@as(u64, cuda.experts.Nvfp4Experts.bytes(1, 320, 2560, 1)), try tensorBytes(name, e, 2, false));
++    try std.testing.expectEqual(try tensorBytes(name, e, 2, false), try tensorBytes(name, e, 2, false));
+     var shared = e;
+     shared.dtype = .f8_e4m3;
+     shared.shape = .{ 640, 2560, 1, 1, 1 };
+     shared.end = 640 * 2560;
+     const shared_name = "model.language_model.layers.0.mlp.shared_expert.gate_proj.weight";
+-    try std.testing.expectEqual(@as(u64, 640 * 2560 * 33 / 32), try tensorBytes(shared_name, shared, 2, 0, false));
+-    try std.testing.expectEqual(@as(u64, 0), try tensorBytes(shared_name, shared, 2, 1, false));
++    try std.testing.expectEqual(@as(u64, 640 * 2560 * 33 / 32), try tensorBytes(shared_name, shared, 2, false));
++    try std.testing.expectEqual(@as(u64, 640 * 2560 * 33 / 32), try tensorBytes(shared_name, shared, 2, false));
+     const norm: Entry = .{ .dtype = .bf16, .rank = 1, .shape = .{ 256, 1, 1, 1, 1 }, .begin = 0, .end = 512 };
+-    try std.testing.expectEqual(@as(u64, 1024), try tensorBytes("model.language_model.layers.3.self_attn.q_norm.weight", norm, 2, 1, false));
+-    try std.testing.expectEqual(@as(u64, 512), try tensorBytes("model.language_model.layers.0.linear_attn.norm.weight", norm, 2, 1, false));
++    try std.testing.expectEqual(@as(u64, 1024), try tensorBytes("model.language_model.layers.3.self_attn.q_norm.weight", norm, 2, false));
++    try std.testing.expectEqual(@as(u64, 512), try tensorBytes("model.language_model.layers.0.linear_attn.norm.weight", norm, 2, false));
+ }
+ 
+-test "rank estimates under the dense split count each rank's out-projection output rows, padded as BF16 packing pads" {
++test "rank estimates under the dense split count each rank's out-projection K columns" {
+     const out: Entry = .{ .dtype = .bf16, .rank = 2, .shape = .{ 2560, 6144, 1, 1, 1 }, .begin = 0, .end = 2560 * 6144 * 2 };
+     const names = [_][]const u8{ "model.language_model.layers.0.linear_attn.out_proj.weight", "model.language_model.layers.3.self_attn.o_proj.weight" };
+     for (names) |name| {
+-        for (0..2) |rank| try std.testing.expectEqual(@as(u64, 2560 * 3072 * 2), try tensorBytes(name, out, 2, rank, true));
+-        try std.testing.expectEqual(@as(u64, 2560 * 6144 * 2), try tensorBytes(name, out, 2, 0, false));
+-        try std.testing.expectEqual(@as(u64, 2560 * 6144 * 2), try tensorBytes(name, out, 1, 0, false));
++        for (0..2) |_| try std.testing.expectEqual(@as(u64, 2560 * 3072 * 2), try tensorBytes(name, out, 2, true));
++        try std.testing.expectEqual(@as(u64, 2560 * 6144 * 2), try tensorBytes(name, out, 2, false));
++        try std.testing.expectEqual(@as(u64, 2560 * 6144 * 2), try tensorBytes(name, out, 1, false));
+     }
+-    try std.testing.expectEqual(@as(u64, 0), try tensorBytes("mtp.layers.0.self_attn.o_proj.weight", out, 2, 0, true));
++    try std.testing.expectEqual(@as(u64, 0), try tensorBytes("mtp.layers.0.self_attn.o_proj.weight", out, 2, true));
+ }
+ 
+ test "rank estimates under the head split count each rank's in-projection rows, conv channels and gate values" {
+@@ -103,35 +103,37 @@ test "rank estimates under the head split count each rank's in-projection rows,
+         for (parts) |p| {
+             const name = try std.fmt.bufPrint(&buf, "model.language_model.layers.{s}{s}.weight", .{ class, p.name });
+             const e: Entry = .{ .dtype = .bf16, .rank = 2, .shape = .{ p.n, k, 1, 1, 1 }, .begin = 0, .end = p.n * k * 2 };
+-            for (&split, 0..) |*sum, rank| sum.* += try tensorBytes(name, e, 2, rank, true);
++            for (&split) |*sum| sum.* += try tensorBytes(name, e, 2, true);
+             // unsplit, each part is the whole tensor on every rank, padded on its own as today
+-            try std.testing.expectEqual(@as(u64, cuda.nvfp4.padded(p.n) * k * 2), try tensorBytes(name, e, 2, 1, false));
+-            try std.testing.expect(try tensorBytes(name, e, 2, 0, true) >= p.kept * k * 2);
++            try std.testing.expectEqual(@as(u64, cuda.nvfp4.padded(p.n) * k * 2), try tensorBytes(name, e, 2, false));
++            try std.testing.expect(try tensorBytes(name, e, 2, true) >= p.kept * k * 2);
+         }
+         // the parts' shares sum to the stitched cut as one BF16 pack pads it: 8,240 rows to 8,320, 7,296 to itself
+         for (split) |sum| try std.testing.expectEqual(@as(u64, packed_rows * k * 2), sum);
+     }
+     const conv: Entry = .{ .dtype = .bf16, .rank = 3, .shape = .{ 10240, 1, 4, 1, 1 }, .begin = 0, .end = 10240 * 4 * 2 };
+     const conv_name = "model.language_model.layers.0.linear_attn.conv1d.weight";
+-    for (0..2) |rank| try std.testing.expectEqual(@as(u64, 5120 * 4 * 2), try tensorBytes(conv_name, conv, 2, rank, true));
+-    try std.testing.expectEqual(@as(u64, 10240 * 4 * 2), try tensorBytes(conv_name, conv, 2, 1, false));
++    for (0..2) |_| try std.testing.expectEqual(@as(u64, 5120 * 4 * 2), try tensorBytes(conv_name, conv, 2, true));
++    try std.testing.expectEqual(@as(u64, 10240 * 4 * 2), try tensorBytes(conv_name, conv, 2, false));
+     const gates: Entry = .{ .dtype = .f32, .rank = 1, .shape = .{ 48, 1, 1, 1, 1 }, .begin = 0, .end = 48 * 4 };
+     for ([_][]const u8{ "model.language_model.layers.0.linear_attn.A_log", "model.language_model.layers.0.linear_attn.dt_bias" }) |name| {
+-        for (0..2) |rank| try std.testing.expectEqual(@as(u64, 24 * 4), try tensorBytes(name, gates, 2, rank, true));
+-        try std.testing.expectEqual(@as(u64, 48 * 4), try tensorBytes(name, gates, 2, 0, false));
++        for (0..2) |_| try std.testing.expectEqual(@as(u64, 24 * 4), try tensorBytes(name, gates, 2, true));
++        try std.testing.expectEqual(@as(u64, 48 * 4), try tensorBytes(name, gates, 2, false));
+     }
+     // the norms stay whole on both ranks, and the MTP head's layer is the draft's to price
+     const norm: Entry = .{ .dtype = .bf16, .rank = 1, .shape = .{ 128, 1, 1, 1, 1 }, .begin = 0, .end = 256 };
+-    try std.testing.expectEqual(@as(u64, 256), try tensorBytes("model.language_model.layers.0.linear_attn.norm.weight", norm, 2, 1, true));
++    try std.testing.expectEqual(@as(u64, 256), try tensorBytes("model.language_model.layers.0.linear_attn.norm.weight", norm, 2, true));
+     const q: Entry = .{ .dtype = .bf16, .rank = 2, .shape = .{ 12288, k, 1, 1, 1 }, .begin = 0, .end = 12288 * k * 2 };
+-    try std.testing.expectEqual(@as(u64, 0), try tensorBytes("mtp.layers.0.self_attn.q_proj.weight", q, 2, 0, true));
++    try std.testing.expectEqual(@as(u64, 0), try tensorBytes("mtp.layers.0.self_attn.q_proj.weight", q, 2, true));
+ }
+ 
+-test "shared output-row cuts include padded gate/up rows and full-input down rows on both ranks" {
++test "a sharded layer counts its shared expert whole and its out projections' K columns on both ranks" {
+     const up: Entry = .{ .dtype = .bf16, .rank = 2, .shape = .{ 640, 2560, 1, 1, 1 }, .begin = 0, .end = 640 * 2560 * 2 };
+     const down: Entry = .{ .dtype = .bf16, .rank = 2, .shape = .{ 2560, 640, 1, 1, 1 }, .begin = 0, .end = 2560 * 640 * 2 };
+-    for (0..2) |rank| {
+-        try std.testing.expectEqual(@as(u64, 384 * 2560 * 2), try tensorBytes("model.language_model.layers.0.mlp.shared_expert.gate_proj.weight", up, 2, rank, true));
+-        try std.testing.expectEqual(@as(u64, 1280 * 640 * 2), try tensorBytes("model.language_model.layers.0.mlp.shared_expert.down_proj.weight", down, 2, rank, true));
++    const out: Entry = .{ .dtype = .bf16, .rank = 2, .shape = .{ 2560, 6144, 1, 1, 1 }, .begin = 0, .end = 2560 * 6144 * 2 };
++    for (0..2) |_| {
++        try std.testing.expectEqual(@as(u64, 640 * 2560 * 2), try tensorBytes("model.language_model.layers.0.mlp.shared_expert.gate_proj.weight", up, 2, true));
++        try std.testing.expectEqual(@as(u64, 2560 * 640 * 2), try tensorBytes("model.language_model.layers.0.mlp.shared_expert.down_proj.weight", down, 2, true));
++        try std.testing.expectEqual(@as(u64, 2560 * 3072 * 2), try tensorBytes("model.language_model.layers.0.linear_attn.out_proj.weight", out, 2, true));
+     }
+ }
+diff --git a/zig/src/families/flashnext/cuda_reduce.zig b/zig/src/families/flashnext/cuda_reduce.zig
+index 8d6de61..3dc236b 100644
+--- a/zig/src/families/flashnext/cuda_reduce.zig
++++ b/zig/src/families/flashnext/cuda_reduce.zig
+@@ -10,6 +10,9 @@ const pr = cuda.peer_reduce;
+ pub const Reduce = struct {
+     world: world_.World,
+     k: pr.Kernels,
++    /// tpx_layer.cu: the branches a sharded layer adds before the sum.
++    layer: ?cuda.Module = null,
++    moe16: cuda.Function = undefined,
+     peers: ?pr.PeerReduce = null,
+     scratch: ?cuda.DeviceBuffer = null,
+     max_count: usize,
+@@ -19,6 +22,8 @@ pub const Reduce = struct {
+         if (max_count % world_.share_unit != 0) return error.UnexpectedTensor;
+         var r: Reduce = .{ .world = w, .k = try pr.Kernels.load(d), .max_count = max_count };
+         errdefer r.deinit();
++        r.layer = try cuda.Module.load(d, cuda.kernels.tpx_layer);
++        r.moe16 = try r.layer.?.function("tf_tpx_moe16_branch");
+         if (w.peersServe()) {
+             r.peers = try pr.PeerReduce.init(d, r.k.sum, w.rank, w.world, pr.slot_bytes);
+             var handles: [world_.max_world]pr.Handle = undefined;
+@@ -32,6 +37,7 @@ pub const Reduce = struct {
+     }
+ 
+     pub fn deinit(r: *Reduce) void {
++        if (r.layer) |*m| m.unload();
+         if (r.scratch) |*s| s.free();
+         if (r.peers) |*p| p.deinit();
+         r.k.unload();
+@@ -47,6 +53,15 @@ pub const Reduce = struct {
+         }
+     }
+ 
++    /// HC_SLOT16's MoE branch of `rows` rows in BF16 into `out`: routed slots `y16`, then (`shared`) fp32 rows `sh`.
++    pub fn moe16Branch(r: *const Reduce, stream: cuda.Stream, y16: u64, sh: u64, wts: u64, out: u64, rows: usize, dims: usize, slots: usize, shared: bool) !void {
++        if (rows == 0) return;
++        var a: cuda.Args = .{};
++        for ([_]u64{ y16, sh, wts, out }) |p| a.add(p);
++        for ([_]usize{ dims, slots - 1, slots, @intFromBool(shared) }) |v| a.add(@as(c_int, @intCast(v)));
++        try cuda.launch.launch(r.moe16, .{ .grid = .{ .x = @intCast(rows), .y = @intCast((dims + 255) / 256) }, .block = .{ .x = 256 } }, stream, &a);
++    }
++
+     /// `sum`, then the summed BF16 widened into `wide` (FP32): a sharded layer's branch for its write-back.
+     pub fn sumWide(r: *Reduce, c: ?*Collective, stream: cuda.Stream, values: u64, count: usize, wide: u64) !void {
+         try r.sum(c, stream, values, count);
+diff --git a/zig/src/families/flashnext/cuda_shared_split.zig b/zig/src/families/flashnext/cuda_shared_split.zig
+index ca16ae2..fe3c888 100644
+--- a/zig/src/families/flashnext/cuda_shared_split.zig
++++ b/zig/src/families/flashnext/cuda_shared_split.zig
+@@ -4,7 +4,7 @@ const ops = @import("cuda_batch_ops.zig");
+ const mixed = @import("cuda_mixed_experts.zig");
+ 
+ pub fn run(self: anytype, native: *const mixed.Owned, n: usize) !void {
+-    if (!native.split_shared and native.rank != 0) return;
++    if (!native.split_shared and !native.shared_on) return;
+     const s = self.s;
+     const dims = wt.dims;
+     const glue = self.tri.own orelse return error.NativeGlueRequired;
+diff --git a/zig/src/families/flashnext/cuda_split_lane_test.zig b/zig/src/families/flashnext/cuda_split_lane_test.zig
+index 8ed1a8f..7a6c702 100644
+--- a/zig/src/families/flashnext/cuda_split_lane_test.zig
++++ b/zig/src/families/flashnext/cuda_split_lane_test.zig
+@@ -301,6 +301,7 @@ test "shared expert composition keeps whole direct slots and split full-K output
+         var native: @import("cuda_mixed_experts.zig").Owned = undefined;
+         native.rank = rank;
+         native.split_shared = split;
++        native.shared_on = rank == 0;
+         native.shared_width = wt.moe_w;
+         const width: usize = if (split) wt.moe_w / 2 else wt.moe_w;
+         const columns: usize = if (split) dims / 2 else dims;
+@@ -354,6 +355,7 @@ test "shared expert composition keeps whole direct slots and split full-K output
+     var native: @import("cuda_mixed_experts.zig").Owned = undefined;
+     native.rank = 0;
+     native.split_shared = false;
++    native.shared_on = true;
+     native.shared_width = wt.moe_w;
+     for (0..3) |i| native.shared[i].native = cuda.modelopt.bf16Weight(0x2000, if (i == 2) dims else wt.moe_w, if (i == 2) wt.moe_w else dims);
+     native.shared[2].native.?.npad += 1;
+diff --git a/zig/tests/cuda/contract_limits.zig b/zig/tests/cuda/contract_limits.zig
+index 3ab7c9d..6f75367 100644
+--- a/zig/tests/cuda/contract_limits.zig
++++ b/zig/tests/cuda/contract_limits.zig
+@@ -47,7 +47,7 @@ pub fn image(name: []const u8) error{UnknownContractImage}![]const u8 {
+     if (std.mem.eql(u8, name, "h3_image_prompt")) return &h3_image_prompt.bytes;
+     inline for (.{ "qwen4_projection", "qwen4_hc", "qwen4_gdn", "qwen4_ple", "gemma4_ple" }) |n|
+         if (std.mem.eql(u8, name, n)) return @field(kk, n);
+-    inline for (.{ "tree_round", "act_rows", "gdn_prep", "qk_rows", "norms", "moe", "experts", "qwen36_mtp", "nemotron_attention", "nemotron_route", "nemotron_latent", "qmm_group", "qmm_prefill", "lane_gemv", "prompt16", "qmmf", "ck_experts", "nvfp4_experts", "nvfp4_experts_tile", "nvfp4_experts32", "rank_sum", "peer_reduce", "prefill_attention", "vit", "embed_rows", "route_rows", "flashnext_gdn", "flashnext_batch", "flashnext_hc", "flashnext_attn", "flashnext_mtp", "qwen_vision", "exl3_linear", "exl3_experts", "exl3_candidate", "experts3", "experts3_prefill", "drama3", "drama3_fp8", "drama3_codec", "glm_mm", "glm_dflash", "glm_glue", "glm_ops", "glm_index", "nemotron_mamba", "sample", "qwen35", "qwen35_bf16_rows", "qwen35_keep", "qwen35_kv8", "w4a8_prefill", "qwen35_draft", "ck_lane", "gdn_train", "train_q4", "train_attn", "flashnext_train", "train", "attn_train", "qwen27_train", "tree_attention", "block_attention", "topk_rows", "sparse_index", "window_attention", "window_pages", "moe_glue", "dense_rows", "qmm", "flashnext_fact", "flashnext_hcf", "flashnext_fexp", "experts_rows", "nemotron_ops", "minimax_m3", "minimax_m3_attn", "experts_bf16", "experts_mxfp4", "nemo_audio", "moss_image", "glm_vision", "idol", "idol_decoder", "lfm3", "lfm2_moe", "lfm2", "dots_mocr", "muse_glue", "muse_attention", "muse_linear", "muse_experts2", "muse_dflash", "muse_dflash2", "ricursive", "ricursive_prep" }) |n| if (std.mem.eql(u8, name, n)) return @field(kk, n);
++    inline for (.{ "tree_round", "act_rows", "gdn_prep", "qk_rows", "norms", "moe", "experts", "qwen36_mtp", "nemotron_attention", "nemotron_route", "nemotron_latent", "qmm_group", "qmm_prefill", "lane_gemv", "prompt16", "qmmf", "ck_experts", "nvfp4_experts", "nvfp4_experts_tile", "nvfp4_experts32", "rank_sum", "peer_reduce", "tpx_layer", "prefill_attention", "vit", "embed_rows", "route_rows", "flashnext_gdn", "flashnext_batch", "flashnext_hc", "flashnext_attn", "flashnext_mtp", "qwen_vision", "exl3_linear", "exl3_experts", "exl3_candidate", "experts3", "experts3_prefill", "drama3", "drama3_fp8", "drama3_codec", "glm_mm", "glm_dflash", "glm_glue", "glm_ops", "glm_index", "nemotron_mamba", "sample", "qwen35", "qwen35_bf16_rows", "qwen35_keep", "qwen35_kv8", "w4a8_prefill", "qwen35_draft", "ck_lane", "gdn_train", "train_q4", "train_attn", "flashnext_train", "train", "attn_train", "qwen27_train", "tree_attention", "block_attention", "topk_rows", "sparse_index", "window_attention", "window_pages", "moe_glue", "dense_rows", "qmm", "flashnext_fact", "flashnext_hcf", "flashnext_fexp", "experts_rows", "nemotron_ops", "minimax_m3", "minimax_m3_attn", "experts_bf16", "experts_mxfp4", "nemo_audio", "moss_image", "glm_vision", "idol", "idol_decoder", "lfm3", "lfm2_moe", "lfm2", "dots_mocr", "muse_glue", "muse_attention", "muse_linear", "muse_experts2", "muse_dflash", "muse_dflash2", "ricursive", "ricursive_prep" }) |n| if (std.mem.eql(u8, name, n)) return @field(kk, n);
+     inline for (.{ "inkling2_attn", "inkling2_pattn", "inkling2_ops", "inkling2_rows", "inkling2_experts", "inkling2_modelopt", "inkling2_loop_math", "inkling2_vision" }) |n| if (std.mem.eql(u8, name, n)) return @field(kk, n);
+     inline for (.{ "moss_image_decoder", "moss_image_encoder", "sparse_attention" }) |n| if (std.mem.eql(u8, name, n)) return @field(kk, n);
+     inline for (.{ "zonos3", "zonos3_codec", "zonos3_encoder", "zonos3_teacher" }) |n| if (std.mem.eql(u8, name, n)) return @field(kk, n);
+diff --git a/zig/tests/fixtures/gradient-serving.tsv b/zig/tests/fixtures/gradient-serving.tsv
+index 2ba971f..00729a5 100644
+--- a/zig/tests/fixtures/gradient-serving.tsv
++++ b/zig/tests/fixtures/gradient-serving.tsv
+@@ -95,7 +95,7 @@ zig/src/cuda/experts.zig	53d05dc33e2c793ef5e867e4e699d74595005c7aca6f1c441aececb
+ zig/src/cuda/fp8.zig	a9caf312cb451dc95572b493e69ae211dd1e8b5be5b2c48cae3febd5d9327143	raw	series patches 65-pr-1024.patch; HELD: must be re-qualified by the LW device gates on the 1.1.1 candidate
+ zig/src/cuda/graph.zig	17639aaef0298c934b3f5ad3511925169c096ae57ede8ebee655faa838844f7b	raw
+ zig/src/cuda/grouped.zig	5fa1f39394b701eab59383bc7ed214ea3e17652a1229236df49f5281e6e764b5	raw	commits e1be0806d; HELD: must be re-qualified by the LW device gates on the 1.1.1 candidate
+-zig/src/cuda/kernels.zig	5bcfba58aa28a285f907609e61dac441e5c322b9c189a75bb000560059451392	raw	main 42735f94f0 (#2335: the mla image registered), f35900e60c (#2709: the dots_mocr image registered), #1630 (the experts_bf16 image registered), #2914 (covers: the release SM check), #1631 (the nemo_audio image registered), #1767 (the idol image registered), (Hy4-flash images registered); #1295: the six Muse Spark images registered; #3413 (the flashnext_hcn image registered); #4125: the inkling2_attn and inkling2_pattn images registered; the hy4_engram image registered (#4004); #4126: the inkling2_ops and inkling2_rows images registered; #4127: the inkling2_experts and inkling2_vision images registered; Mini ModelOpt and loop-math images registered; #1858: the idol_decoder image registered; #2302: the ricursive and ricursive_prep images registered; #3615: the four zonos3 images registered; #1508: the lfm3 image registered; #5100: the hy4_hc and hy4_ihc_fused images registered; #5042: the experts_mxfp4 image registered; opt-in TF_FLASHNEXT_MOE_RT4 (default off, unchanged); gdn-wy series; moe-fp4; qsa-tc series
++zig/src/cuda/kernels.zig	574a2bbc837fd2c1583974d816c92b568b1e815cea04b75ff192207e15477db4	raw	main 42735f94f0 (#2335: the mla image registered), f35900e60c (#2709: the dots_mocr image registered), #1630 (the experts_bf16 image registered), #2914 (covers: the release SM check), #1631 (the nemo_audio image registered), #1767 (the idol image registered), (Hy4-flash images registered); #1295: the six Muse Spark images registered; #3413 (the flashnext_hcn image registered); #4125: the inkling2_attn and inkling2_pattn images registered; the hy4_engram image registered (#4004); #4126: the inkling2_ops and inkling2_rows images registered; #4127: the inkling2_experts and inkling2_vision images registered; Mini ModelOpt and loop-math images registered; #1858: the idol_decoder image registered; #2302: the ricursive and ricursive_prep images registered; #3615: the four zonos3 images registered; #1508: the lfm3 image registered; #5100: the hy4_hc and hy4_ihc_fused images registered; #5042: the experts_mxfp4 image registered; opt-in TF_FLASHNEXT_MOE_RT4 (default off, unchanged); gdn-wy series; moe-fp4; qsa-tc series
+ zig/src/cuda/launch.zig	943c690c1fa355151c10bfea0878f5933c699599c4774be59c3607291e9b18dc	raw	series patches 14-runtime-foundation.patch; HELD: must be re-qualified by the LW device gates on the 1.1.1 candidate
+ zig/src/cuda/memory.zig	c140f1700e0f257a3ac09b1bfaa4a0d704d1922ccbffc3d453d75be0fef4b617	raw	commits 5dcf77d7c, f630f1a90, e9bf05ffd, 881cccaa4, a34cb6ded; series patches 14-runtime-foundation.patch; HELD: must be re-qualified by the LW device gates on the 1.1.1 candidate, this change (DeviceBuffer.allocVia allocates through a given hook; alloc is allocVia with the installed one, unchanged)
+ zig/src/cuda/modelopt.zig	648c9ba58197af0ce905f8792383502fc44a52c45d1413fe9e21d28d04c22253	raw
+@@ -139,7 +139,7 @@ zig/src/families/flashnext/cuda_launch.zig	fbf5e3f1c966bb3df7059560fb304e8291e31
+ zig/src/families/flashnext/cuda_media.zig	394601e8a807f5516f501efcaefa6fb3308f392ee322db7296b11c90814f8eea	raw
+ zig/src/families/flashnext/cuda_media_test.zig	4292f8f7c8f8bf4efd0dfaaa5a6c63e11568f85534127a0ce9feb0ab0be05120	raw
+ zig/src/families/flashnext/cuda_mix.zig	248a2a86b3f377531f5b713c408ba99f73604510f4afe34ffae52615d5863c2c	raw
+-zig/src/families/flashnext/cuda_mixed_experts.zig	47b568bc7bc6d158aeea6d8b661ae72364128a5f7c766782b5809b1983ab43b1	raw	#3368 (the shared expert's width read from its gate_proj rows, widths other than 640 and 1280 refused by name; default-shape replies unchanged)
++zig/src/families/flashnext/cuda_mixed_experts.zig	2832387f211ab4b858df19b8d2cd6c96c6c269530b6c3197a4440c4d50c9066c	raw	#3368 (the shared expert's width read from its gate_proj rows, widths other than 640 and 1280 refused by name; default-shape replies unchanged)
+ zig/src/families/flashnext/cuda_mlp.zig	8224a28003487487e69eb669be11eaafafdb1ce0bc4c5e57024cef0a6a29e66f	raw
+ zig/src/families/flashnext/cuda_modelopt_experts.zig	08e28a544553bd4fb7fd9f337d9cde498ad73c4f9a474033d5cb7fd907270b59	raw	fused BF16 experts quantized at load to .fp8g (cuda_fused_experts_load.zig); per-expert layers unchanged
+ zig/src/families/flashnext/cuda_moe.zig	87ba75343c1d228800ed9fcc6d933f1175df172c008e14a8c7a64ff7011bed44	raw
+@@ -156,14 +156,14 @@ zig/src/families/flashnext/cuda_projection.zig	42e553d337ee5b2acd2146018a4db96bc
+ zig/src/families/flashnext/cuda_projection_load.zig	8c415a070d7dada62f98646bc72c7b7cc29b3ac018a6638684d23a16d959681e	raw
+ zig/src/families/flashnext/cuda_projection_load_test.zig	bcbd6ed2753c863916a2163d1cf72544429c776365702e860f52cd22449354a1	raw
+ zig/src/families/flashnext/cuda_prompt.zig	448e45f0be48f23428a778730d2d844775a8d504b3f305a1712c12a9c896d033	raw	TF_FLASHNEXT_FUSED_SPLIT read at engine init; sets only its own native_lane; #3368 (the widths config.json selects size the scratch, a layer's shared rows checked against them; default-shape replies unchanged); TF_FLASHNEXT_FUSED_SPLIT read at engine init; sets only its own native_lane; D1040 (opt-in TF_FLASHNEXT_GRAPH_TAIL)
+-zig/src/families/flashnext/cuda_prompt_load.zig	0f2050aff96a78e9f0add0610d98e3a4307d6a7af92500189866715546534690	raw	the fused experts names select the modelopt MLP load; other layers unchanged
++zig/src/families/flashnext/cuda_prompt_load.zig	a0f4f942231ffcd91e97e417065fdf4ff2bd07f7d5812f82e563d6e5053a2733	raw	the fused experts names select the modelopt MLP load; other layers unchanged
+ zig/src/families/flashnext/cuda_prompt_main.zig	2543cd166dc80cd97b1ca1ce930a6150f9d36b52ee231744606f83bf54f0669d	raw	main dfd9ac5ef4 (#2585: the TF_FLASHNEXT_* startup check), c274b45cc1 (the check through the flashnext module)
+ zig/src/families/flashnext/cuda_prompt_step.zig	df47388a65fd1b79d91418cde75857cc00bde38dd543e82689eabd71a72368fa	raw	#3368 (the MLX row write-back's 10 and 11 named by the default slot count; its arguments unchanged)
+ zig/src/families/flashnext/cuda_prompt_wt.zig	b78d85a90c729f2f558505e8ef1784c238e3f0ee171a61b5bcfe549cc0834daa	raw	#3467: after load a shard drops its page cache except the n-gram ranges, and the sweep reaches nested shards; tensors and replies are unchanged#3413 (an MLX affine read-out refuses TF_FLASHNEXT_READOUT_FUSED=1 by name; unchanged when unset); the fused read-out is on by default, and only an explicit 1 is refused
+ zig/src/families/flashnext/cuda_qmm.zig	6d035feb053691cc9750a369c86a5463d41ed942764ad85b861bb628c106dccf	raw
+ zig/src/families/flashnext/cuda_rank_engine.zig	8a733e4ed1d54fd4a67807a9033b020bf14bcf6303d126a882fa7b739b9eea12	raw
+ zig/src/families/flashnext/cuda_rank_media.zig	e5c268c8cf257934bb49fe401ba6213ea8b108258bbfd4d06edb990d568c3c2b	raw
+-zig/src/families/flashnext/cuda_rank_memory.zig	072954f4e2e9d6ea66124a209d20a1fa1c7ed391e501310d41880f11ce61ada8	raw
++zig/src/families/flashnext/cuda_rank_memory.zig	3544070a8409f6ea776096d189af03ec24b384873b185cabe0e040f2290b9f58	raw
+ zig/src/families/flashnext/cuda_rank_wire.zig	c6bf701a363c3c6bb9abe4996cb84ede0512873542a2acc3c8a04d2a95ce218f	raw	a control-link wait polls with a 50 us timeout for its first 50 ms, then blocks; how the host waits only, replies unchanged
+ zig/src/families/flashnext/cuda_round_graph.zig	7fa3a54e93c81de36cf3962d0a68eb72a7dd81b8869f47b6d9ed8b9a6cc325cd	raw	main dfd9ac5ef4 (#2585: TF_FLASHNEXT_* read through platform/environment.zig, malformed text refused at startup; valid values keep their meaning)
+ zig/src/families/flashnext/cuda_rows.zig	735fc8915036e47d09f533f4e5948e5fc4b61556172ebe2c6bfdaad3e0373216	raw	main dfd9ac5ef4 (#2585: TF_FLASHNEXT_* read through platform/environment.zig, malformed text refused at startup; valid values keep their meaning)
+-- 
+2.56.0
+
