@@ -499,14 +499,14 @@ eval as main (`moe-fp4` MMLU 83.5, HumanEval 82.5; `fast` 85.5, 82.5); a 30-minu
 requests, none failed). A GB10 gains +2.0% cold 8K and +2.1% 32K, tokens unchanged: its longer pass hides most of the
 gather. About 43 ms remain at layer 1: the gather's reads miss the page cache and its sort is serial.
 
-## One shard a rank
+## Two and three ranks
 
-`patches/tpx` cuts one shard a rank at load (heads, value heads, experts, the shared expert, vocabulary columns) for any
-`--tp`; on one GPU it is the whole model, every launch unchanged, and the load code it changes links after `.text` so
-decode code keeps the base build's addresses ([docs/PERFORMANCE.md](docs/PERFORMANCE.md#one-shard-a-rank)).
-Its 0003 adds the all-reduce shards need: a BF16 sum in fixed rank order, the same bits on every rank and run, one-shot
-over peer buffers up to 256 KiB (4.5 us a row on two 6000s, graph-replayed) and NCCL above (1.15 ms for 42 MB). One
-GPU never calls it; N=2 and N=3 over two GPUs are exact ([numbers](docs/PERFORMANCE.md#n-rank-all-reduce)).
+`patches/tpx` serves `--tp 2` and `--tp 3` (profiles `tp2`, `tp2-fast`, `tp2-moe-fp4` and `tp3`) with Megatron mixers,
+expert-parallel MoE and a sharded head. Each layer ends in two BF16 all-reduces summed in fixed rank order, so a
+profile's tokens repeat from boot to boot, and each profile has its own hash rows. One GPU is unchanged: it gives the
+same hashes, and A B B A is within noise. On two 6000s the tokens repeat and eval is within the gate, but two cards are
+slower than one (cold 8K 11,706 against 14,876 tok/s). See [roof, vLLM and next
+steps](docs/PERFORMANCE.md#two-and-three-ranks) and [the all-reduce](docs/PERFORMANCE.md#n-rank-all-reduce).
 
 ## The `moe-fp4` profile
 

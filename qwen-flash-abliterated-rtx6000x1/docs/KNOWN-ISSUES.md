@@ -90,3 +90,12 @@ The first speed numbers come from one rented RTX PRO 6000 Workstation Edition at
 Server Edition at 600 W on another host (decode x1 about 242 tok/s there against 267 on the first). Same-host ABBA
 only: a number from one host does not predict another's. The old pin's numbers stay labeled as such in
 [PERFORMANCE](PERFORMANCE.md).
+
+## Two cards are slower than one
+
+On two RTX PRO 6000s `tp2-moe-fp4` prefills at 0.79-0.83x of `moe-fp4` on one card (cold 8K 11,706 against 14,876
+tok/s) and decodes x16 at 0.75-0.82x. Each layer's two all-reduces run serially with the layer's work, and decode at
+TP > 1 has no round or window graphs. GDN_LANES, SHARED_SIDE, the graph tail and KV pages are off at TP > 1. `tp3`
+checks correctness only: ranks 1 and 2 share one card. Cold 128K rows need a 139,264-token window
+(`--context 139264 --parallel 2`), which the 16K profiles do not serve, so `recipe bench` leaves them out
+([PERFORMANCE](PERFORMANCE.md#two-and-three-ranks)).

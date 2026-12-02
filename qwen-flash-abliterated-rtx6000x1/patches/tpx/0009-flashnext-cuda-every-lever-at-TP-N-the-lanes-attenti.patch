@@ -1,0 +1,128 @@
+From d7fdadbc6147ee322f2b9714b49689aea7e28021 Mon Sep 17 00:00:00 2001
+From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
+Date: Tue, 1 Dec 2026 19:53:27 +0000
+Subject: [PATCH 09/11] flashnext: cuda: every lever at TP=N, the lanes
+ attention on a rank's heads
+
+TF_FLASHNEXT_ATTN_LANES (a shared decode round's attention in one launch a kernel) ran the whole layer's heads only
+and stepped aside on a sharded layer. Its prep, chunk and merge launches now take the layer's heads (query, KV and
+projection widths) as the per-lane launches already did, so a rank's 12 or 8 query heads and its KV heads run in
+the one launch too. With the earlier commits every lever the fast and moe-fp4 profiles set runs at TP=N: GDN_WY
+(the _h8 twins), DENSE_TMA (the out projections' K cut, the in projections' column cut), ATTN_SPLITKV and QSA_TC
+(runtime heads, the indexer whole), HC_SLOT16 (the rank's BF16 branch), MOE_RT4 and MOE_FP4 (the rank's experts).
+
+TP=1 passes the full heads, the constants it passed before.
+---
+ .../families/flashnext/cuda_batch_lanes.zig   |  8 +++-----
+ zig/src/families/flashnext/cuda_glue.zig      | 20 +++++++++----------
+ zig/tests/cuda/contract_fn_attn_lanes.zig     |  6 +++---
+ 3 files changed, 16 insertions(+), 18 deletions(-)
+
+diff --git a/zig/src/families/flashnext/cuda_batch_lanes.zig b/zig/src/families/flashnext/cuda_batch_lanes.zig
+index b5dfb8d..f01ffb9 100644
+--- a/zig/src/families/flashnext/cuda_batch_lanes.zig
++++ b/zig/src/families/flashnext/cuda_batch_lanes.zig
+@@ -69,8 +69,6 @@ pub fn useAttn(pass: anytype, n: usize) bool {
+     if (comptime !@hasDecl(@TypeOf(pass.tri), "lanesGlue")) return false;
+     if (!attnLanesOn() or pass.lanes.len < 2 or pass.lanes.len > lanes_n or n > att_rows) return false;
+     if (wt.index_heads != 4 or pass.tri.lanesGlue() == null) return false;
+-    // its launches take the whole layer's heads; a rank's half under the head split goes lane by lane
+-    if (!pass.m.layers[0].heads.eql(.full)) return false;
+     for (pass.lanes) |l| {
+         if (l.seq.media != null or l.seq.pg.pt != 0 or l.rows == 0 or l.rows > glue.ahead_rows) return false;
+         if (l.seq.kc.len > wt.layers_n / 4 or l.seq.scores != pass.lanes[0].seq.scores or l.pos + l.rows > l.seq.cap) return false;
+@@ -113,14 +111,14 @@ pub fn attn(pass: anytype, lw: anytype, ai: usize, pa: u64) !void {
+     // one stride for every lane's rows of the engine's block scores (reserved for the longest cache)
+     const nb = state.scoreStride(cap);
+     const scores = pass.lanes[0].seq.scores;
+-    try g.attnPrepLanes(pass.stream, pa, lp, li, lw.q_scale.ptr, lw.k_scale.ptr, lw.i_scale.ptr, s.inv, s.q, s.iq, wt.eps, n);
++    try g.attnPrepLanes(pass.stream, pa, lp, li, lw.q_scale.ptr, lw.k_scale.ptr, lw.i_scale.ptr, s.inv, s.q, s.iq, wt.eps, n, lw.heads);
+     try g.qsaPoolLanes(pass.stream, lp, li, lw.ik_scale.ptr, s.inv, wt.eps, pass.lanes.len, max_rows);
+     if (max_blocks > 0) try g.qsaScoresLanes(pass.stream, s.iq, lp, li, scores, nb, pass.lanes.len, max_rows, max_blocks);
+     var a: cuda.Args = .{};
+     inline for (.{ scores, li, s.qids, s.qnk, s.qspr, cint(nb), cint(wt.index_idw), cint(wt.index_top), cint(wt.index_ratio) }) |v| a.add(v);
+     try cuda.launch.launch(pass.k.select_lanes, .{ .grid = .{ .x = @intCast(n) }, .block = .{ .x = 1024 } }, pass.stream, &a);
+-    try g.attnChunksLanes(pass.stream, s.q, lp, li, s.po, s.pm, s.pl, s.qids, s.qnk, s.qspr, n, wt.kv_heads, chunks);
+-    try g.attnMergeLanes(pass.stream, s.po, s.pm, s.pl, li, s.ao, s.qnk, s.qspr, n, wt.kv_heads);
++    try g.attnChunksLanes(pass.stream, s.q, lp, li, s.po, s.pm, s.pl, s.qids, s.qnk, s.qspr, n, lw.heads, chunks);
++    try g.attnMergeLanes(pass.stream, s.po, s.pm, s.pl, li, s.ao, s.qnk, s.qspr, n, lw.heads);
+ }
+ 
+ fn cint(v: usize) c_int {
+diff --git a/zig/src/families/flashnext/cuda_glue.zig b/zig/src/families/flashnext/cuda_glue.zig
+index 7239d1d..41190a6 100644
+--- a/zig/src/families/flashnext/cuda_glue.zig
++++ b/zig/src/families/flashnext/cuda_glue.zig
+@@ -344,13 +344,13 @@ pub const Glue = struct {
+     // ---- a shared round's lanes in one launch (flashnext_attn_lanes.cuh): lp [lane][4] addresses, li the ints
+ 
+     /// attnPrep over the round's `rows` rows, each into its lane's caches at its lane's positions.
+-    pub fn attnPrepLanes(g: *const Glue, s: cuda.Stream, proj: u64, lp: u64, li: u64, q_scale: u64, k_scale: u64, i_scale: u64, inv: u64, q: u64, iq: u64, eps: f32, rows: usize) !void {
++    pub fn attnPrepLanes(g: *const Glue, s: cuda.Stream, proj: u64, lp: u64, li: u64, q_scale: u64, k_scale: u64, i_scale: u64, inv: u64, q: u64, iq: u64, eps: f32, rows: usize, h: Heads) !void {
+         if (wt.head_dim != tile_head_dim) return error.RowShape;
+         var a: cuda.Args = .{};
+         ptrs(&a, &.{ proj, lp, li, q_scale, k_scale, i_scale, inv, q, iq });
+         a.add(eps);
+-        ints(&a, &.{ wt.proj_n, wt.q_heads, wt.kv_heads, wt.index_heads, wt.index_dim, wt.half });
+-        try go(g.f.prep_lanes, s, .{ rows, wt.q_heads + wt.kv_heads + wt.index_heads + 1, 1 }, tile_head_dim, 0, &a);
++        ints(&a, &.{ h.projN(), h.q, h.kv, wt.index_heads, wt.index_dim, wt.half });
++        try go(g.f.prep_lanes, s, .{ rows, h.q + h.kv + wt.index_heads + 1, 1 }, tile_head_dim, 0, &a);
+     }
+ 
+     /// qsaPool for `lanes` lanes of up to `max_rows` rows each.
+@@ -372,23 +372,23 @@ pub const Glue = struct {
+     }
+ 
+     /// attnChunks (sparse, the next tile ahead) over the round's rows, up to `chunks` chunks a row.
+-    pub fn attnChunksLanes(g: *const Glue, s: cuda.Stream, q: u64, lp: u64, li: u64, po: u64, pm: u64, pl: u64, ids: u64, nk: u64, sparse: u64, rows: usize, kv: usize, chunks: usize) !void {
+-        const group = wt.q_heads / kv;
++    pub fn attnChunksLanes(g: *const Glue, s: cuda.Stream, q: u64, lp: u64, li: u64, po: u64, pm: u64, pl: u64, ids: u64, nk: u64, sparse: u64, rows: usize, h: Heads, chunks: usize) !void {
++        const group = h.q / h.kv;
+         if (group > tile_heads) return error.RowShape;
+         var a: cuda.Args = .{};
+         ptrs(&a, &.{ q, lp, li, po, pm, pl, ids, nk, sparse });
+-        ints(&a, &.{ wt.q_heads, kv, group, 512, wt.nch });
++        ints(&a, &.{ h.q, h.kv, group, 512, wt.nch });
+         a.add(@as(f32, 0.0625));
+         ints(&a, &.{ wt.index_idw, 1 });
+-        try go(g.f.chunks_lanes, s, .{ rows, kv, chunks }, 128, chunkSmem(2), &a);
++        try go(g.f.chunks_lanes, s, .{ rows, h.kv, chunks }, 128, chunkSmem(2), &a);
+     }
+ 
+     /// attnMerge (sparse) over the round's rows.
+-    pub fn attnMergeLanes(g: *const Glue, s: cuda.Stream, po: u64, pm: u64, pl: u64, li: u64, out: u64, nk: u64, sparse: u64, rows: usize, kv: usize) !void {
++    pub fn attnMergeLanes(g: *const Glue, s: cuda.Stream, po: u64, pm: u64, pl: u64, li: u64, out: u64, nk: u64, sparse: u64, rows: usize, h: Heads) !void {
+         var a: cuda.Args = .{};
+         ptrs(&a, &.{ po, pm, pl, li, out, nk, sparse });
+-        ints(&a, &.{ wt.q_heads, kv, wt.q_heads / kv, 512, wt.nch, 1 });
+-        try go(g.f.merge_lanes, s, .{ rows, wt.q_heads, 1 }, tile_head_dim, 0, &a);
++        ints(&a, &.{ h.q, h.kv, h.q / h.kv, 512, wt.nch, 1 });
++        try go(g.f.merge_lanes, s, .{ rows, h.q, 1 }, tile_head_dim, 0, &a);
+     }
+ 
+     pub fn hcNormalize(g: *const Glue, s: cuda.Stream, h: u64, pss: u64, scale: u64, out: u64, eps: f32, rows: usize, dims: usize, streams: usize) !void {
+diff --git a/zig/tests/cuda/contract_fn_attn_lanes.zig b/zig/tests/cuda/contract_fn_attn_lanes.zig
+index fa306f3..79c2fd4 100644
+--- a/zig/tests/cuda/contract_fn_attn_lanes.zig
++++ b/zig/tests/cuda/contract_fn_attn_lanes.zig
+@@ -193,14 +193,14 @@ fn launch(gpu: check.Gpu, s: cuda.Stream, k: Fns, f: Fixture, way: Way, a: std.m
+         const lp = try rig.input(tab);
+         const li = lp + flash.batch_state.lanes_ptrs;
+         inputs = try a.dupe(u8, try rig.inputBytes());
+-        try k.g.attnPrepLanes(s, proj, lp, li, qw, kw, iw, inv, q, iq, eps, n);
++        try k.g.attnPrepLanes(s, proj, lp, li, qw, kw, iw, inv, q, iq, eps, n, .full);
+         try k.g.qsaPoolLanes(s, lp, li, ikw, inv, eps, f.lanes.len, max_rows);
+         if (max_blocks > 0) try k.g.qsaScoresLanes(s, iq, lp, li, sc, nb, f.lanes.len, max_rows, max_blocks);
+         var args: cuda.Args = .{};
+         inline for (.{ sc, li, ids, nk, spr, cint(nb), cint(idw), cint(top), cint(ratio) }) |x| args.add(x);
+         try cuda.launch.launch(k.select_lanes, .{ .grid = .{ .x = @intCast(n) }, .block = .{ .x = 1024 } }, s, &args);
+-        try k.g.attnChunksLanes(s, q, lp, li, po, pm, pl, ids, nk, spr, n, kv_heads, chunks);
+-        try k.g.attnMergeLanes(s, po, pm, pl, li, ao, nk, spr, n, kv_heads);
++        try k.g.attnChunksLanes(s, q, lp, li, po, pm, pl, ids, nk, spr, n, .full, chunks);
++        try k.g.attnMergeLanes(s, po, pm, pl, li, ao, nk, spr, n, .full);
+     }
+     var out: std.ArrayList(u8) = .empty;
+     for ([_][2]u64{ .{ q, n * q_heads * head_dim * 2 }, .{ iq, n * index_heads * index_dim * 2 }, .{ ao, n * out_k * 2 }, .{ sc, n * nb * 4 }, .{ ids, n * idw * 4 }, .{ nk, n * 4 }, .{ spr, n * 4 } }) |o| try out.appendSlice(a, try rig.bytes(o[0], o[1]));
+-- 
+2.56.0
+

@@ -1,0 +1,109 @@
+From a830cca18425de4414f2d355e6b3191dc268999d Mon Sep 17 00:00:00 2001
+From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 00:44:49 +0000
+Subject: [PATCH 11/11] flashnext: cuda: a forward frame carries the prompt
+ flag, so every rank runs a prompt pass's kernels
+
+The leader forwarded only the logits a forward wanted, so a follower ran every prompt chunk as a decode window
+(Hooks.prompt false) while the leader ran it as a prompt pass. Levers that act on prompt rows only (DENSE_TMA,
+QSA_TC, ATTN_SPLITKV, HC_SLOT16, the FP4 MoE) then took different kernels on different ranks, and a cold prompt's
+tokens hung on how the server cut it into chunks: at tp2-fast the first and second cold pass of one 8K prompt
+differed. The frame's flags now hold the prompt bit (1 << 8) beside the logits; the follower's hooks read it back
+and the frame check refuses any other bit.
+---
+ .../families/flashnext/cuda_rank_engine.zig   | 22 ++++++++++++++++---
+ .../flashnext/cuda_rank_engine_test.zig       | 12 ++++++++++
+ zig/tests/fixtures/gradient-serving.tsv       |  2 +-
+ 3 files changed, 32 insertions(+), 4 deletions(-)
+
+diff --git a/zig/src/families/flashnext/cuda_rank_engine.zig b/zig/src/families/flashnext/cuda_rank_engine.zig
+index 8cb307b..a277a9f 100644
+--- a/zig/src/families/flashnext/cuda_rank_engine.zig
++++ b/zig/src/families/flashnext/cuda_rank_engine.zig
+@@ -248,7 +248,7 @@ pub const Session = struct {
+     pub fn forward(s: *Session, comptime Tri: type, tri: Tri, q: *prompt.Seq, ids: []const u32, hooks: prompt.batch.Hooks) !void {
+         if (ids.len == 0 or ids.len > wire.max_payload / 4 or q.fed + ids.len > q.cap or hooks.keep != null or hooks.logits == .all) return error.UnsupportedRankOperation;
+         try tokenIds(ids);
+-        const h = try s.command(.{ .kind = .forward, .object = q.rank_id, .bytes = @intCast(ids.len * 4), .flags = @backingInt(hooks.logits) }, std.mem.sliceAsBytes(ids));
++        const h = try s.command(.{ .kind = .forward, .object = q.rank_id, .bytes = @intCast(ids.len * 4), .flags = forwardFlags(hooks) }, std.mem.sliceAsBytes(ids));
+         errdefer s.poison();
+         try s.engine.forward(Tri, tri, q, ids, hooks);
+         try s.ack(h);
+@@ -390,7 +390,7 @@ pub const Session = struct {
+                 defer s.gpa.free(ids);
+                 for (ids, 0..) |*v, i| v.* = std.mem.readInt(u32, payload[i * 4 ..][0..4], .little);
+                 try tokenIds(ids);
+-                try s.engine.forward(Tri, tri, q, ids, .{ .logits = @fromBackingInt(@intCast(h.flags)) });
++                try s.engine.forward(Tri, tri, q, ids, forwardHooks(h.flags));
+             },
+             .round => {
+                 var seqs: [32]*prompt.Seq = undefined;
+@@ -483,12 +483,28 @@ pub fn sameIdentity(a: Identity, b: Identity) bool {
+     return std.mem.eql(u8, std.mem.asBytes(&a), std.mem.asBytes(&b));
+ }
+ 
++/// A forward frame's flags: the logits wanted, and whether its rows are prompt rows (every rank, the same kernels).
++const prompt_flag: u32 = 1 << 8;
++
++pub fn forwardFlags(hooks: prompt.batch.Hooks) u32 {
++    return @as(u32, @backingInt(hooks.logits)) | (if (hooks.prompt) prompt_flag else 0);
++}
++
++pub fn forwardHooks(flags: u32) prompt.batch.Hooks {
++    return .{ .logits = @fromBackingInt(@intCast(flags & 0xff)), .prompt = flags & prompt_flag != 0 };
++}
++
++fn forwardFlagsValid(flags: u32) bool {
++    const logits = flags & ~prompt_flag;
++    return logits == @backingInt(prompt.batch.Logits.last) or logits == @backingInt(prompt.batch.Logits.none);
++}
++
+ /// Refuse malformed operations before looking up an owner or touching the GPU.
+ pub fn shape(h: wire.Header) !void {
+     switch (h.kind) {
+         .create => if (h.object == 0 or h.arg == 0 or h.arg > prompt.max_tokens or h.bytes != 0 or h.flags != 0) return error.BadRankFrame,
+         .media => if (h.object == 0 or h.arg == 0 or h.arg > prompt.max_tokens or h.flags != 0 or h.bytes == 0 or h.bytes % 12 != 0 or h.bytes / 12 > 64) return error.BadRankFrame,
+-        .forward => if (h.object == 0 or h.arg != 0 or h.bytes == 0 or h.bytes % 4 != 0 or (h.flags != @backingInt(prompt.batch.Logits.last) and h.flags != @backingInt(prompt.batch.Logits.none))) return error.BadRankFrame,
++        .forward => if (h.object == 0 or h.arg != 0 or h.bytes == 0 or h.bytes % 4 != 0 or !forwardFlagsValid(h.flags)) return error.BadRankFrame,
+         .verify => if (h.object == 0 or h.arg != 0 or h.flags != 0 or h.bytes == 0 or h.bytes % 4 != 0 or h.bytes / 4 > mtp.max_rows) return error.BadRankFrame,
+         .keep => if (h.object == 0 or h.arg == 0 or h.arg > mtp.max_rows or h.bytes != 0 or h.flags != 0) return error.BadRankFrame,
+         .verify_many => if (h.object != 0 or h.flags != 0 or h.arg == 0 or h.arg > verify_rows.max_windows or h.bytes < 16 * h.arg or h.bytes > verify_rows.max_bytes) return error.BadRankFrame,
+diff --git a/zig/src/families/flashnext/cuda_rank_engine_test.zig b/zig/src/families/flashnext/cuda_rank_engine_test.zig
+index 270d735..91ebc5b 100644
+--- a/zig/src/families/flashnext/cuda_rank_engine_test.zig
++++ b/zig/src/families/flashnext/cuda_rank_engine_test.zig
+@@ -70,6 +70,18 @@ test "rank operations refuse invalid geometry and unsupported hooks before execu
+     }) |h| try std.testing.expectError(error.BadRankFrame, shape(h));
+ }
+ 
++test "a forward frame carries the prompt flag, so every rank takes the prompt pass's kernels" {
++    for ([_]bool{ false, true }) |fill| for ([_]prompt.batch.Logits{ .last, .none }) |logits| {
++        const flags = engine.forwardFlags(.{ .logits = logits, .prompt = fill });
++        try shape(.{ .kind = .forward, .object = 1, .bytes = 4, .flags = flags });
++        const back = engine.forwardHooks(flags);
++        try std.testing.expectEqual(logits, back.logits);
++        try std.testing.expectEqual(fill, back.prompt);
++    };
++    try std.testing.expectError(error.BadRankFrame, shape(.{ .kind = .forward, .object = 1, .bytes = 4, .flags = 1 << 9 }));
++    try std.testing.expectError(error.BadRankFrame, shape(.{ .kind = .forward, .object = 1, .bytes = 4, .flags = 1 | 1 << 8 }));
++}
++
+ test "round payload rejects duplicate owners and out-of-vocabulary tokens before GPU execution" {
+     var bytes: [24]u8 = @splat(0);
+     std.mem.writeInt(u64, bytes[0..8], 9, .little);
+diff --git a/zig/tests/fixtures/gradient-serving.tsv b/zig/tests/fixtures/gradient-serving.tsv
+index 80f5a3e..7ba8687 100644
+--- a/zig/tests/fixtures/gradient-serving.tsv
++++ b/zig/tests/fixtures/gradient-serving.tsv
+@@ -161,7 +161,7 @@ zig/src/families/flashnext/cuda_prompt_main.zig	2543cd166dc80cd97b1ca1ce930a6150
+ zig/src/families/flashnext/cuda_prompt_step.zig	df47388a65fd1b79d91418cde75857cc00bde38dd543e82689eabd71a72368fa	raw	#3368 (the MLX row write-back's 10 and 11 named by the default slot count; its arguments unchanged)
+ zig/src/families/flashnext/cuda_prompt_wt.zig	b78d85a90c729f2f558505e8ef1784c238e3f0ee171a61b5bcfe549cc0834daa	raw	#3467: after load a shard drops its page cache except the n-gram ranges, and the sweep reaches nested shards; tensors and replies are unchanged#3413 (an MLX affine read-out refuses TF_FLASHNEXT_READOUT_FUSED=1 by name; unchanged when unset); the fused read-out is on by default, and only an explicit 1 is refused
+ zig/src/families/flashnext/cuda_qmm.zig	6d035feb053691cc9750a369c86a5463d41ed942764ad85b861bb628c106dccf	raw
+-zig/src/families/flashnext/cuda_rank_engine.zig	8a733e4ed1d54fd4a67807a9033b020bf14bcf6303d126a882fa7b739b9eea12	raw
++zig/src/families/flashnext/cuda_rank_engine.zig	3a1a352d353107376dbd0c12e037dd1f867d3f9cb7b93007585557e025f817ab	raw
+ zig/src/families/flashnext/cuda_rank_media.zig	e5c268c8cf257934bb49fe401ba6213ea8b108258bbfd4d06edb990d568c3c2b	raw
+ zig/src/families/flashnext/cuda_rank_memory.zig	b0da374126595b4701a9b963ae42a708148efc4ced540c7bd6dc903a7f5a8065	raw
+ zig/src/families/flashnext/cuda_rank_wire.zig	c6bf701a363c3c6bb9abe4996cb84ede0512873542a2acc3c8a04d2a95ce218f	raw	a control-link wait polls with a 50 us timeout for its first 50 ms, then blocks; how the host waits only, replies unchanged
+-- 
+2.56.0
+

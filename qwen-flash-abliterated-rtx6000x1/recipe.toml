@@ -63,11 +63,12 @@ testkit = ">=0.1,<1"
 # patches/tpx cuts one shard a rank at load (heads, value heads and their key heads, experts, the shared expert, vocab
 # columns) that every family's load and launches read; at one GPU it is the whole model, so every launch is unchanged.
 # Its 0003 adds N-rank collectives: a world from each rank's host and device, and an exact BF16 all-reduce in rank
-# order (one-shot over peer buffers up to 256 KiB, NCCL above); one GPU never calls it.
+# order (one-shot over peer buffers up to 256 KiB, NCCL above); one GPU never calls it. 0005-0011 serve --tp 2 and 3:
+# row-parallel out projections and expert-parallel MoE, two all-reduces a layer, every lever on; one GPU unchanged.
 [engine.cuda]
 repo = "https://github.com/ashhart/TensorFold.git"
 rev = "1a3a10d9194c58decd228ce3084f1ccae885a26a"  # upstream main, 2026-11-26
-tree = "7ecbb5118a8cd12d3de021b5e28c535dc112ffe0"
+tree = "64ceaf6201f9e2d37aee299e3257034227645cd9"
 series = ["patches/loader", "patches/tp1:0011", "patches/re-pin", "patches/disk", "patches/dynkv", "patches/precision", "patches/moe-rt4", "patches/hc-slot16", "patches/gdn-wy", "patches/moe-fp4", "patches/qsa-tc", "patches/dense-tma", "patches/attn-splitkv", "patches/gdn-v2", "patches/gdn-v3", "patches/parity", "patches/gdn-v31", "patches/hc-slot16-det", "patches/solo-pages", "patches/ple-stall", "patches/tpx"]
 
 # vars are defaults that the environment overrides (NVCC=... GPU=... recipe prepare).
@@ -184,6 +185,26 @@ settings = { TENSORFOLD_MEMORY_RESERVE_GIB = "2.75", TF_FLASHNEXT_HC_SLOT16 = "1
 inherits = "fast"
 flags = { precision = "checkpoint" }
 settings = { TF_FLASHNEXT_MOE_FP4 = "1" }
+
+# Two ranks (patches/tpx 0005-0011): each layer's heads and experts cut over two cards, two BF16 all-reduces a layer.
+# Its tokens are its own (fixed rank-order sums), so each has its own hash rows.
+[profile.tp2]
+inherits = "default"
+topology = { tensor = 2 }
+
+[profile.tp2-fast]
+inherits = "fast"
+topology = { tensor = 2 }
+
+[profile.tp2-moe-fp4]
+inherits = "moe-fp4"
+topology = { tensor = 2 }
+
+# Three ranks: KV heads {0} / {0,1} / {1}, a window of 8 key heads each (16 value heads its own), 171 / 171 / 170
+# experts. Correctness on two cards today (ranks 1 and 2 share one, every sum over the peers).
+[profile.tp3]
+inherits = "default"
+topology = { tensor = 3 }
 
 # The one lever outside the ship profile: NVFP4 accepts fewer drafts than FP8, so 12 greedy drafts is
 # measured by its own arm before it joins anything.
