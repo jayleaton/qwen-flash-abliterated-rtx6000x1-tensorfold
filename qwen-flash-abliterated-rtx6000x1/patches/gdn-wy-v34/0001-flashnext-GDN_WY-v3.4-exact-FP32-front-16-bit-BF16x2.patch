@@ -1,4 +1,4 @@
-From 2ffa91586c697c9690aaef14c8105b935bffdefa Mon Sep 17 00:00:00 2001
+From 9ab31546812e65ff80581ce083e31f1859fd83d1 Mon Sep 17 00:00:00 2001
 From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
 Date: Wed, 2 Dec 2026 08:01:43 +0000
 Subject: [PATCH] flashnext: GDN_WY v3.4 exact FP32 front, 16-bit BF16x2 pl3,
@@ -19,9 +19,9 @@ Subject: [PATCH] flashnext: GDN_WY v3.4 exact FP32 front, 16-bit BF16x2 pl3,
  zig/kernels/cuda/flashnext_gdn_wy_front.cuh   |  17 +-
  zig/kernels/cuda/flashnext_gdn_wy_fused.cuh   |   3 +
  zig/kernels/cuda/flashnext_gdn_wy_loc.cuh     | 340 +++++++++++-------
- .../core/contract/flashnext_wy_records.zig    |  12 +-
+ .../core/contract/flashnext_wy_records.zig    |  20 +-
  zig/src/families/flashnext/cuda_gdn_wide.zig  |   4 +-
- 6 files changed, 224 insertions(+), 162 deletions(-)
+ 6 files changed, 228 insertions(+), 166 deletions(-)
 
 diff --git a/zig/kernels/cuda/flashnext_gdn_wy.cu b/zig/kernels/cuda/flashnext_gdn_wy.cu
 index 67d3153..80a6404 100644
@@ -554,7 +554,7 @@ index f34c2ee..b964d4f 100644
  }
  
 diff --git a/zig/src/core/contract/flashnext_wy_records.zig b/zig/src/core/contract/flashnext_wy_records.zig
-index 110f816..c851f15 100644
+index 110f816..21efdd5 100644
 --- a/zig/src/core/contract/flashnext_wy_records.zig
 +++ b/zig/src/core/contract/flashnext_wy_records.zig
 @@ -4,7 +4,7 @@ const registry = @import("registry.zig");
@@ -566,6 +566,26 @@ index 110f816..c851f15 100644
  pub const smem_rec3: u32 = 3 * (64 * (128 + 8) * 2) + 64 * (64 + 8) * 2 + 2 * 64 * (64 + 8) * 2 + 64 * (128 + 8) * 2 + 256;
  
  pub const records = [_]registry.CudaRecord{
+@@ -40,15 +40,15 @@ pub const records = [_]registry.CudaRecord{
+         .{ .regs = 31, .static = 0, .bound = 256 },
+         .{ .regs = 30, .static = 0, .bound = 256 },
+         .{ .regs = 30, .static = 0, .bound = 256 },
+-        .{ .regs = 33, .static = 0, .bound = 256 },
+-        .{ .regs = 33, .static = 0, .bound = 256 },
++        .{ .regs = 32, .static = 0, .bound = 256 },
++        .{ .regs = 32, .static = 0, .bound = 256 },
+     }, .later_pending = true },
+     .{ .launch = .{ .name = "flashnext_gdn_wy fn_gdn_norm_bf16_h8", .symbol = "fn_gdn_norm_bf16_h8", .image = "flashnext_gdn_wy", .threads = 256 }, .usage = .{
+         .{ .regs = 31, .static = 0, .bound = 256 },
+         .{ .regs = 30, .static = 0, .bound = 256 },
+         .{ .regs = 30, .static = 0, .bound = 256 },
+-        .{ .regs = 33, .static = 0, .bound = 256 },
+-        .{ .regs = 33, .static = 0, .bound = 256 },
++        .{ .regs = 32, .static = 0, .bound = 256 },
++        .{ .regs = 32, .static = 0, .bound = 256 },
+     }, .later_pending = true },
+     .{ .launch = .{ .name = "flashnext_gdn_wy fn_gdn_wy_front", .symbol = "fn_gdn_wy_front", .image = "flashnext_gdn_wy", .threads = 256 }, .usage = .{
+         .{ .regs = 40, .static = 8192, .bound = 256 },
 @@ -58,11 +58,11 @@ pub const records = [_]registry.CudaRecord{
          .{ .regs = 40, .static = 8192, .bound = 256 },
      }, .later_pending = true },
