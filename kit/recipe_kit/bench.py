@@ -32,13 +32,19 @@ def head(
     mock: bool = False,
     probe=None,
     gpus: list[str] | None = None,
+    ranks: int | None = None,
 ) -> dict:
     """A receipt's head: the kit, the recipe, the engine pin and the machine's SKU, power cap and topology."""
     visible = ",".join(gpus) if gpus else None
     info = {} if mock else (probe() if probe else testkit_gpus.machine_info(visible=visible))
-    ranks = tp * pp
+    used_ranks = ranks if isinstance(ranks, int) and not isinstance(ranks, bool) and ranks > 0 else tp * pp
     detected = info.get("gpu_count")
-    gpu_count = min(detected, ranks) if isinstance(detected, int) and detected > 0 else (hw.ranks if hw else ranks)
+    if isinstance(detected, int) and detected > 0:
+        gpu_count = min(detected, used_ranks)
+    elif ranks is not None:
+        gpu_count = used_ranks
+    else:
+        gpu_count = hw.ranks if hw else used_ranks
     topo = "single" if gpu_count == 1 else (info.get("card_topology") or (hw.transport if hw else "unknown"))
     machine = {
         "gpu_sku": info.get("gpu_sku") or (hw.sku or hw.name if hw else recipe.hardware_of(spec)),

@@ -63,12 +63,18 @@ def parse_cells(cells: list[str]) -> list[str]:
     return list(cells)
 
 
-def salted(prompt: Path, salt: str, out: Path, name: str = "salted") -> Path:
+def salted(prompt: Path, salt: str, out: Path, name: str = "salted", avoid_first: set[int] | None = None) -> Path:
     """PROMPT's token ids behind SALT_TOKENS of its own ids that SALT picks: a prefix no earlier request had, so a
     prompt cache misses (in memory or on disk, from an earlier server too), and every id is one the tokenizer gave."""
     ids = json.loads(Path(prompt).read_text())
     digest = hashlib.sha256(salt.encode()).digest()
     picks = [ids[int.from_bytes(digest[2 * i : 2 * i + 2], "big") % len(ids)] for i in range(SALT_TOKENS)]
+    if avoid_first is not None:
+        if picks[0] in avoid_first:
+            pool = list(dict.fromkeys(t for t in ids if t not in avoid_first))
+            if pool:
+                picks[0] = pool[int.from_bytes(digest[:2], "big") % len(pool)]
+        avoid_first.add(picks[0])
     path = out / f"{Path(prompt).stem}-{name}.json"
     path.write_text(json.dumps(picks + ids))
     return path
@@ -107,13 +113,18 @@ def measure(
                 600,
             )
         )
+    used_first: set[int] = set()
     for size in sizes:
         if size not in cold:
             raise BenchError(f"cold.{size}: the hashes table names no prompt of {size} token ids")
         count = COLD_REPEATS if salt else 1
         for k in range(count):
             tag = f"{size}-{k}" if salt else size
-            prompt_file = salted(cold[size], f"{salt}/{size}/{k}", out, f"salted-{k}") if salt else cold[size]
+            prompt_file = (
+                salted(cold[size], f"{salt}/{size}/{k}", out, f"salted-{k}", avoid_first=used_first)
+                if salt
+                else cold[size]
+            )
             runs.append(
                 (
                     f"cold-{tag}",
@@ -161,7 +172,7 @@ def measure(
             )
         )
     for size in sizes:  # untimed: the profile's prompt cache resumes each repeat to the cold reply's tokens
-        prompt = salted(cold[size], f"{salt}/{size}/parity", out, "parity")
+        prompt = salted(cold[size], f"{salt}/{size}/parity", out, "parity", avoid_first=used_first)
         argv = ["bench_cache.py", url, model, "--tokens", "16", "--repeats", "2", "--streams", "2", "--require-cold"]
         argv += ["--prompt-file", str(prompt), "--output", str(out / f"parity-{size}.json")]
         runs.append((f"parity-{size}", argv, 900))

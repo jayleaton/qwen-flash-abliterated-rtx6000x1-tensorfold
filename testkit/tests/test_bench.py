@@ -24,6 +24,18 @@ class Salt(unittest.TestCase):
         self.assertNotEqual(runs[0][: bench.SALT_TOKENS], runs[1][: bench.SALT_TOKENS])
         self.assertEqual(runs[0], runs[2])
 
+    def test_avoid_first_prevents_first_token_prefix_collisions_across_cold_repeats(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            prompt = Path(tmp) / "ids.json"
+            prompt.write_text(json.dumps([10, 20, 30, 40, 50, 60, 70, 80]))
+            used: set[int] = set()
+            firsts = [
+                json.loads(bench.salted(prompt, f"s/{k}", Path(tmp), f"s-{k}", avoid_first=used).read_text())[0]
+                for k in range(6)
+            ]
+        self.assertEqual(len(set(firsts)), 6)
+        self.assertTrue(set(firsts) <= {10, 20, 30, 40, 50, 60, 70, 80})
+
 
 class Parity(unittest.TestCase):
     def test_a_resumed_reply_that_differs_from_the_cold_one_is_a_problem(self):

@@ -1,9 +1,11 @@
-"""no_regression gate: median ABBA comparisons with per-arm spread noise band and explicit outlier reporting."""
+"""Fail-closed no_regression gate: medians, capped noise band, config parity, staleness, and outlier reporting."""
 
 from __future__ import annotations
 
 import argparse
+import datetime
 import json
+import math
 import statistics
 import subprocess
 import sys
@@ -17,6 +19,11 @@ from .manifest import Engine, ManifestError, Recipe
 BASE_REFS = ("origin/main", "main", "origin/master", "master")
 MAD_SCALE = 1.4826  # consistent Gaussian scale factor for MAD
 OUTLIER_Z = 3.5  # modified z-score threshold for host-interference outliers
+MAX_BAR = 0.05  # hard ceiling on [bench] bar so manifests cannot waive regressions
+MAX_ARM_SPREAD = 0.05  # per-arm spread contribution cap so a noisy arm cannot widen the band unboundedly
+MAX_NOISE_BAND = 0.10  # hard cap on the combined spread noise band
+MAX_BASE_AGE_DAYS = 90  # reject base receipts older than 90 days
+CONFIG_KEYS = ("context", "parallel", "prompt_cache_gib", "tp", "pp", "gpu_count")
 
 
 def add_bench_args(sub: argparse.ArgumentParser) -> None:
@@ -27,21 +34,28 @@ def add_bench_args(sub: argparse.ArgumentParser) -> None:
 
 
 def finish_bench(recipe: Recipe, spec: Engine, hw, args, options: dict, out: Path, result: dict) -> dict:
-    """Run no_regression, attach roofline, write the bench receipt, and return the no_regression gate result."""
-    skip_base = args.no_base_check or (args.quick and args.base_receipt is None)
-    reg = check_bench(recipe, result, args.b, hw.name, options["bar"], args.base_ref, args.base_receipt, skip_base)
-    print(summary(reg))
-    a_arm = result["arms"].get(args.a, {})
+    """Stamp machine facts from all arms, run fail-closed no_regression, attach roofline, and write the receipt."""
+    max_ranks, lead_arm = _max_arm_ranks(result.get("arms") or {}, args.b)
     head = bench.head(
         recipe,
         args.kit,
         spec,
         hw,
-        tp=a_arm.get("tp", 1),
-        pp=a_arm.get("pp", 1),
+        tp=int(lead_arm.get("tp") or 1),
+        pp=int(lead_arm.get("pp") or 1),
         mock=args.mock,
         gpus=options.get("gpus"),
+        ranks=max_ranks,
     )
+    cur_doc = {**result, **head, "mock": args.mock}
+    bar = options["bar"]
+    if args.no_base_check:
+        reg = _outcome("skipped", True, hw.name, args.b, bar, "disabled by --no-base-check")
+    elif args.quick and args.base_receipt is None:
+        reg = _outcome("fail", False, hw.name, args.b, bar, "--quick without --base-receipt cannot pass no_regression")
+    else:
+        reg = check_bench(recipe, cur_doc, args.b, hw.name, bar, args.base_ref, args.base_receipt)
+    print(summary(reg))
     roof = roofline.evaluate_bench(result, hw, recipe.model_exacts, args.nsys)
     body = {"mock": args.mock, **result, "no_regression": reg, **({"roofline": roof} if roof else {})}
     dest = args.receipt or out / "receipt.json"
@@ -60,12 +74,13 @@ def check_bench(
     base_ref: str | None = None,
     base_receipt: Path | None = None,
     skip: bool = False,
+    now: datetime.datetime | None = None,
 ) -> dict:
     """Locate the base receipt for HARDWARE_NAME and evaluate TARGET's headline cells against it."""
     if skip:
-        return _skipped(hardware_name, target, bar, "disabled by --no-base-check")
+        return _outcome("skipped", True, hardware_name, target, bar, "disabled by --no-base-check")
     ref, label, base_doc = find_base_receipt(recipe, hardware_name, base_ref=base_ref, base_receipt=base_receipt)
-    return evaluate(result, target, hardware_name, bar, ref, label, base_doc)
+    return evaluate(result, target, hardware_name, bar, ref, label, base_doc, now=now)
 
 
 def find_base_receipt(
@@ -79,6 +94,8 @@ def find_base_receipt(
         doc = _load_file(base_receipt)
         _require_bench_hw(doc, hardware_name, str(base_receipt))
         return None, base_receipt.name, doc
+    if not isinstance(hardware_name, str) or not hardware_name.strip():
+        return None, None, None
     repo = _git_root(recipe.root)
     if repo is None:
         if base_ref:
@@ -91,17 +108,19 @@ def find_base_receipt(
         return None, None, None
     rel = recipe.root.resolve().relative_to(repo.resolve()).as_posix()
     prefix = "receipts" if rel == "." else f"{rel}/receipts"
-    candidates = _list_candidates(repo, ref, prefix, hardware_name)
-    for rel_path in candidates:
+    fallback: tuple[str, dict] | None = None
+    for rel_path in _list_candidates(repo, ref, prefix, hardware_name):
         doc = _git_json(repo, ref, rel_path)
         if not isinstance(doc, dict) or doc.get("kind") != "bench":
             continue
-        if doc.get("hardware") != hardware_name:
+        if not isinstance(doc.get("hardware"), str) or doc["hardware"] != hardware_name:
             continue
         if not isinstance((doc.get("verdict") or {}).get("means"), dict):
             continue
-        return ref, rel_path, doc
-    return ref, None, None
+        if not doc.get("mock") and doc.get("dev") is False:
+            return ref, rel_path, doc
+        fallback = fallback or (rel_path, doc)
+    return (ref, fallback[0], fallback[1]) if fallback is not None else (ref, None, None)
 
 
 def evaluate_abba(
@@ -109,25 +128,16 @@ def evaluate_abba(
     hardware_name: str | None = None,
     bar: float | None = None,
     label: str | None = None,
+    now: datetime.datetime | None = None,
 ) -> dict:
     """Evaluate arm B against arm A inside one recorded ABBA result/receipt using medians, spread, and outliers."""
     verdict = doc.get("verdict") or {}
-    arm_a = verdict.get("a")
-    arm_b = verdict.get("b")
-    hw = hardware_name or doc.get("hardware") or "unknown"
+    arm_a, arm_b = verdict.get("a"), verdict.get("b")
+    hw = hardware_name if hardware_name is not None else (doc.get("hardware") or "")
     eff_bar = float(bar if bar is not None else doc.get("bar", verdict.get("bar", 0.03)))
     if not arm_a or not arm_b:
-        return _skipped(hw, str(arm_b or "unknown"), eff_bar, "ABBA result missing arm names")
-    return evaluate(
-        doc,
-        arm_b,
-        hw,
-        eff_bar,
-        None,
-        label or str(arm_a),
-        doc,
-        base_target_override=arm_a,
-    )
+        return _outcome("fail", False, str(hw), str(arm_b or "unknown"), eff_bar, "ABBA result missing arm names")
+    return evaluate(doc, arm_b, hw, eff_bar, None, label or str(arm_a), doc, base_target_override=arm_a, now=now)
 
 
 def evaluate(
@@ -139,31 +149,113 @@ def evaluate(
     base_label: str | None,
     base_doc: dict | None,
     base_target_override: str | None = None,
+    now: datetime.datetime | None = None,
+    max_age_days: int = MAX_BASE_AGE_DAYS,
 ) -> dict:
-    """Compare TARGET's per-cell medians against BASE_DOC using a noise band from per-arm spread; report outliers."""
+    """Compare TARGET medians against BASE_DOC fail-closed with config parity, staleness, and outlier reporting."""
+    if not _valid_bar(bar):
+        safe_bar = float(bar) if isinstance(bar, (int, float)) and not isinstance(bar, bool) else 0.0
+        why = f"bar {bar!r} outside allowed range (0, {MAX_BAR}]"
+        return _outcome("fail", False, str(hardware_name or ""), target, safe_bar, why, base_ref, base_label)
+    if not isinstance(hardware_name, str) or not hardware_name.strip():
+        return _outcome("fail", False, "", target, bar, "target hardware name is missing", base_ref, base_label)
     if base_doc is None:
         where = f" on {base_ref}" if base_ref else ""
-        return _skipped(hardware_name, target, bar, f"no base bench receipt for hardware {hardware_name}{where}")
+        why = f"no base bench receipt for hardware {hardware_name}{where}"
+        return _outcome("fail", False, hardware_name, target, bar, why, base_ref, base_label)
+    same_doc = base_doc is result
     base_verdict = base_doc.get("verdict") or {}
     base_means_by = base_verdict.get("means") or {}
     base_target = base_target_override or _pick_target(base_means_by, target, base_verdict)
-    base_means = base_means_by.get(base_target, {}) if base_target else {}
+    problems = _validate_inputs(
+        result, target, base_doc, base_target, hardware_name, same_doc=same_doc, now=now, max_age_days=max_age_days
+    )
+    if problems:
+        return _outcome(
+            "fail", False, hardware_name, target, bar, "; ".join(problems), base_ref, base_label, base_target, problems
+        )
+    cells, regressions, excluded_all, overlap = _compare_cells(result, target, base_doc, base_target or "", bar)
+    if overlap == 0 and not regressions:
+        why = "no overlapping headline cells with base bench receipt"
+        return _outcome("fail", False, hardware_name, target, bar, why, base_ref, base_label, base_target)
+    passed = not regressions and overlap > 0
+    out = _outcome(
+        "pass" if passed else "fail",
+        passed,
+        hardware_name,
+        target,
+        bar,
+        "",
+        base_ref,
+        base_label,
+        base_target,
+        regressions,
+    )
+    out.pop("reason", None)
+    out["cells"], out["excluded_outliers"] = cells, excluded_all
+    return out
+
+
+def summary(gate: dict) -> str:
+    """One-line human-readable summary of the no_regression gate outcome, including any excluded outliers."""
+    if gate.get("status") == "skipped":
+        return f"no_regression: skipped ({gate.get('reason', 'disabled')})"
+    if gate.get("base_ref") and gate.get("base_receipt"):
+        src = f"{gate['base_ref']}:{gate['base_receipt']}"
+    else:
+        src = str(gate.get("base_receipt") or gate.get("base_ref") or "missing baseline")
+    bar_pct = f"{gate['bar'] * 100:.1f}%"
+    outliers = gate.get("excluded_outliers") or []
+    outlier_note = ""
+    if outliers:
+        parts = [
+            f"{o['arm']}#{o['sample_index']} {o['cell']}={o['value']:.1f} ({o['deviation'] * 100:+.1f}%)"
+            for o in outliers
+        ]
+        outlier_note = f" | excluded {len(outliers)} outlier(s): " + ", ".join(parts)
+    if gate.get("passed"):
+        deltas = ", ".join(
+            f"{c} {row['change'] * 100:+.1f}%"
+            for c, row in gate.get("cells", {}).items()
+            if row.get("change") is not None
+        )
+        return f"no_regression: PASS vs {src} ({gate['hardware']}, bar {bar_pct}): {deltas}{outlier_note}"
+    details = "; ".join(gate.get("regressions") or [gate.get("reason", "failed")])
+    return f"no_regression: FAIL vs {src} ({gate['hardware']}, bar {bar_pct}): {details}{outlier_note}"
+
+
+def _compare_cells(
+    result: dict, target: str, base_doc: dict, base_target: str, bar: float
+) -> tuple[dict[str, dict], list[str], list[dict], int]:
+    base_means = (base_doc.get("verdict") or {}).get("means", {}).get(base_target, {}) if base_target else {}
     cur_means = (result.get("verdict") or {}).get("means", {}).get(target, {})
     base_series = _arm_series(base_doc, base_target) if base_target else {}
     cur_series = _arm_series(result, target)
-    cell_names = list(dict.fromkeys([*cur_series, *cur_means]))
+    base_cells = list(dict.fromkeys([*base_series, *base_means]))
+    cur_cells = list(dict.fromkeys([*cur_series, *cur_means]))
     cells: dict[str, dict] = {}
     regressions: list[str] = []
     excluded_all: list[dict] = []
-    for cell in cell_names:
-        cur_stat = _summarize_arm(cur_series.get(cell), cur_means.get(cell), "current", target, cell, bar)
-        base_stat = _summarize_arm(base_series.get(cell), base_means.get(cell), "base", base_target or "", cell, bar)
-        if cur_stat is None or base_stat is None or base_stat["median"] <= 0:
+    overlap = 0
+    for cell in list(dict.fromkeys([*base_cells, *cur_cells])):
+        if cell not in base_cells:
             continue
-        cur_val = cur_stat["median"]
-        base_val = base_stat["median"]
+        base_stat = _summarize_arm(base_series.get(cell), base_means.get(cell), "base", base_target, cell, bar)
+        cur_stat = _summarize_arm(cur_series.get(cell), cur_means.get(cell), "current", target, cell, bar)
+        if base_stat is None or base_stat["median"] <= 0:
+            regressions.append(f"{cell}: invalid or non-positive base metric")
+            cells[cell] = _missing_cell(None, cur_stat, bar)
+            continue
+        if cur_stat is None:
+            excluded_all.extend(base_stat["excluded"])
+            cells[cell] = _missing_cell(base_stat, None, bar)
+            regressions.append(f"{cell}: missing from current run (base {base_stat['median']:.1f})")
+            continue
+        overlap += 1
+        cur_val, base_val = cur_stat["median"], base_stat["median"]
         change = cur_val / base_val - 1.0
-        noise_band = max(bar, base_stat["spread"] + cur_stat["spread"])
+        spread_sum = min(base_stat["spread"], MAX_ARM_SPREAD) + min(cur_stat["spread"], MAX_ARM_SPREAD)
+        noise_band = min(MAX_NOISE_BAND, max(bar, spread_sum))
         regressed = change <= -noise_band
         cell_outliers = [*base_stat["excluded"], *cur_stat["excluded"]]
         excluded_all.extend(cell_outliers)
@@ -184,44 +276,161 @@ def evaluate(
                 f"{cell}: {cur_val:.1f} vs base {base_val:.1f} "
                 f"({change * 100:+.1f}%, noise band -{noise_band * 100:.1f}%)"
             )
-    if not cells:
-        return _skipped(hardware_name, target, bar, "no overlapping headline cells with base bench receipt")
-    passed = not regressions
+    return cells, regressions, excluded_all, overlap
+
+
+def _max_arm_ranks(arms: dict, preferred: str) -> tuple[int, dict]:
+    """Return (max_ranks across all arms, lead arm dict for tp/pp)."""
+    valid = [a for a in arms.values() if isinstance(a, dict)]
+    if not valid:
+        return 1, {}
+    max_arm = max(valid, key=_arm_ranks)
+    max_ranks = _arm_ranks(max_arm)
+    pref = arms.get(preferred)
+    return (max_ranks, pref) if isinstance(pref, dict) and _arm_ranks(pref) == max_ranks else (max_ranks, max_arm)
+
+
+def _arm_ranks(arm: dict) -> int:
+    ranks = _as_pos_int(arm.get("ranks"))
+    return ranks if ranks is not None else (_as_pos_int(arm.get("tp")) or 1) * (_as_pos_int(arm.get("pp")) or 1)
+
+
+def _valid_bar(bar: object) -> bool:
+    return isinstance(bar, (int, float)) and not isinstance(bar, bool) and math.isfinite(bar) and 0 < bar <= MAX_BAR
+
+
+def _validate_inputs(
+    result: dict,
+    target: str,
+    base_doc: dict,
+    base_target: str | None,
+    hardware_name: str,
+    *,
+    same_doc: bool,
+    now: datetime.datetime | None,
+    max_age_days: int,
+) -> list[str]:
+    problems: list[str] = []
+    base_hw = base_doc.get("hardware")
+    if not isinstance(base_hw, str) or not base_hw.strip() or base_hw != hardware_name:
+        problems.append(f"base receipt hardware is {base_hw!r}, expected {hardware_name!r}")
+    if "hardware" in result and (not isinstance(result.get("hardware"), str) or result["hardware"] != hardware_name):
+        problems.append(f"current receipt hardware is {result.get('hardware')!r}, expected {hardware_name!r}")
+    for side_label, doc, arm_name in (("current run", result, target), ("base receipt", base_doc, base_target)):
+        if _is_mock(doc, arm_name):
+            problems.append(f"{side_label} is a mock receipt")
+        if _is_dev(doc):
+            problems.append(f"{side_label} is a dev receipt")
+    if not same_doc and base_doc.get("dev") is not False:
+        problems.append("base receipt must stamp dev: false")
+    if not same_doc and (stale := _staleness_error(base_doc.get("written"), now, max_age_days)):
+        problems.append(stale)
+    cur_unequal = _sample_unequal(result, None if same_doc else target)
+    if cur_unequal > 0:
+        problems.append(f"current run has unequal={cur_unequal} token-hash mismatches")
+    if not same_doc and (base_unequal := _sample_unequal(base_doc, base_target)) > 0:
+        problems.append(f"base arm {base_target!r} has unequal={base_unequal} token-hash mismatches")
+    problems.extend(_config_parity_errors(result, target, base_doc, base_target, require_all=not same_doc))
+    return problems
+
+
+def _is_dev(doc: dict) -> bool:
+    return bool(doc.get("dev")) or str(doc.get("kit") or "").startswith("dev:")
+
+
+def _is_mock(doc: dict, arm_name: str | None) -> bool:
+    arm = (doc.get("arms") or {}).get(arm_name) if arm_name else None
+    return bool(doc.get("mock")) or (isinstance(arm, dict) and bool(arm.get("mock")))
+
+
+def _staleness_error(written: object, now: datetime.datetime | None, max_age_days: int) -> str | None:
+    if not isinstance(written, str) or not written.strip():
+        return "base receipt missing valid 'written' timestamp"
+    text = written.strip()
+    try:
+        dt = datetime.datetime.fromisoformat(text[:-1] + "+00:00" if text.endswith("Z") else text)
+    except ValueError:
+        return "base receipt missing valid 'written' timestamp"
+    dt = dt.replace(tzinfo=datetime.UTC) if dt.tzinfo is None else dt.astimezone(datetime.UTC)
+    ref_now = now or datetime.datetime.now(datetime.UTC)
+    ref_now = ref_now.replace(tzinfo=datetime.UTC) if ref_now.tzinfo is None else ref_now
+    age_days = (ref_now - dt).total_seconds() / 86400.0
+    if age_days > max_age_days:
+        return f"base receipt is stale ({age_days:.1f} days old, max {max_age_days})"
+    return f"base receipt timestamp {written!r} is in the future" if age_days < -1.0 else None
+
+
+def _sample_unequal(doc: dict, arm: str | None) -> int:
+    return sum(
+        val
+        for s in doc.get("samples") or []
+        if isinstance(s, dict) and (arm is None or s.get("arm") == arm) and (val := _as_pos_int(s.get("unequal")))
+    )
+
+
+def _config_parity_errors(
+    result: dict, target: str, base_doc: dict, base_target: str | None, *, require_all: bool
+) -> list[str]:
+    cur_cfg, base_cfg = _extract_config(result, target), _extract_config(base_doc, base_target)
+    errors: list[str] = []
+    for key in CONFIG_KEYS:
+        cur_val, base_val = cur_cfg[key], base_cfg[key]
+        if cur_val is None and base_val is None:
+            if require_all:
+                errors.append(f"missing config field {key} on current and base receipts")
+        elif cur_val is None or base_val is None:
+            errors.append(f"missing config field {key} (current={cur_val!r}, base={base_val!r})")
+        elif cur_val != base_val:
+            errors.append(f"config mismatch on {key}: current {cur_val!r} vs base {base_val!r}")
+    return errors
+
+
+def _extract_config(doc: dict, arm_name: str | None) -> dict[str, object]:
+    arms = doc.get("arms") if isinstance(doc.get("arms"), dict) else {}
+    arm = arms.get(arm_name) if arm_name and isinstance(arms.get(arm_name), dict) else {}
+    args = arm.get("args") if isinstance(arm.get("args"), list) else []
+    machine = doc.get("machine") if isinstance(doc.get("machine"), dict) else {}
+    tp, pp = (
+        _as_pos_int(arm.get("tp")) or _as_pos_int(machine.get("tp")),
+        _as_pos_int(arm.get("pp")) or _as_pos_int(machine.get("pp")),
+    )
+    gpus = _as_pos_int(machine.get("gpu_count")) or _as_pos_int(arm.get("ranks")) or (tp * pp if tp and pp else None)
     return {
-        "status": "pass" if passed else "fail",
-        "passed": passed,
-        "statistic": "median",
-        "hardware": hardware_name,
-        "target": target,
-        "base_ref": base_ref,
-        "base_receipt": base_label,
-        "base_target": base_target,
-        "bar": bar,
-        "cells": cells,
-        "regressions": regressions,
-        "excluded_outliers": excluded_all,
+        "context": _flag_val(args, "--context") or _nonempty_str(arm.get("context")),
+        "parallel": _flag_val(args, "--parallel") or _nonempty_str(arm.get("parallel")),
+        "prompt_cache_gib": _nonempty_str(arm.get("prompt_cache_gib")) or _flag_val(args, "--prompt-cache-gib"),
+        "tp": tp,
+        "pp": pp,
+        "gpu_count": gpus,
     }
 
 
-def summary(gate: dict) -> str:
-    """One-line human-readable summary of the no_regression gate outcome, including any excluded outliers."""
-    if gate.get("status") == "skipped":
-        return f"no_regression: skipped ({gate.get('reason', 'no base receipt')})"
-    src = f"{gate['base_ref']}:{gate['base_receipt']}" if gate.get("base_ref") else str(gate.get("base_receipt"))
-    bar_pct = f"{gate['bar'] * 100:.1f}%"
-    outliers = gate.get("excluded_outliers") or []
-    outlier_note = ""
-    if outliers:
-        parts = [
-            f"{o['arm']}#{o['sample_index']} {o['cell']}={o['value']:.1f} ({o['deviation'] * 100:+.1f}%)"
-            for o in outliers
-        ]
-        outlier_note = f" | excluded {len(outliers)} outlier(s): " + ", ".join(parts)
-    if gate.get("passed"):
-        deltas = ", ".join(f"{c} {row['change'] * 100:+.1f}%" for c, row in gate.get("cells", {}).items())
-        return f"no_regression: PASS vs {src} ({gate['hardware']}, bar {bar_pct}): {deltas}{outlier_note}"
-    details = "; ".join(gate.get("regressions", []))
-    return f"no_regression: FAIL vs {src} ({gate['hardware']}, bar {bar_pct}): {details}{outlier_note}"
+def _flag_val(args: list, flag: str) -> str | None:
+    return next((_nonempty_str(args[i + 1]) for i, x in enumerate(args[:-1]) if x == flag), None)
+
+
+def _nonempty_str(val: object) -> str | None:
+    return None if val is None or isinstance(val, bool) else (str(val).strip() or None)
+
+
+def _as_pos_int(val: object) -> int | None:
+    return val if isinstance(val, int) and not isinstance(val, bool) and val > 0 else None
+
+
+def _missing_cell(base_stat: dict | None, cur_stat: dict | None, bar: float) -> dict:
+    return {
+        "base": round(base_stat["median"], 3) if base_stat else None,
+        "current": round(cur_stat["median"], 3) if cur_stat else None,
+        "change": None,
+        "base_spread": round(base_stat["spread"], 6) if base_stat else None,
+        "current_spread": round(cur_stat["spread"], 6) if cur_stat else None,
+        "noise_band": round(bar, 6),
+        "base_samples": base_stat["kept"] if base_stat else 0,
+        "current_samples": cur_stat["kept"] if cur_stat else 0,
+        "regressed": True,
+        "missing": cur_stat is None,
+        "excluded_outliers": base_stat["excluded"] if base_stat else [],
+    }
 
 
 def _arm_series(doc: dict, arm: str) -> dict[str, list[tuple[int, str, float]]]:
@@ -238,12 +447,7 @@ def _arm_series(doc: dict, arm: str) -> dict[str, list[tuple[int, str, float]]]:
 
 
 def _summarize_arm(
-    points: list[tuple[int, str, float]] | None,
-    fallback: object,
-    side: str,
-    arm: str,
-    cell: str,
-    bar: float,
+    points: list[tuple[int, str, float]] | None, fallback: object, side: str, arm: str, cell: str, bar: float
 ) -> dict | None:
     """Compute robust median, per-arm relative spread, and explicitly reported excluded outliers for one arm-cell."""
     if not points:
@@ -258,11 +462,7 @@ def _summarize_arm(
 
 
 def _filter_outliers(
-    points: list[tuple[int, str, float]],
-    side: str,
-    arm: str,
-    cell: str,
-    bar: float,
+    points: list[tuple[int, str, float]], side: str, arm: str, cell: str, bar: float
 ) -> tuple[list[tuple[int, str, float]], list[dict]]:
     """Flag single-cell host-interference outliers (>3.5 MAD-sigma AND >bar from arm median); never drop >= half."""
     if len(points) < 3:
@@ -294,17 +494,32 @@ def _filter_outliers(
     return kept, excluded
 
 
-def _skipped(hardware_name: str, target: str, bar: float, reason: str) -> dict:
+def _outcome(
+    status: str,
+    passed: bool,
+    hardware_name: str,
+    target: str,
+    bar: float,
+    reason: str,
+    base_ref: str | None = None,
+    base_receipt: str | None = None,
+    base_target: str | None = None,
+    regressions: list[str] | None = None,
+) -> dict:
+    regs = [] if passed else (list(regressions) if regressions is not None else [reason])
     return {
-        "status": "skipped",
-        "passed": True,
+        "status": status,
+        "passed": passed,
         "statistic": "median",
         "hardware": hardware_name,
         "target": target,
+        "base_ref": base_ref,
+        "base_receipt": base_receipt,
+        "base_target": base_target,
         "bar": bar,
         "reason": reason,
         "cells": {},
-        "regressions": [],
+        "regressions": regs,
         "excluded_outliers": [],
     }
 
@@ -331,49 +546,51 @@ def _load_file(path: Path) -> dict:
 def _require_bench_hw(doc: dict, hardware_name: str, label: str) -> None:
     if doc.get("kind") != "bench":
         raise ManifestError(f"--base-receipt {label}: kind is {doc.get('kind')!r}, expected 'bench'")
-    if doc.get("hardware") and doc.get("hardware") != hardware_name:
+    if not isinstance(hardware_name, str) or not hardware_name.strip():
+        raise ManifestError(f"--base-receipt {label}: target hardware name is empty")
+    if not isinstance(doc.get("hardware"), str) or not doc["hardware"].strip() or doc["hardware"] != hardware_name:
         raise ManifestError(f"--base-receipt {label}: hardware is {doc.get('hardware')!r}, expected {hardware_name!r}")
 
 
+def _git(repo: Path, *args: str) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(["git", "-C", str(repo), *args], capture_output=True, text=True)
+
+
 def _git_root(root: Path) -> Path | None:
-    proc = subprocess.run(["git", "-C", str(root), "rev-parse", "--show-toplevel"], capture_output=True, text=True)
+    proc = _git(root, "rev-parse", "--show-toplevel")
     return Path(proc.stdout.strip()) if proc.returncode == 0 and proc.stdout.strip() else None
 
 
 def _resolve_ref(repo: Path, explicit: str | None) -> str | None:
-    refs = (explicit,) if explicit else BASE_REFS
-    for ref in refs:
-        proc = subprocess.run(["git", "-C", str(repo), "rev-parse", "--verify", "-q", ref], capture_output=True)
-        if proc.returncode == 0:
-            return ref
-    return None
+    return next(
+        (
+            r
+            for r in ((explicit,) if explicit else BASE_REFS)
+            if _git(repo, "rev-parse", "--verify", "-q", r).returncode == 0
+        ),
+        None,
+    )
 
 
 def _list_candidates(repo: Path, ref: str, prefix: str, hardware_name: str) -> list[str]:
-    proc = subprocess.run(
-        ["git", "-C", str(repo), "ls-tree", "-r", "--name-only", ref, "--", prefix],
-        capture_output=True,
-        text=True,
-    )
+    proc = _git(repo, "ls-tree", "-r", "--name-only", ref, "--", prefix)
     if proc.returncode != 0:
         return []
     paths = [line.strip() for line in proc.stdout.splitlines() if line.strip().endswith(".json")]
     hw_dir = f"{prefix}/{hardware_name}/"
-
-    def rank(p: str) -> tuple[int, int, str]:
-        in_hw = 0 if p.startswith(hw_dir) else 1
-        name = Path(p).name
-        is_bench = 0 if name == "bench-receipt.json" else (1 if "bench" in name else 2)
-        return (in_hw, is_bench, p)
-
-    return sorted(paths, key=rank)
+    return sorted(
+        paths,
+        key=lambda p: (
+            0 if p.startswith(hw_dir) else 1,
+            0 if Path(p).name == "bench-receipt.json" else (1 if "bench" in Path(p).name else 2),
+            p,
+        ),
+    )
 
 
 def _git_json(repo: Path, ref: str, rel_path: str) -> dict | None:
-    proc = subprocess.run(["git", "-C", str(repo), "show", f"{ref}:{rel_path}"], capture_output=True, text=True)
-    if proc.returncode != 0:
-        return None
+    proc = _git(repo, "show", f"{ref}:{rel_path}")
     try:
-        return json.loads(proc.stdout)
+        return json.loads(proc.stdout) if proc.returncode == 0 else None
     except ValueError:
         return None

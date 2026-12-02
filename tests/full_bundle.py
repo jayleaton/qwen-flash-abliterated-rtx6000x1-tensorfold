@@ -43,6 +43,7 @@ class Bundle(unittest.TestCase):
                     "fast",
                     str(bundle / "engine"),
                     "--mock",
+                    "--no-base-check",
                     "--cells",
                     "decode.code.x1,cold.1024",
                     "--out",
