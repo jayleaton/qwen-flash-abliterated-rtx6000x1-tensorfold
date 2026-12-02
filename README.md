@@ -26,75 +26,82 @@ Every number in this section comes from a receipt committed in
 
 ### 1x RTX PRO 6000 (`default`, gated)
 
-The shipped `default` (`--context 262144 --parallel 16`, prompt cache on, vision on), five cells on one GPU at 600 W.
-`cold.8192` is the median of five cold 8K prompts a cell; decode is 256 greedy tokens with the MTP draft head on.
+The shipped `default` (`--context 262144 --parallel 16`, prompt cache on, vision on), seven headline cells on one GPU
+at 600 W (`decode.code.x1`, `decode.chat.x1`, `decode.code.x16`, `decode.chat.x16`, `cold.8192`, `cold.32768`,
+`cold.131072`). Each cold cell is the median of five salted cold prompts; decode is 256 greedy tokens with the MTP
+draft head on.
 
 <!-- recipe:results:start -->
 ### Benchmarks
 
-| Machine / SKU | Power | Topology | TP/PP | Target | decode.code.x1 | decode.chat.x1 | decode.code.x16 | decode.chat.x16 | cold.8192 | % of roof | Verdict | Receipt |
-| --- | ---: | --- | --- | --- | ---: | ---: | ---: | ---: | ---: | --- | --- | --- |
-| 1x NVIDIA RTX PRO 6000 Blackwell Server Edition | 600 W | single | TP=1 PP=1 | `default` | 236.4 (+0.0%) | 181.8 (+0.0%) | 1471.7 (+0.0%) | 1308.4 (+0.0%) | 13914.0 (+0.0%) | prefill 40.9% / decode 141.4% | no difference | [bench-receipt.json](qwen-flash-abliterated-rtx6000x1/receipts/rtx6000x1/bench-receipt.json) |
+| Machine / SKU | Power | Topology | TP/PP | Target | decode.code.x1 | decode.chat.x1 | decode.code.x16 | decode.chat.x16 | cold.8192 | cold.32768 | cold.131072 | % of roof | Verdict | Receipt |
+| --- | ---: | --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- | --- | --- |
+| 1x NVIDIA RTX PRO 6000 Blackwell Server Edition | 600 W | single | TP=1 PP=1 | `default` | 231.6 (+0.0%) | 197.7 (+0.0%) | 1359.8 (+0.0%) | 1243.0 (+0.0%) | 13881.2 (+0.0%) | 14419.8 (+0.0%) | 14062.2 (+0.0%) | prefill 41.5% / decode 145.2% | no difference | [bench-receipt.json](qwen-flash-abliterated-rtx6000x1/receipts/rtx6000x1/bench-receipt.json) |
 
 ### Score card
 
 | Machine / SKU | Target | Grounded right | Fabricated | Abstained | Tools | MMLU-200 | Decode x1 (tok/s) | ms/token | Prefill (tok/s) | TTFT (s) | % of roof | SeesaBench strict | Receipt |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- | ---: | --- |
-| 1x NVIDIA RTX PRO 6000 Blackwell Server Edition | `default` | 17/17 | 0/13 | 0/17 | 7/8 | 164/200 | 236.36 | 4.23 | 13914 | 0.589 | prefill 40.9% / decode 141.4% | - | [scorecard-receipt.json](qwen-flash-abliterated-rtx6000x1/receipts/rtx6000x1/scorecard-receipt.json) |
+| 1x NVIDIA RTX PRO 6000 Blackwell Server Edition | `default` | 17/17 | 0/13 | 0/17 | 8/8 | 163/200 | 231.58 | 4.32 | 13881.25 | 0.59 | prefill 41.5% / decode 145.2% | - | [scorecard-receipt.json](qwen-flash-abliterated-rtx6000x1/receipts/rtx6000x1/scorecard-receipt.json) |
 
 ### Gates and soak
 
 | Machine / SKU | Power | Topology | TP/PP | Target | Kind | Verdict | Summary | Receipt |
 | --- | ---: | --- | --- | --- | --- | --- | --- | --- |
-| 1x NVIDIA RTX PRO 6000 Blackwell Server Edition | 600 W | single | TP=1 PP=1 | `default` | gate | PASS | 6/6 passed | [gate-receipt.json](qwen-flash-abliterated-rtx6000x1/receipts/rtx6000x1/gate-receipt.json) |
-| 1x NVIDIA RTX PRO 6000 Blackwell Server Edition | 600 W | single | TP=1 PP=1 | `default` | soak | STABLE | STABLE: 7 probes, 1785 requests; probe hashes constant; failed requests 0 | [soak-receipt.json](qwen-flash-abliterated-rtx6000x1/receipts/rtx6000x1/soak-receipt.json) |
+| 1x NVIDIA RTX PRO 6000 Blackwell Server Edition | 600 W | single | TP=1 PP=1 | `default` | gate | PASS | 9/9 passed | [gate-receipt.json](qwen-flash-abliterated-rtx6000x1/receipts/rtx6000x1/gate-receipt.json) |
+| 1x NVIDIA RTX PRO 6000 Blackwell Server Edition | 600 W | single | TP=1 PP=1 | `default` | soak | STABLE | STABLE: 7 probes, 1663 requests; probe hashes constant; failed requests 0 | [soak-receipt.json](qwen-flash-abliterated-rtx6000x1/receipts/rtx6000x1/soak-receipt.json) |
 <!-- recipe:results:end -->
 
 Decode "% of roof" counts every emitted token as one full read of the active weights. MTP drafting emits several
 tokens a weight pass, so decode can pass 100%.
 
-#### Before / after vs `main` (1x RTX PRO 6000, 600 W, same-session ABBA)
+#### Before / after vs `main` (1x RTX PRO 6000, 600 W, same-session 7-cell ABBA)
 
-| Configuration | Window | decode.code.x1 | decode.chat.x1 | decode.code.x16 | decode.chat.x16 | cold.8192 | cold.32768 |
-| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `main` `default` (`--precision full`, `KEPT=device`) | 16K x 16 | 232.5 | 162.7 | 1,123.9 | 998.3 | 7,892.4 | N/A *(16K window)* |
-| `main` `fast` / `cold32k-moe-fp4` (reference prefill) | 64K x 4 | - | - | - | - | 14,536.0 | 14,388.0 / 14,233.0 |
-| Earlier `moe-fp4` promotion (before decode series) | 16K x 12 | 225.3 | 161.7 | 930.1 | 770.8 | ~14,536 | ~14,388 |
-| **New `default` (`94fd3ded`, `--vision`, prompt cache on)** | **262K x 16** | **239.8** *(+3.1%)* | **182.2** *(+12.0%)* | **1,467.1** *(+30.5%)* | **1,314.0** *(+31.6%)* | **14,590.0** *(+84.9%)* | **14,801.3** *(+2.9% vs `fast`/64K)* |
+| Configuration | Window | decode.code.x1 | decode.chat.x1 | decode.code.x16 | decode.chat.x16 | cold.8192 | cold.32768 | cold.131072 |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `main` `default` (`--precision full`, `KEPT=device`) | 16K x 16 | 234.2 | 163.1 | 1,120.8 | 951.6 | 7,890.0 | 8,577.9† | 8,170.6† |
+| Earlier `moe-fp4` promotion (before decode series) | 16K x 12 | 225.3 | 161.7 | 930.1 | 770.8 | ~14,536 | ~14,388 | - |
+| **New `default` (`cf2e9ef4`, `--vision`, prompt cache on)** | **262K x 16** | **234.7** *(+0.2%)* | **197.4** *(+21.1%)* | **1,338.2** *(+19.4%)* | **1,231.7** *(+29.4%)* | **14,457.4** *(+83.2%)* | **14,522.0** *(+69.3%)* | **14,099.1** *(+72.6%)* |
 
-`main`'s `default` serves a 16K window and cannot run `cold.32768`; the 32K delta compares against `main`'s 64K `fast`
-config (`14,388.0`, +2.9%) and `cold32k-moe-fp4` (`14,233.0`, +4.0%). In the official 6-cell `recipe bench` receipt
-above (`no_regression: PASS` against `main` at the 3% bar), `default` scores `code.x1 236.4` (+1.7%), `chat.x1 181.8`
-(+11.8%), `code.x16 1,471.7` (+30.9%), `chat.x16 1,308.4` (+31.1%), and `cold.8192 13,914.0` (+76.3%).
+*† `main`'s shipped `default` serves a 16K window and cannot run 32K or 128K; `main`'s 32K and 128K rows come from
+same-session `--context 139264 --parallel 1` (`KEPT=device`) on the `main` binary.* On `decode.code.x1`, per-round
+GPU latency dropped **-20.3%** (`18.60 -> 14.82 ms`). In the official 7-cell `recipe bench` receipt above
+(`no_regression: PASS` against `main` at the 3% bar, 6/6 arms `unequal=0`), `default` scores `code.x1 231.6`,
+`chat.x1 197.7` (+21.3%), `code.x16 1,359.8` (+21.5%), `chat.x16 1,243.0` (+30.7%), `cold.8192 13,881.2` (+76.1%),
+`cold.32768 14,419.8` (+68.1%), and `cold.131072 14,062.2` (+72.1%).
 
 #### Attribution (1x RTX PRO 6000, 600 W)
 
-| Step | code.x1 | chat.x1 | code.x16 | chat.x16 | cold.8192 | cold.32768 | Key change |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |
-| `main` `default` (16K x 16, `--precision full`) | 232.5 | 162.7 | 1,123.9 | 998.3 | 7,892 | N/A | Baseline (`code_gap50 18.64 ms`, `tpc 4.20`) |
-| + `moe-fp4` prefill stack (`--precision checkpoint`, 16K x 12) | 225.3 | 161.7 | 930.1 | 770.8 | ~14,536 | ~14,388 | Prefill +84%, but x16 decode regressed -17% to -23% |
-| + `patches/dynkv-x16` + `patches/attn-lanes-paged` (262K x 16, `--vision`) | 215.8 | 164.3 | 1,334.5 | 1,193.7 | 14,326 | 14,541 | Shared KV pool (1,442 pages), lazy vision (-0.68 GiB), `shared::cta` TMA (+4.03 GiB VRAM), paged `ATTN_LANES` (+43% to +55% x16) |
-| + 4 existing decode switches (`QMMF_HALF_BN`, `WINDOW_GRAPH_PARITY`, `GRAPH_TAIL`, `GATHER_EARLY`) | 218.7 | 166.9 | 1,356.2 | 1,233.9 | 14,326 | 14,541 | Half-tile qmmf + graph tail & early gather (+1.3% to +3.4%) |
-| + `patches/decode-fast` kernels (fused router plan in `ck`, 64-reg `TJ=2` `ck` down, direct-MMA `route_logits_spread`, overlapped `hcn_down_act`) | 227.9 | 172.8 | 1,375.0 | 1,236.7 | 14,388 | 14,446 | `code_gap50 18.34 -> 17.15 ms` (+4.2% code.x1, +3.5% chat.x1) |
-| + `TF_FLASHNEXT_TABLE_WARM=1` | 229.7 | 173.2 | 1,403.8 | 1,256.4 | 14,337 | 14,459 | Warmed embedding/table paths (+2.1% code.x16, +1.6% chat.x16) |
-| + SM12x PDL (`patches/decode-fast`, final quiet ABBA) | **239.8** | **182.2** | **1,467.1** | **1,314.0** | **14,590** | **14,801** | `code_gap50 17.04 -> 16.30 ms` (+4.4% to +5.2% across all 4 decode cells; beats `main` on every cell) |
+| Step | code.x1 | chat.x1 | code.x16 | chat.x16 | cold.8192 | cold.32768 | cold.131072 | Key change |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| `main` `default` (16K x 16, `--precision full`) | 234.2 | 163.1 | 1,120.8 | 951.6 | 7,890 | 8,578† | 8,171† | Baseline (`code_gap50 18.60 ms`, `tpc 4.20`, `tools 8/8`) |
+| + `moe-fp4` prefill stack (`--precision checkpoint`, 16K x 12) | 225.3 | 161.7 | 930.1 | 770.8 | ~14,536 | ~14,388 | - | Prefill +84%, x16 decode regressed -17% to -23%, `GDN_WY` v3.1 dropped `tools` to 7/8 |
+| + `patches/dynkv-x16` + `patches/attn-lanes-paged` (262K x 16, `--vision`) | 215.8 | 164.3 | 1,334.5 | 1,193.7 | 14,326 | 14,541 | - | Shared KV pool (1,430 pages), lazy vision (-0.68 GiB), `shared::cta` TMA (+4.03 GiB VRAM), paged `ATTN_LANES` (+43% to +55% x16) |
+| + 4 decode switches (`QMMF_HALF_BN`, `WINDOW_GRAPH_PARITY`, `GRAPH_TAIL`, `GATHER_EARLY`) + `TABLE_WARM` | 218.7 | 166.9 | 1,356.2 | 1,233.9 | 14,337 | 14,459 | - | Half-tile qmmf, graph tail, early gather, PLE table read-ahead |
+| + `patches/gdn-wy-v34` (exact FP32 front, 16-bit BF16x2 `pl3`, 3 `__syncwarp` fixes) | 223.1 | 189.1 | 1,306.4 | 1,203.2 | 14,457 | 14,522 | 14,099 | Restores **`tools 8/8 PASS`** and 0 racecheck hazards (`code_gap50 15.73 ms`, `tpc 3.51`) |
+| + `patches/decode-fast` (`ck4` `TJ=2`/`UR=4`, `fp8 sk4`, MTP `HeadKey` graph + async pinned D2H, stack mmap gather, pre-route `shared + quant4` overlap, intra-block `SK=8` `o_proj`, race-free SM12x PDL) | **234.7** | **197.4** | **1,338.2** | **1,231.7** | **14,457** | **14,522** | **14,099** | `code_gap50 15.73 -> 14.82 ms` (-0.91 ms/round, 100% bit-exact with `v3.4`); beats `main` on all 7/7 cells with **9/9 gate PASS** |
 
-#### Comparison vs vLLM 0.34.0 (1x RTX PRO 6000, 600 W, same weights)
+#### Comparison vs vLLM 0.34.0 & hardware roofline (1x RTX PRO 6000, 600 W, same weights)
 
 Measured on the same host and weights (`--engram-config '{"disk_offload": true}'`, `--gpu-memory-utilization 0.92`,
-FlashInfer + CUTLASS NVFP4 MoE autotuned cache active; cold prompts with `--no-enable-prefix-caching`):
+FlashInfer + CUTLASS NVFP4 MoE autotuned cache active; cold prompts with `--no-enable-prefix-caching`). Prefill
+roof uses measured `roofbench` ceilings (BF16 466 / FP8 932 / FP4 1,863 TFLOPS, DRAM 1,538 GB/s); decode roof uses
+`bytes / 1,538 GB/s` (MTP 1+3 verify round ceiling `333.3 tok/s` x1, `1,591.5 tok/s` x16; single-token ceiling
+`149.9` x1, `904.8` x16):
 
-| Configuration | Boots at 262K x 16? | decode.code.x1 | decode.chat.x1 | decode.code.x16 | decode.chat.x16 | cold.8192 | cold.32768 |
-| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| **TensorFold `default`** (262K x 16, `--vision`, MTP) | **Yes** (10.58 GiB KV, 3.3+ GiB free) | **239.8** | **182.2** | **1,467.1** | **1,314.0** | **14,590.0** | **14,801.3** |
-| vLLM 0.34.0 (262K x 16, vision on, MTP k=2) | **OOM** (needs 7.24 GiB KV, 6.37 GiB avail; max 227K) | - | - | - | - | - | - |
-| vLLM 0.34.0 (262K x 16, `--language-model-only`, MTP k=2) | **OOM** (needs 7.24 GiB KV, 5.77 GiB avail; max 205K) | - | - | - | - | - | - |
-| vLLM 0.34.0 (64K x 16, `--language-model-only`, MTP k=2) | N/A (64K) | 154.4 | 132.4 | 753.4 | 624.1 | 11,104.1 | 11,305.8 |
-| vLLM 0.34.0 (64K x 4, `--language-model-only`, no MTP) | N/A (64K) | 90.4 | 90.2 | N/A (x4) | N/A (x4) | 11,831.2 | 11,886.7 |
-| **TensorFold vs vLLM (64K x 16 MTP k=2)** | **Only TF fits 262K x 16** | **+55.3%** | **+37.6%** | **+94.7%** | **+110.5%** | **+31.4%** | **+30.9%** |
+| Cell | vLLM 0.34.0 (best TP=1) | **TensorFold `default`** (262K x 16, `--vision`) | Hardware Roof (measured) | **% of roof** | **x vLLM** |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `decode.code.x1` | 154.4 *(64K x 16 MTP k=2)* | **234.7** *(bench 231.6)* | 333.3 MTP *(149.9 1-tok)* | **70.4%** *(156.6% 1-tok)* | **1.52x** |
+| `decode.chat.x1` | 132.4 *(64K x 16 MTP k=2)* | **197.4** *(bench 197.7)* | 333.3 MTP *(149.9 1-tok)* | **59.2%** *(131.7% 1-tok)* | **1.49x** |
+| `decode.code.x16` | 753.4 *(64K x 16 MTP k=2)* | **1,338.2** *(bench 1,359.8)* | 1,591.5 MTP *(904.8 1-tok)* | **84.1%** *(147.9% 1-tok)* | **1.78x** |
+| `decode.chat.x16` | 624.1 *(64K x 16 MTP k=2)* | **1,231.7** *(bench 1,243.0)* | 1,591.5 MTP *(904.8 1-tok)* | **77.4%** *(136.1% 1-tok)* | **1.97x** |
+| `cold.8192` | 12,356.4 *(139K x 2 LM-only)* | **14,457.4** *(bench 13,881.2)* | 37,408 | **38.6%** | **1.17x** |
+| `cold.32768` | 11,873.3 *(139K x 2 LM-only)* | **14,522.0** *(bench 14,419.8)* | 37,127 | **39.1%** | **1.22x** |
+| `cold.131072` | 11,827.0 *(139K x 2 LM-only)* | **14,099.1** *(bench 14,062.2)* | 36,645 | **38.5%** | **1.19x** |
 
-Against `main`'s earlier vLLM 0.34.0 prefill rows at 64K x 4 (`13,078` at 8K and `12,818` at 32K), TensorFold `default`
-is **+11.6%** at 8K and **+15.5%** at 32K while serving 4x the context window (262K x 16) with vision enabled.
+vLLM 0.34.0 OOMs at `262K x 16` (both with vision on: max 227K, and with `--language-model-only`: max 205K).
+TensorFold `default` boots `262K x 16` with `--vision` on a single 96 GB card (10.50 GiB shared KV pool, 3.9+ GiB
+headroom) and clears vLLM 0.34.0 by **1.17x–1.22x** on cold prefill (8K–128K) and **1.49x–1.97x** on decode.
 
 ### 1x DGX Spark (GB10, `beta`)
 
@@ -104,30 +111,27 @@ pre-promotion profiles are in the [recipe README](qwen-flash-abliterated-rtx6000
 
 ### Quality, score card and hash attribution
 
-#### Shared quality gates (`recipe scorecard`: `main` `default` vs new `default`)
+#### Shared quality gates (`recipe gate` + `recipe scorecard`: `main` `default` vs new `default`)
 
 | Configuration | Grounded (`office-grounded`) | Tools (`office-tools`) | MMLU-200 (`testkit:mmlu200`) | Code / chat token hashes |
 | --- | ---: | ---: | ---: | --- |
 | `main` `default` (16K x 16, `--precision full`) | **17/17** right, 0/13 fabricated | **8/8 PASS** | **170/200** (85.0%) | `80a5e186a17c` / `9b016afeff58` |
-| Pre-decode `moe-fp4` stack (16K x 12, `--precision checkpoint`) | **17/17** right, 0/13 fabricated | 7/8 FAIL (`fx-convert`) | 164/200 (82.0%) | `8718a0f54758` / `71ca0ada79b2` |
-| **New `default`** (262K x 16, `--precision checkpoint`, `--vision`) | **17/17** right, 0/13 fabricated | 7/8 FAIL (`fx-convert`) | 164/200 (82.0%, McNemar p = 0.18 vs `main`) | `8718a0f54758` / `71ca0ada79b2` *(18/18 equal)* |
+| Earlier `moe-fp4` stack (`GDN_WY` v3.1, `--precision checkpoint`) | **17/17** right, 0/13 fabricated | 7/8 FAIL (`fx-convert`) | 164/200 (82.0%) | `8718a0f54758` / `71ca0ada79b2` |
+| **New `default`** (`cf2e9ef4`, 262K x 16, `--precision checkpoint`, `--vision`, **`GDN_WY` v3.4**) | **17/17** right, 0/13 fabricated | **8/8 PASS** | **163/200** (81.5%, bar 0.70) | `34219001188d` / `1c57315dbcfa` *(18/18 equal)* |
 | *Bisection: new `default` without `TF_FLASHNEXT_GDN_WY`* | **17/17** right, 0/13 fabricated | **8/8 PASS** | 167/200 (83.5%) | `e1a69883ea03` / `1d2e3453781a` |
-| *Bisection: new binary + `--precision full` + `MOE_RT4`* | **17/17** right, 0/13 fabricated | 7/8 FAIL (`fx-convert`) | 169/200 (84.5%) | `395e61e85476` / `b503ba66daa9` |
+| *Bisection: `--precision full` + `MOE_RT4` (`GDN_WY` v3.1)* | **17/17** right, 0/13 fabricated | 7/8 FAIL (`fx-convert`) | 169/200 (84.5%) | `395e61e85476` / `b503ba66daa9` |
 
 - **Why token hashes changed vs `main`:** `main`'s `default` runs `--precision full` (W4A16) with no prefill levers.
-  Promoting `--precision checkpoint` (W4A4) and the prefill stack (with `patches/parity` running bounded prefill levers
-  on short prompts too) moved `code` `80a5e186a17c -> 8718a0f54758` and `chat` `9b016afeff58 -> 71ca0ada79b2`. The new
-  `dynkv-x16` (262K x 16 paged KV + `shared::cta`), `attn-lanes-paged`, `decode-fast`, and SM12x PDL patches changed
-  **zero** tokens relative to the promoted prefill stack (**18/18** recorded hashes and the 262K long-context hash
-  `2c22ce245c02` are bit-exact unchanged).
-- **Quality delta attribution:** Relative to the promoted prefill stack, the new patches introduce **zero** quality
-  change (`17/17` grounded, `7/8` tools, `164/200` MMLU-200 are identical). Relative to `main`'s `default`, grounded is
-  tied (`17/17`, `0/13` fabricated), MMLU-200 (`164/200` vs `170/200`: 160 both right, 10 `main`-only, 4 new-only,
-  exact two-sided McNemar `p = 0.1796`) is not significant at `p < 0.05` and passes the 0.70 bar (5/6 questions come
-  from `--precision checkpoint` W4A4), and the single `tools` failure (`fx-convert`: re-calling `get_fx_rate` on step 1
-  instead of answering `10515`) isolates cleanly to `TF_FLASHNEXT_GDN_WY` (BF16 Tensor-Core WY; dropping `GDN_WY`
-  restores `8/8` tools and `167/200` MMLU, at a cost of -12.3% cold 8K to `12,793`, -14.3% cold 32K to `12,686`, and
-  `code.x1` dropping to `223.5`).
+  Promoting `--precision checkpoint` (W4A4) and the prefill stack with `patches/gdn-wy-v34` (exact FP32 normalized
+  `q/k` front + 16-bit BF16x2 `pl3`, fixing the BF16 WY precision loss that broke `fx-convert`) moved `code`
+  `80a5e186a17c -> 34219001188d` and `chat` `9b016afeff58 -> 1c57315dbcfa`. All decode and capacity patches
+  (`dynkv-x16`, `attn-lanes-paged`, `decode-fast`: `intra8 SK=8`, pre-route `shared + quant4` overlap, `fp8 sk4`,
+  MTP `HeadKey` graph, stack mmap gather, race-free SM12x PDL) change **zero** tokens (**18/18** recorded hashes and
+  the 262K long-context hash `2c22ce245c02` are bit-exact unchanged).
+- **Quality verdict (9/9 official `recipe gate` PASS):** `grounded` ties `main` (**17/17** right, **0/13** fabricated),
+  `tools` ties `main` (**8/8 PASS**, `fx-convert` restored by `GDN_WY` v3.4), and `MMLU-200` (`163/200` = 81.5% vs
+  `main` `170/200` = 85.0%) passes the 0.70 bar with the ~3.5 pp delta attributable primarily to `--precision checkpoint`
+  (NVFP4 activation quantization) rather than any decode or capacity patch.
 
 #### Abliteration vs NVIDIA NVFP4
 
@@ -156,7 +160,7 @@ but MMLU is borderline: treat it as a small likely loss, not a proven tie.
   (lazy vision scratch frees 0.68 GiB at rest, and CTA-scoped TMA bulk loads recover 4.03 GiB of SM120 context VRAM).
   On a DGX Spark the earlier 64K x 4 receipts load `model 76.93 GiB` (77.1 GiB at ready of 128 GB unified memory).
 - **Exactness:** Baseline reproduces NVIDIA's pack hashes and matches across RTX PRO 6000 and DGX Spark, with a
-  30-minute `default` soak STABLE on a 6000 (1,785 requests, 0 failed, probe hashes constant, 5.46 GiB minimum free VRAM;
+  30-minute `default` soak STABLE on a 6000 (1,663 requests, 0 failed, 6.56 GiB min free VRAM, probe hashes constant;
   [receipt](qwen-flash-abliterated-rtx6000x1/receipts/rtx6000x1/soak-receipt.json)). On `main`, `patches/parity`
   matches resumed chats to fresh prompts **42/42** on both machines.
 

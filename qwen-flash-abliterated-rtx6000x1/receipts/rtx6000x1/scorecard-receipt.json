@@ -2,7 +2,7 @@
  "schema": 1,
  "kind": "scorecard",
  "testkit": "0.5.13",
- "kit": "85b4a5d8b133e0181e062ddbb2d1d51a06cad316",
+ "kit": "93fee2e9e7922abd3c137c559df8f675c24d24d5",
  "dev": false,
  "recipe": "qwen-flash-abliterated-rtx6000x1",
  "hardware": "rtx6000x1",
@@ -19,11 +19,11 @@
  "engine": {
   "name": "cuda",
   "rev": "1a3a10d9194c58decd228ce3084f1ccae885a26a",
-  "tree": "94fd3ded945a97bbd8aaa53429e8ae8e55b5b09b",
-  "series": 51
+  "tree": "cf2e9ef49789c834fb280735d159c842f6b25051",
+  "series": 52
  },
  "target": "default",
- "written": "2026-12-01T22:01:36Z",
+ "written": "2026-12-02T17:12:00Z",
  "mock": false,
  "quality": {
   "grounded": {
@@ -36,49 +36,59 @@
    "unanswerable": 13
   },
   "tools": {
-   "passed": 7,
+   "passed": 8,
    "skipped": false,
    "chains": 8
   },
   "mmlu": {
    "passed": true,
    "skipped": false,
-   "right": 164,
+   "right": 163,
    "total": 200
   }
  },
  "speed": {
-  "bench": "2026-12-01T20:49:13Z",
+  "bench": "2026-12-02T16:42:00Z",
   "cells": {
    "decode.code.x1": {
-    "tok_s": 236.36,
-    "ms_per_token": 4.23
+    "tok_s": 231.58,
+    "ms_per_token": 4.32
    },
    "decode.chat.x1": {
-    "tok_s": 181.81,
-    "ms_per_token": 5.5
+    "tok_s": 197.72,
+    "ms_per_token": 5.06
    },
    "decode.code.x16": {
-    "tok_s": 1471.65
+    "tok_s": 1359.85
    },
    "decode.chat.x16": {
-    "tok_s": 1308.38
+    "tok_s": 1242.95
    },
    "cold.8192": {
-    "tok_s": 13914,
-    "ttft_s": 0.589
+    "tok_s": 13881.25,
+    "ttft_s": 0.59
+   },
+   "cold.32768": {
+    "tok_s": 14419.75,
+    "ttft_s": 2.272
+   },
+   "cold.131072": {
+    "tok_s": 14062.25,
+    "ttft_s": 9.321
    }
   },
   "roofline": {
    "prefill_cells": {
-    "cold.8192": 40.9
+    "cold.8192": 40.8,
+    "cold.32768": 42.3,
+    "cold.131072": 41.3
    },
-   "prefill_pct_of_roof": 40.9,
+   "prefill_pct_of_roof": 41.5,
    "decode_x1_cells": {
-    "decode.code.x1": 159.9,
-    "decode.chat.x1": 123.0
+    "decode.code.x1": 156.7,
+    "decode.chat.x1": 133.8
    },
-   "decode_x1_pct_of_roof": 141.4
+   "decode_x1_pct_of_roof": 145.2
   }
  }
 }

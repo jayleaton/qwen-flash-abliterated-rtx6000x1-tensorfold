@@ -2,7 +2,7 @@
  "schema": 1,
  "kind": "gate",
  "testkit": "0.5.13",
- "kit": "09478e5b53903a5a8cdac75cbdf52007b212c936",
+ "kit": "93fee2e9e7922abd3c137c559df8f675c24d24d5",
  "dev": false,
  "recipe": "qwen-flash-abliterated-rtx6000x1",
  "hardware": "rtx6000x1",
@@ -19,11 +19,11 @@
  "engine": {
   "name": "cuda",
   "rev": "1a3a10d9194c58decd228ce3084f1ccae885a26a",
-  "tree": "94fd3ded945a97bbd8aaa53429e8ae8e55b5b09b",
-  "series": 51
+  "tree": "cf2e9ef49789c834fb280735d159c842f6b25051",
+  "series": 52
  },
  "target": "default",
- "written": "2026-12-01T20:16:46Z",
+ "written": "2026-12-02T15:47:33Z",
  "mock": false,
  "results": [
   {
@@ -31,7 +31,7 @@
    "passed": true,
    "line": "5 passed of drafted, repeat, concurrent, refusals, cancel; 5/5 plants red; resumed, evict not run (no fresh URL)",
    "skipped": false,
-   "seconds": 108.36405076400843,
+   "seconds": 109.20309167800588,
    "metrics": {}
   },
   {
@@ -39,15 +39,15 @@
    "passed": true,
    "line": "18/18 equal; red with every seed moved",
    "skipped": false,
-   "seconds": 45.16906731802737,
+   "seconds": 47.95084148799651,
    "metrics": {}
   },
   {
    "gate": "cache_parity",
    "passed": true,
-   "line": "resumed == fresh (7f610471d1fe, cached 256 tokens)",
+   "line": "resumed == fresh (06b157c82587, cached 256 tokens)",
    "skipped": false,
-   "seconds": 0.772694905026583,
+   "seconds": 0.6862350989831612,
    "metrics": {}
   },
   {
@@ -55,7 +55,7 @@
    "passed": true,
    "line": "262144 (2c22ce245c02)",
    "skipped": false,
-   "seconds": 39.9093435590039,
+   "seconds": 40.90564993899898,
    "metrics": {}
   },
   {
@@ -63,7 +63,7 @@
    "passed": true,
    "line": "16 copies of fibonacci-raw (up to 16 open at once); one output a mode",
    "skipped": false,
-   "seconds": 3.1569144340173807,
+   "seconds": 3.222530174010899,
    "metrics": {}
   },
   {
@@ -71,32 +71,44 @@
    "passed": true,
    "line": "3/3 probes",
    "skipped": false,
-   "seconds": 0.25853066600393504,
+   "seconds": 0.2582678539911285,
    "metrics": {}
   },
   {
    "gate": "mmlu",
    "passed": true,
-   "line": "needs --mmlu",
-   "skipped": true,
-   "seconds": 0.0,
-   "metrics": {}
+   "line": "163/200 right (0.815, bar 0.7)",
+   "skipped": false,
+   "seconds": 23.711959942011163,
+   "metrics": {
+    "right": 163,
+    "total": 200
+   }
   },
   {
    "gate": "grounded",
    "passed": true,
-   "line": "needs --grounded",
-   "skipped": true,
-   "seconds": 0.0,
-   "metrics": {}
+   "line": "answered 17/17 right, fabricated 0/13, abstained 0/17 (bar 0.8, max fabricated 0)",
+   "skipped": false,
+   "seconds": 3.7084571509913076,
+   "metrics": {
+    "right": 17,
+    "fabricated": 0,
+    "abstained": 0,
+    "answerable": 17,
+    "unanswerable": 13
+   }
   },
   {
    "gate": "tools",
    "passed": true,
-   "line": "needs --tool-chains",
-   "skipped": true,
-   "seconds": 0.0,
-   "metrics": {}
+   "line": "8/8 chains",
+   "skipped": false,
+   "seconds": 6.3580622209992725,
+   "metrics": {
+    "passed": 8,
+    "chains": 8
+   }
   }
  ]
 }

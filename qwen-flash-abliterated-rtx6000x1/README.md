@@ -49,13 +49,13 @@ lets a served profile set only product rows, so each carries its evidence in its
 | `TF_FLASHNEXT_ROUTE_FUSED` | the NVFP4 plan path never ran on a GPU | no |
 | `TF_FLASHNEXT_READOUT_DECODE` | small decode gain elsewhere | no |
 | `TF_FLASHNEXT_HC_SLOT16` | **measured** (`patches/hc-slot16`): cold 8K +4.6%, 32K +4.1% on one GB10; +1.8%, +1.7% on one 6000 ([below](#the-prefill-levers)) | on a GB10 and a 6000 |
-| `TF_FLASHNEXT_GDN_WY` | **measured** (`patches/gdn-wy`): cold 8K +3.3%, 32K +2.5% on one GB10; on one 6000 the v2, v3 and v3.1 forms +11.0%, +3.2% and +3.1% more at 8K ([below](#gdn-v2-on-wide-parts)) | on a GB10 and a 6000 |
+| `TF_FLASHNEXT_GDN_WY` | **measured** (`patches/gdn-wy`, `patches/gdn-wy-v34`): cold 8K +3.3%, 32K +2.5% on one GB10; on one 6000 the v2, v3, v3.1 and v3.4 forms deliver 14,457 tok/s at 8K with exact FP32 normalized `q/k` front and 16-bit BF16x2 `pl3` (`tools 8/8`) ([below](#gdn-v2-on-wide-parts)) | on a GB10 and a 6000 |
 | `TF_FLASHNEXT_QSA_TC` | **measured** (`patches/qsa-tc`): cold 8K +1.4%, 32K +2.0% on one GB10; +0.5%, +1.6% on one 6000 ([below](#the-prefill-levers)) | on a GB10 and a 6000 |
 | `TF_FLASHNEXT_DENSE_TMA` | **measured** (`patches/dense-tma`): cold 8K +4.0%, 32K +2.5% on one GB10 ([below](#the-prefill-levers)) | on a GB10 |
 | `TF_FLASHNEXT_ATTN_SPLITKV` | **measured** (`patches/attn-splitkv`): cold 8K +5.0%, 32K +5.8% on one GB10 ([below](#the-prefill-levers)) | on a GB10 |
 | `TF_FLASHNEXT_MOE_FP4` | **measured** (`patches/moe-fp4`, under `--precision checkpoint`): cold 8K +12.6%, 32K +12.1% on one GB10 ([below](#the-fp4-routed-moe)) | on a GB10 |
 | `TF_FLASHNEXT_KV_PAGES=256`, `_KV_PAGES_ALL=1` | **measured** on one GB10 and one 6000 (`patches/dynkv-x16`, `patches/attn-lanes-paged`): same tokens as fixed windows, 262K x 16 on 1,430 pages (10.50 GiB), lazy vision scratch, stable per-lane graph gen, CTA-scoped TMA loads (+4.03 GiB VRAM recovered) ([CAPACITY](docs/CAPACITY.md#one-shared-kv-pool-agent)) | on a GB10 and a 6000 |
-| `TF_QMMF_HALF_BN`, `TF_FLASHNEXT_WINDOW_GRAPH_PARITY`, `TF_FLASHNEXT_GRAPH_TAIL`, `TF_FLASHNEXT_GATHER_EARLY`, `TF_FLASHNEXT_TABLE_WARM` | **measured** on one 6000 with `patches/decode-fast` (fused router, TJ=2 ck down, SM12x PDL): 100% bit-exact (18/18 hashes unchanged), code x1 +3.1%, chat x1 +12.0%, code x16 +30.5%, chat x16 +31.6%, cold 8K +84.9% vs `main` | on a 6000 |
+| `TF_QMMF_HALF_BN`, `TF_FLASHNEXT_WINDOW_GRAPH_PARITY`, `TF_FLASHNEXT_GRAPH_TAIL`, `TF_FLASHNEXT_GATHER_EARLY`, `TF_FLASHNEXT_TABLE_WARM` | **measured** on one 6000 with `patches/decode-fast` (`intra8 SK=8` for `m <= 8`, pre-route `shared + quant4` side-stream overlap, `fp8 sk4`, MTP `HeadKey` graph, stack mmap gather, race-free SM12x PDL): 100% bit-exact (18/18 hashes unchanged), code x1 +0.2% (gap50 -20.3%), chat x1 +21.1%, code x16 +19.4%, chat x16 +29.4%, cold 8K +83.2%, cold 32K +69.3%, cold 128K +72.6% vs `main` | on a 6000 |
 | `TF_FLASHNEXT_KEPT=host` | frees VRAM for KV, restores cross PCIe; tokens should not depend on it | no |
 
 Two pin caveats for every hash check: upstream now defaults `TF_FLASHNEXT_READOUT_FUSED` on for prompt

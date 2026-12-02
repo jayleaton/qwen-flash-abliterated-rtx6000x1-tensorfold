@@ -103,8 +103,10 @@ class Profiles_(unittest.TestCase):
         table = hashes.load(ROOT / "gates" / "hashes.json")
         self.assertEqual(set(table["expected"]), {"*"})
         self.assertEqual(set(hashes.expected(table, "default")), set(table["prompts"]))
-        self.assertEqual(set(table["cold"]), {"8192"})
-        self.assertRegex(table["cold"]["8192"]["hash"], r"^4fbb686c[0-9a-f]{56}$")
+        self.assertEqual(set(table["cold"]), {"8192", "32768", "131072"})
+        self.assertRegex(table["cold"]["8192"]["hash"], r"^2749236f[0-9a-f]{56}$")
+        self.assertRegex(table["cold"]["32768"]["hash"], r"^4d1f74a6[0-9a-f]{56}$")
+        self.assertRegex(table["cold"]["131072"]["hash"], r"^73cdf658[0-9a-f]{56}$")
 
     def test_every_switch_row_and_profile_passes_the_rules(self):
         recipe, today = manifest.load(ROOT), datetime.date(2026, 11, 27)
