@@ -1,4 +1,4 @@
-From 9ab31546812e65ff80581ce083e31f1859fd83d1 Mon Sep 17 00:00:00 2001
+From 0f87b25ed3dc1e39d884569e95565d9129a1a298 Mon Sep 17 00:00:00 2001
 From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
 Date: Wed, 2 Dec 2026 08:01:43 +0000
 Subject: [PATCH] flashnext: GDN_WY v3.4 exact FP32 front, 16-bit BF16x2 pl3,

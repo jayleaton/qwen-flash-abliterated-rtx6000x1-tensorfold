@@ -70,18 +70,19 @@ schema = 2
 # patches/attn-lanes-paged adds paged variants of TF_FLASHNEXT_ATTN_LANES batched decode attention so x16 concurrent
 # decode runs on paged KV pools with identical bits.
 # patches/decode-fast reuses TF_FLASHNEXT_ROUTE_FUSED plans in checkpoint NVFP4 decode experts with TJ=2 down and
-# UR=4 few-row kernels plus unified zero-SMEM loads, upgrades tf_route_logits_spread to an 8-warp split-K direct MMA
-# kernel with matching 8-chunk reduction across all router forms and 1-warp-per-row topk_plan, adds 4-warp split-K
-# FP8 decode experts, captures MTP draft row-best + async pinned D2H in HeadKey graphs with stack-allocated mmap
-# n-gram gather, overlaps weight prefetch in fn_hcn_down_act, and enables race-free SM12x Programmatic Dependent
-# Launch (PDL) across Flash Next decode lanes.
+# UR=4 few-row kernels plus unified zero-SMEM loads, replaces tf_route_logits_spread with a bit-exact zero-SMEM
+# direct MMA kernel and 1-warp-per-row topk_plan, adds a bit-exact intra-block 8-warp SK=8 BF16 decode matmul for
+# m <= 8, forks ck.quant4 and shared expert onto the side stream before routing, adds 4-warp split-K FP8 decode
+# experts, captures MTP draft row-best + async pinned D2H in HeadKey graphs with stack-allocated mmap n-gram gather,
+# overlaps weight prefetch in fn_hcn_down_act, and enables race-free SM12x Programmatic Dependent Launch (PDL)
+# across Flash Next decode lanes (100% bit-exact).
 # patches/gdn-wy-v34 upgrades wide-part GDN_WY to exact FP32 normalized q/k in fn_gdn_wy_front, 16-bit BF16x2
 # (hi+lo split, 3x bf16 MMA, 0 spills across sm_80..sm_121a) in fn_gdn_wy_pl3 feeding the compact v3.1 rec3 workspace,
 # and fixes three missing __syncwarp barriers in both loc.cuh and fused.cuh (0 racecheck hazards), restoring tools 8/8.
 [engine.cuda]
 repo = "https://github.com/ashhart/TensorFold.git"
 rev = "1a3a10d9194c58decd228ce3084f1ccae885a26a"  # upstream main, 2026-11-26
-tree = "adb48c2c9ab64de57d9835e4bd09f3c8fec78e18"
+tree = "cf2e9ef49789c834fb280735d159c842f6b25051"
 series = ["patches/loader", "patches/tp1:0011", "patches/re-pin", "patches/disk", "patches/dynkv", "patches/precision", "patches/moe-rt4", "patches/hc-slot16", "patches/gdn-wy", "patches/moe-fp4", "patches/qsa-tc", "patches/dense-tma", "patches/attn-splitkv", "patches/gdn-v2", "patches/gdn-v3", "patches/parity", "patches/gdn-v31", "patches/hc-slot16-det", "patches/solo-pages", "patches/ple-stall", "patches/dynkv-x16", "patches/attn-lanes-paged", "patches/decode-fast", "patches/gdn-wy-v34"]
 
 # vars are defaults that the environment overrides (NVCC=... GPU=... recipe prepare).

@@ -1,52 +1,59 @@
-From db2cda91b53abba2344b6adfae94853fc8732a62 Mon Sep 17 00:00:00 2001
+From 6251f99641b592cb95cbda7fc1025b64e8169061 Mon Sep 17 00:00:00 2001
 From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
 Date: Tue, 1 Dec 2026 18:46:14 +0000
-Subject: [PATCH] flashnext: faster bit-exact SM12x decode (8-warp split-K
- router, fp8 sk4, MTP graph, PDL)
+Subject: [PATCH] flashnext: faster bit-exact SM12x decode (intra8 SK=8,
+ pre-route overlap, fp8 sk4, MTP graph, PDL)
 
 - Reuse TF_FLASHNEXT_ROUTE_FUSED plans inside checkpoint NVFP4 decode experts,
   lower tf_ck4_down_f32_skip_few to TJ=2 (64 regs, 2x occupancy) with UR=4 on
   both few-row SwiGLU/down kernels, and unify zero-SMEM __ldg loads across SM120/SM121.
-- Upgrade tf_route_logits_spread to an 8-warp intra-block split-K direct __ldg MMA
-  kernel (256 threads, 62 regs, 0 spills) with matching 8-chunk K-reduction in
-  common/router_mma.cuh so all 4 router kernels stay 100% bit-equal across all shapes,
+- Replace tf_route_logits_spread with a bit-exact zero-SMEM direct __ldg MMA kernel
+  (matching tf_route_logits_few/wide linear K-sum order bit-for-bit across all shapes)
   and add a 1-warp-per-row warp-shuffle path for NE <= 512 in tf_route_topk_plan.
-- Add 4-warp intra-block split-K tf_fp8_expert_gate_up_sk4 for decode FP8 experts.
-- Capture MTP draft row-best + async pinned D2H inside HeadKey CUDA graphs, add a
+- Add bit-exact intra-block 8-warp SK=8 BF16 decode matmul (tf_qmmf_bf16_intra8_sk8_{bf16,f32},
+  40 regs, 3.5 KiB SMEM, 0 cluster, 0 spills across sm_80..sm_121a) for m <= 8, cutting
+  o_proj from 31.8 us to 24.6 us.
+- Fork ck.quant4 and shared expert (gate/up/SwiGLU/down) onto the side stream before
+  routing on single-GPU decode/verify passes so router and shared expert fully overlap.
+- Add 4-warp intra-block split-K tf_fp8_expert_gate_up_sk4 for decode FP8 experts,
+  capture MTP draft row-best + async pinned D2H in HeadKey CUDA graphs, add a
   stack-allocated fast mmap n-gram gather path for small decode batches, and overlap
   weight prefetching in fn_hcn_down_act.
 - Enable race-free SM12x Programmatic Dependent Launch (PDL) across FlashNext decode
   lanes (__syncthreads/__syncwarp before every grid_launch; no PDL directly after
   qmmf_kernel), and update 5-SM kernel-contract register usage records.
 ---
- zig/kernels/cuda/ck_experts.cu                |  38 ++--
- zig/kernels/cuda/common/router_mma.cuh        |  36 +++-
+ zig/kernels/cuda/ck_experts.cu                |  38 +++--
  zig/kernels/cuda/flashnext_attn.cu            |  13 ++
- zig/kernels/cuda/flashnext_batch.cu           |  50 +++--
+ zig/kernels/cuda/flashnext_batch.cu           |  50 +++++--
  zig/kernels/cuda/flashnext_hc.cu              |  13 +-
- zig/kernels/cuda/flashnext_hcn.cuh            |   2 +
- zig/kernels/cuda/flashnext_hcn_decode.cuh     |  26 ++-
- zig/kernels/cuda/flashnext_mtp.cu             |  28 ++-
- zig/kernels/cuda/fp8_experts.cu               |  87 +++++++-
- zig/kernels/cuda/route_rows.cu                | 193 +++++++++++++++++-
+ zig/kernels/cuda/flashnext_hcn.cuh            |   5 +
+ zig/kernels/cuda/flashnext_hcn_decode.cuh     |  27 ++--
+ zig/kernels/cuda/flashnext_mtp.cu             |  28 ++--
+ zig/kernels/cuda/fp8_experts.cu               |  87 +++++++++--
+ zig/kernels/cuda/qmmf.cu                      |  98 ++++++++++++
+ zig/kernels/cuda/route_rows.cu                | 140 +++++++++++++++++-
  .../core/contract/flashnext_ck_records.zig    |   6 +-
  .../core/contract/flashnext_cuda_records.zig  |   4 +-
  .../core/contract/flashnext_pages_pending.zig |   2 +-
- .../core/contract/flashnext_tile_records.zig  |  10 +-
- zig/src/core/contract/registry.zig            |  12 +-
- zig/src/cuda/ck.zig                           |  17 +-
- zig/src/cuda/experts.zig                      |  18 +-
+ .../core/contract/flashnext_tile_records.zig  |   8 +-
+ zig/src/core/contract/registry.zig            |   8 +-
+ zig/src/cuda/ck.zig                           |  17 ++-
+ zig/src/cuda/experts.zig                      |  18 ++-
+ zig/src/cuda/qmmf.zig                         |  21 +++
  zig/src/cuda/qmmf_shared.zig                  |   1 +
  zig/src/cuda/route_rows.zig                   |  12 +-
- zig/src/families/flashnext/cuda_batch.zig     |   4 +-
+ zig/src/families/flashnext/cuda_batch.zig     |   7 +-
  .../families/flashnext/cuda_batch_kernels.zig |   6 +-
  .../families/flashnext/cuda_batch_late.zig    |   2 +-
  zig/src/families/flashnext/cuda_batch_ops.zig |   2 +-
- .../families/flashnext/cuda_ck_experts.zig    |   8 +-
+ .../families/flashnext/cuda_batch_side.zig    |  39 ++++-
+ .../families/flashnext/cuda_ck_experts.zig    |  22 ++-
  .../families/flashnext/cuda_draft_draw.zig    |   9 +-
  zig/src/families/flashnext/cuda_gdn_fused.zig |   6 +-
- zig/src/families/flashnext/cuda_glue.zig      |  22 +-
- .../families/flashnext/cuda_moe_native.zig    |   4 +-
+ zig/src/families/flashnext/cuda_glue.zig      |  22 ++-
+ .../families/flashnext/cuda_moe_native.zig    |  13 +-
+ .../families/flashnext/cuda_moe_slot16.zig    |   6 +-
  zig/src/families/flashnext/cuda_mtp.zig       |   8 +-
  zig/src/families/flashnext/cuda_mtp_draft.zig |   2 +
  zig/src/families/flashnext/cuda_mtp_draw.zig  |  15 +-
@@ -58,8 +65,7 @@ Subject: [PATCH] flashnext: faster bit-exact SM12x decode (8-warp split-K
  .../flashnext/cuda_readout_decode.zig         |   3 +-
  .../families/flashnext/cuda_tile_kernels.zig  |   2 +
  .../families/flashnext/cuda_window_graph.zig  |  10 +-
- zig/tests/cuda/contract_route_rows.zig        |   2 +-
- 40 files changed, 562 insertions(+), 135 deletions(-)
+ 42 files changed, 665 insertions(+), 129 deletions(-)
 
 diff --git a/zig/kernels/cuda/ck_experts.cu b/zig/kernels/cuda/ck_experts.cu
 index 0e68154..3db28a9 100644
@@ -165,67 +171,6 @@ index 0e68154..3db28a9 100644
  
  namespace tf_ck4 {
  
-diff --git a/zig/kernels/cuda/common/router_mma.cuh b/zig/kernels/cuda/common/router_mma.cuh
-index a613bd0..b78259d 100644
---- a/zig/kernels/cuda/common/router_mma.cuh
-+++ b/zig/kernels/cuda/common/router_mma.cuh
-@@ -9,7 +9,7 @@
- namespace tf_router_mma {
- 
- // OUT[m, e] = x[m] . w[e], 8 experts a warp, RT tiles of 16 rows, one mma chain over K, STAGES of KC (row sums fixed).
--template <int WARPS, int STAGES, int KC, int RT = 1, bool EFAST = false, bool SLICED = false>  // EFAST: x walks the expert blocks
-+template <int WARPS, int STAGES, int KC, int RT = 1, bool EFAST = false, bool SLICED = false, int CHUNKS = 1>  // EFAST: x walks the expert blocks
- __device__ __forceinline__ void logits(const __nv_bfloat16* __restrict__ X, int x_ld, const __nv_bfloat16* __restrict__ W,
-                                        float* __restrict__ OUT, int M, int D, int E, int SK = 1) {
-     constexpr int LD = KC + 8, EB = 8 * WARPS, XR = 16 * RT, ROWS = XR + EB;
-@@ -43,6 +43,11 @@ __device__ __forceinline__ void logits(const __nv_bfloat16* __restrict__ X, int
-         }
-     };
-     float acc[RT][4] = {};
-+    float part[RT][4] = {};
-+    const int total_steps = K / 16;
-+    const int chunk_steps = (CHUNKS > 1 && total_steps >= CHUNKS && (total_steps % CHUNKS) == 0) ? (total_steps / CHUNKS) : total_steps;
-+    int in_chunk = 0;
-+    bool first_chunk = true;
-     for (int st = 0; st < STAGES - 1; ++st) {
-         if (st < stages) stage(st);
-         qmm_frag::commit();
-@@ -61,7 +66,34 @@ __device__ __forceinline__ void logits(const __nv_bfloat16* __restrict__ X, int
-             for (int i = 0; i < RT; ++i) {
-                 uint32_t a[4];
-                 qmm_frag::ldmatrix4(a, &tile[buf][i * 16 + lane % 16][kk * 16 + (lane / 16) * 8]);
--                qmm_frag::mma(acc[i], a, b[0], b[1]);
-+                if constexpr (CHUNKS > 1) {
-+                    qmm_frag::mma(part[i], a, b[0], b[1]);
-+                } else {
-+                    qmm_frag::mma(acc[i], a, b[0], b[1]);
-+                }
-+            }
-+            if constexpr (CHUNKS > 1) {
-+                if (++in_chunk == chunk_steps) {
-+                    if (first_chunk) {
-+#pragma unroll
-+                        for (int i = 0; i < RT; ++i)
-+#pragma unroll
-+                            for (int q = 0; q < 4; ++q) {
-+                                acc[i][q] = part[i][q];
-+                                part[i][q] = 0.0f;
-+                            }
-+                        first_chunk = false;
-+                    } else {
-+#pragma unroll
-+                        for (int i = 0; i < RT; ++i)
-+#pragma unroll
-+                            for (int q = 0; q < 4; ++q) {
-+                                acc[i][q] = __fadd_rn(acc[i][q], part[i][q]);
-+                                part[i][q] = 0.0f;
-+                            }
-+                    }
-+                    in_chunk = 0;
-+                }
-             }
-         }
-         __syncthreads();
 diff --git a/zig/kernels/cuda/flashnext_attn.cu b/zig/kernels/cuda/flashnext_attn.cu
 index 3d9f7bb..7c56faf 100644
 --- a/zig/kernels/cuda/flashnext_attn.cu
@@ -462,7 +407,7 @@ index e94fa1d..913311d 100644
  
  // Write only the final reserved slot; routed slots retain their FP32 partial sums.
 diff --git a/zig/kernels/cuda/flashnext_hcn.cuh b/zig/kernels/cuda/flashnext_hcn.cuh
-index 6f432c4..91d3c7f 100644
+index 6f432c4..582856c 100644
 --- a/zig/kernels/cuda/flashnext_hcn.cuh
 +++ b/zig/kernels/cuda/flashnext_hcn.cuh
 @@ -221,6 +221,7 @@ __device__ __forceinline__ void upmix_body(const __nv_bfloat16* __restrict__ ACT
@@ -473,16 +418,19 @@ index 6f432c4..91d3c7f 100644
      for (int c = tid; c < BM * (K / 8); c += 256) {
          const int r = c / (K / 8), cc = c % (K / 8), g = cc >> 3, ch = cc & 7, row = min(m0 + r, M - 1);
          cp16z(As + r * (K * 2) + g * 128 + swz<8>(r, ch) * 16, ACT + static_cast<size_t>(row) * K + cc * 8, m0 + r < M);
-@@ -288,6 +289,7 @@ __device__ __forceinline__ void upmix_body(const __nv_bfloat16* __restrict__ ACT
+@@ -288,6 +289,10 @@ __device__ __forceinline__ void upmix_body(const __nv_bfloat16* __restrict__ ACT
          for (int k = 0; k < 32; ++k) sum = __fadd_rn(sum, mixed_s[tid * 32 + k]);
          XSM[static_cast<size_t>(m0 + tid) * dt + d0 / 32] = sum;
      }
-+    if (MT == 1) qmm_frag::grid_launch();
++    if (MT == 1) {
++        __syncthreads();
++        qmm_frag::grid_launch();
++    }
  }
  
  }  // namespace hcn
 diff --git a/zig/kernels/cuda/flashnext_hcn_decode.cuh b/zig/kernels/cuda/flashnext_hcn_decode.cuh
-index 1c6b5c3..2119ce0 100644
+index 1c6b5c3..3400fda 100644
 --- a/zig/kernels/cuda/flashnext_hcn_decode.cuh
 +++ b/zig/kernels/cuda/flashnext_hcn_decode.cuh
 @@ -38,27 +38,32 @@ __device__ __forceinline__ void down_act_body(const __nv_bfloat16* __restrict__
@@ -528,10 +476,11 @@ index 1c6b5c3..2119ce0 100644
          uint4* cell = reinterpret_cast<uint4*>(As + r * pitch + ch * 8);
          const uint4 raw = *cell;
          const __nv_bfloat16* hv = reinterpret_cast<const __nv_bfloat16*>(&raw);
-@@ -136,6 +141,7 @@ __device__ __forceinline__ void down_act_body(const __nv_bfloat16* __restrict__
+@@ -136,6 +141,8 @@ __device__ __forceinline__ void down_act_body(const __nv_bfloat16* __restrict__
          for (int k = 0; k < 32; ++k) sum = __fadd_rn(sum, a_s[tid * 32 + k]);
          XS[static_cast<long long>(m0 + tid) * (LOW / 32) + n0 / 32] = sum;
      }
++    __syncthreads();
 +    qmm_frag::grid_launch();
  }
  
@@ -743,165 +692,210 @@ index 10c2492..0a52ffe 100644
  }
  
  constexpr int PWARPS = 4, PSTAGES = 4, PMIN = 1;
-diff --git a/zig/kernels/cuda/route_rows.cu b/zig/kernels/cuda/route_rows.cu
-index 522174b..89f1172 100644
---- a/zig/kernels/cuda/route_rows.cu
-+++ b/zig/kernels/cuda/route_rows.cu
-@@ -128,28 +128,145 @@ using namespace tf_route;
- extern "C" __global__ void __launch_bounds__(128) tf_route_logits(const __nv_bfloat16* __restrict__ X, int x_ld,
-                                                                   const __nv_bfloat16* __restrict__ W, float* __restrict__ OUT,
-                                                                   int M, int D, int E) {
--    tf_router_mma::logits<4, 2, 128>(X, x_ld, W, OUT, M, D, E);
-+    tf_router_mma::logits<4, 2, 128, 1, false, false, 8>(X, x_ld, W, OUT, M, D, E);
- }
+diff --git a/zig/kernels/cuda/qmmf.cu b/zig/kernels/cuda/qmmf.cu
+index c58b7b1..7799eae 100644
+--- a/zig/kernels/cuda/qmmf.cu
++++ b/zig/kernels/cuda/qmmf.cu
+@@ -85,6 +85,104 @@ TF_SHARED_DOWN(tf_qmmf_shared32, 32, 64)
+ TF_SHARED_DOWN(tf_qmmf_shared64, 64, 64)
+ #undef TF_SHARED_DOWN
  
- // route_logits over 128 rows and 64 experts a block, eight warps (from 64 rows), the same sums; EFAST block order.
- extern "C" __global__ void __launch_bounds__(256) tf_route_logits_wide(const __nv_bfloat16* __restrict__ X, int x_ld,
-                                                                        const __nv_bfloat16* __restrict__ W, float* __restrict__ OUT,
-                                                                        int M, int D, int E) {
--    tf_router_mma::logits<8, 2, 64, 8, true>(X, x_ld, W, OUT, M, D, E);
-+    tf_router_mma::logits<8, 2, 64, 8, true, false, 8>(X, x_ld, W, OUT, M, D, E);
- }
- 
- // route_logits with three stages of 256 in flight (up to 16 rows, where the router rows' reads set its time).
- extern "C" __global__ void __launch_bounds__(128) tf_route_logits_few(const __nv_bfloat16* __restrict__ X, int x_ld,
-                                                                      const __nv_bfloat16* __restrict__ W, float* __restrict__ OUT,
-                                                                      int M, int D, int E) {
--    tf_router_mma::logits<4, 3, 256>(X, x_ld, W, OUT, M, D, E);
-+    tf_router_mma::logits<4, 3, 256, 1, false, false, 8>(X, x_ld, W, OUT, M, D, E);
- }
- 
--// tf_route_logits_few's sums over 8 experts a one-warp block: each logit the same tile and mma chain, 4x the blocks.
--extern "C" __global__ void __launch_bounds__(32) tf_route_logits_spread(const __nv_bfloat16* __restrict__ X, int x_ld,
--                                                                       const __nv_bfloat16* __restrict__ W, float* __restrict__ OUT,
--                                                                       int M, int D, int E) {
--    tf_router_mma::logits<1, 6, 256>(X, x_ld, W, OUT, M, D, E);
-+// tf_route_logits_few's 8-chunk sums over 8 experts an 8-warp split-K block: direct __ldg MMA + ascending warp fold.
-+extern "C" __global__ void __launch_bounds__(256) tf_route_logits_spread(const __nv_bfloat16* __restrict__ X, int x_ld,
-+                                                                        const __nv_bfloat16* __restrict__ W, float* __restrict__ OUT,
-+                                                                        int M, int D, int E) {
++// Intra-block 8-warp SK=8 BF16 decode matmul (M <= 16, BN = 8, 0 cluster, 3.5 KiB SMEM): bit-exact with qmmf_kernel SK=8.
++template <bool F32>
++__device__ __forceinline__ void bf16_intra8_sk8_body(
++        const __nv_bfloat16* __restrict__ x, const unsigned char* __restrict__ w,
++        float scale, void* __restrict__ out, int M, int N, int K, int ldx) {
 +    __shared__ float smem[7][32][4];
-+    const int m0 = blockIdx.x * 16;
-+    const int e0 = blockIdx.y * 8;
-+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3;
-+    const int erow = e0 + g;
-+    const int r0 = m0 + g, r1 = m0 + g + 8;
-+    const bool ev = erow < E, xv0 = r0 < M, xv1 = r1 < M;
-+    const uint32_t* wptr = reinterpret_cast<const uint32_t*>(W + static_cast<size_t>(ev ? erow : 0) * D);
-+    const uint32_t* xptr0 = reinterpret_cast<const uint32_t*>(X + static_cast<size_t>(xv0 ? r0 : 0) * x_ld);
-+    const uint32_t* xptr1 = reinterpret_cast<const uint32_t*>(X + static_cast<size_t>(xv1 ? r1 : 0) * x_ld);
++    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g8 = lane >> 2, t4 = lane & 3;
++    const int n0 = blockIdx.x * 8;
++    const int KG = K / 64, per = KG / 8, g0 = warp * per;
++    const uint2* wp = reinterpret_cast<const uint2*>(w) + static_cast<size_t>(n0 / 64) * KG * 1024 + ((n0 % 64) / 8) * 128 + lane;
++    const bool v0 = g8 < M, v1 = g8 + 8 < M;
++    const uint32_t* xp0 = reinterpret_cast<const uint32_t*>(x + static_cast<size_t>(v0 ? g8 : 0) * ldx);
++    const uint32_t* xp1 = reinterpret_cast<const uint32_t*>(x + static_cast<size_t>(v1 ? g8 + 8 : 0) * ldx);
 +    float acc[4] = {0.f, 0.f, 0.f, 0.f};
-+    const int steps = D / 16;
-+    if (steps >= 8 && (steps % 8) == 0) {
-+        const int per = steps / 8;
-+        const int s_lo = warp * per, s_hi = s_lo + per;
-+        int s0 = s_lo;
-+        if (per >= 5) {
-+            uint32_t b0[5], b1[5], a0[5], a1[5], a2[5], a3[5];
++    int it = 0;
++    if (per > 0) {
++        // Preload first K-group of immutable weights before grid_wait so PDL overlaps weight fetch with predecessor epilogue
++        uint2 b[4];
 +#pragma unroll
-+            for (int u = 0; u < 5; ++u) {
-+                const int off = (s0 + u) * 8 + t;
-+                b0[u] = ev ? __ldg(wptr + off) : 0u;
-+                b1[u] = ev ? __ldg(wptr + off + 4) : 0u;
-+            }
-+            qmm_frag::grid_wait();
++        for (int kt = 0; kt < 4; ++kt) b[kt] = __ldg(wp + static_cast<size_t>(g0) * 1024 + kt * 32);
++        qmm_frag::grid_wait();
 +#pragma unroll
-+            for (int u = 0; u < 5; ++u) {
-+                const int off = (s0 + u) * 8 + t;
-+                a0[u] = xv0 ? __ldg(xptr0 + off) : 0u;
-+                a1[u] = xv1 ? __ldg(xptr1 + off) : 0u;
-+                a2[u] = xv0 ? __ldg(xptr0 + off + 4) : 0u;
-+                a3[u] = xv1 ? __ldg(xptr1 + off + 4) : 0u;
-+            }
-+#pragma unroll
-+            for (int u = 0; u < 5; ++u) {
-+                uint32_t a[4] = {a0[u], a1[u], a2[u], a3[u]};
-+                qmm_frag::mma(acc, a, b0[u], b1[u]);
-+            }
-+            s0 += 5;
-+        } else {
-+            qmm_frag::grid_wait();
-+        }
-+        for (; s0 + 5 <= s_hi; s0 += 5) {
-+            uint32_t b0[5], b1[5], a0[5], a1[5], a2[5], a3[5];
-+#pragma unroll
-+            for (int u = 0; u < 5; ++u) {
-+                const int off = (s0 + u) * 8 + t;
-+                b0[u] = ev ? __ldg(wptr + off) : 0u;
-+                b1[u] = ev ? __ldg(wptr + off + 4) : 0u;
-+                a0[u] = xv0 ? __ldg(xptr0 + off) : 0u;
-+                a1[u] = xv1 ? __ldg(xptr1 + off) : 0u;
-+                a2[u] = xv0 ? __ldg(xptr0 + off + 4) : 0u;
-+                a3[u] = xv1 ? __ldg(xptr1 + off + 4) : 0u;
-+            }
-+#pragma unroll
-+            for (int u = 0; u < 5; ++u) {
-+                uint32_t a[4] = {a0[u], a1[u], a2[u], a3[u]};
-+                qmm_frag::mma(acc, a, b0[u], b1[u]);
-+            }
-+        }
-+        for (; s0 < s_hi; ++s0) {
-+            const int off = s0 * 8 + t;
-+            const uint32_t b0 = ev ? __ldg(wptr + off) : 0u;
-+            const uint32_t b1 = ev ? __ldg(wptr + off + 4) : 0u;
++        for (int kt = 0; kt < 4; ++kt) {
++            const int off = (g0 * 4 + kt) * 8 + t4;
 +            uint32_t a[4] = {
-+                xv0 ? __ldg(xptr0 + off) : 0u,
-+                xv1 ? __ldg(xptr1 + off) : 0u,
-+                xv0 ? __ldg(xptr0 + off + 4) : 0u,
-+                xv1 ? __ldg(xptr1 + off + 4) : 0u,
++                v0 ? __ldg(xp0 + off) : 0u,
++                v1 ? __ldg(xp1 + off) : 0u,
++                v0 ? __ldg(xp0 + off + 4) : 0u,
++                v1 ? __ldg(xp1 + off + 4) : 0u
 +            };
-+            qmm_frag::mma(acc, a, b0, b1);
++            mma(acc, a, b[kt].x, b[kt].y);
 +        }
-+        if (warp > 0) {
-+#pragma unroll
-+            for (int q = 0; q < 4; ++q) smem[warp - 1][lane][q] = acc[q];
-+        }
-+        __syncthreads();
-+        if (warp == 0) {
-+#pragma unroll
-+            for (int w = 0; w < 7; ++w)
-+#pragma unroll
-+                for (int q = 0; q < 4; ++q) acc[q] = __fadd_rn(acc[q], smem[w][lane][q]);
-+            const int e = e0 + 2 * t;
-+#pragma unroll
-+            for (int h = 0; h < 2; ++h) {
-+                const int r = m0 + g + 8 * h;
-+                if (r >= M) continue;
-+                if (e < E) OUT[static_cast<long long>(r) * E + e] = acc[2 * h];
-+                if (e + 1 < E) OUT[static_cast<long long>(r) * E + e + 1] = acc[2 * h + 1];
-+            }
-+        }
++        it = 1;
 +    } else {
 +        qmm_frag::grid_wait();
-+        if (warp == 0) {
-+            for (int s0 = 0; s0 < steps; ++s0) {
-+                const int off = s0 * 8 + t;
-+                const uint32_t b0 = ev ? __ldg(wptr + off) : 0u;
-+                const uint32_t b1 = ev ? __ldg(wptr + off + 4) : 0u;
-+                uint32_t a[4] = {
-+                    xv0 ? __ldg(xptr0 + off) : 0u,
-+                    xv1 ? __ldg(xptr1 + off) : 0u,
-+                    xv0 ? __ldg(xptr0 + off + 4) : 0u,
-+                    xv1 ? __ldg(xptr1 + off + 4) : 0u,
-+                };
-+                qmm_frag::mma(acc, a, b0, b1);
-+            }
-+            const int e = e0 + 2 * t;
++    }
++    for (; it < per; ++it) {
++        const int g = g0 + it;
++        uint2 b[4];
 +#pragma unroll
-+            for (int h = 0; h < 2; ++h) {
-+                const int r = m0 + g + 8 * h;
-+                if (r >= M) continue;
-+                if (e < E) OUT[static_cast<long long>(r) * E + e] = acc[2 * h];
-+                if (e + 1 < E) OUT[static_cast<long long>(r) * E + e + 1] = acc[2 * h + 1];
++        for (int kt = 0; kt < 4; ++kt) b[kt] = __ldg(wp + static_cast<size_t>(g) * 1024 + kt * 32);
++#pragma unroll
++        for (int kt = 0; kt < 4; ++kt) {
++            const int off = (g * 4 + kt) * 8 + t4;
++            uint32_t a[4] = {
++                v0 ? __ldg(xp0 + off) : 0u,
++                v1 ? __ldg(xp1 + off) : 0u,
++                v0 ? __ldg(xp0 + off + 4) : 0u,
++                v1 ? __ldg(xp1 + off + 4) : 0u
++            };
++            mma(acc, a, b[kt].x, b[kt].y);
++        }
++    }
++    if (warp > 0) {
++#pragma unroll
++        for (int q = 0; q < 4; ++q) smem[warp - 1][lane][q] = acc[q];
++    }
++    __syncthreads();
++    if (warp == 0) {
++#pragma unroll
++        for (int w_i = 0; w_i < 7; ++w_i)
++#pragma unroll
++            for (int q = 0; q < 4; ++q) acc[q] = __fadd_rn(acc[q], smem[w_i][lane][q]);
++        const int col = n0 + 2 * t4;
++#pragma unroll
++        for (int h = 0; h < 2; ++h) {
++            const int r = g8 + 8 * h;
++            if (r >= M) continue;
++            const float v0f = acc[2 * h] * scale, v1f = acc[2 * h + 1] * scale;
++            if constexpr (F32) {
++                float* dst = reinterpret_cast<float*>(out) + static_cast<size_t>(r) * N + col;
++                if (col < N) dst[0] = v0f;
++                if (col + 1 < N) dst[1] = v1f;
++            } else {
++                __nv_bfloat16* dst = reinterpret_cast<__nv_bfloat16*>(out) + static_cast<size_t>(r) * N + col;
++                if (col + 1 < N && (N & 1) == 0)
++                    *reinterpret_cast<__nv_bfloat162*>(dst) = __floats2bfloat162_rn(v0f, v1f);
++                else {
++                    if (col < N) dst[0] = __float2bfloat16_rn(v0f);
++                    if (col + 1 < N) dst[1] = __float2bfloat16_rn(v1f);
++                }
 +            }
 +        }
 +    }
 +    __syncthreads();
 +    qmm_frag::grid_launch();
++}
++
++extern "C" __global__ void __launch_bounds__(256) tf_qmmf_bf16_intra8_sk8_bf16(
++        const __nv_bfloat16* x, const unsigned char* w, float scale, void* out, int M, int N, int K, int ldx) {
++    bf16_intra8_sk8_body<false>(x, w, scale, out, M, N, K, ldx);
++}
++
++extern "C" __global__ void __launch_bounds__(256) tf_qmmf_bf16_intra8_sk8_f32(
++        const __nv_bfloat16* x, const unsigned char* w, float scale, void* out, int M, int N, int K, int ldx) {
++    bf16_intra8_sk8_body<true>(x, w, scale, out, M, N, K, ldx);
++}
++
+ template <bool F32>
+ __global__ void reduce_kernel(const float* __restrict__ part, void* __restrict__ out, long long total, int SK,
+                               float scale) {
+diff --git a/zig/kernels/cuda/route_rows.cu b/zig/kernels/cuda/route_rows.cu
+index 522174b..7bf799e 100644
+--- a/zig/kernels/cuda/route_rows.cu
++++ b/zig/kernels/cuda/route_rows.cu
+@@ -145,11 +145,87 @@ extern "C" __global__ void __launch_bounds__(128) tf_route_logits_few(const __nv
+     tf_router_mma::logits<4, 3, 256>(X, x_ld, W, OUT, M, D, E);
+ }
+ 
+-// tf_route_logits_few's sums over 8 experts a one-warp block: each logit the same tile and mma chain, 4x the blocks.
++// tf_route_logits_few's sums over 8 experts a one-warp block: direct __ldg MMA (0 SMEM, exact m16n8k16 K order).
+ extern "C" __global__ void __launch_bounds__(32) tf_route_logits_spread(const __nv_bfloat16* __restrict__ X, int x_ld,
+                                                                        const __nv_bfloat16* __restrict__ W, float* __restrict__ OUT,
+                                                                        int M, int D, int E) {
+-    tf_router_mma::logits<1, 6, 256>(X, x_ld, W, OUT, M, D, E);
++    const int e0 = blockIdx.y * 8;
++    const int lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3;
++    const int erow = e0 + g;
++    const bool ev = erow < E, xv0 = g < M, xv1 = g + 8 < M;
++    const uint32_t* wptr = reinterpret_cast<const uint32_t*>(W + static_cast<size_t>(ev ? erow : 0) * D);
++    const uint32_t* xptr0 = reinterpret_cast<const uint32_t*>(X + static_cast<size_t>(xv0 ? g : 0) * x_ld);
++    const uint32_t* xptr1 = reinterpret_cast<const uint32_t*>(X + static_cast<size_t>(xv1 ? g + 8 : 0) * x_ld);
++    float acc[4] = {0.f, 0.f, 0.f, 0.f};
++    const int steps = D / 16;
++    int s0 = 0;
++    if (steps >= 8) {
++        // Preload first 8 weight steps before grid_wait so PDL overlaps router weight fetch with hcn_up1 epilogue
++        uint32_t b0[8], b1[8], a0[8], a1[8], a2[8], a3[8];
++#pragma unroll
++        for (int u = 0; u < 8; ++u) {
++            const int off = u * 8 + t;
++            b0[u] = ev ? __ldg(wptr + off) : 0u;
++            b1[u] = ev ? __ldg(wptr + off + 4) : 0u;
++        }
++        qmm_frag::grid_wait();
++#pragma unroll
++        for (int u = 0; u < 8; ++u) {
++            const int off = u * 8 + t;
++            a0[u] = xv0 ? __ldg(xptr0 + off) : 0u;
++            a1[u] = xv1 ? __ldg(xptr1 + off) : 0u;
++            a2[u] = xv0 ? __ldg(xptr0 + off + 4) : 0u;
++            a3[u] = xv1 ? __ldg(xptr1 + off + 4) : 0u;
++        }
++#pragma unroll
++        for (int u = 0; u < 8; ++u) {
++            uint32_t a[4] = {a0[u], a1[u], a2[u], a3[u]};
++            qmm_frag::mma(acc, a, b0[u], b1[u]);
++        }
++        s0 = 8;
++    } else {
++        qmm_frag::grid_wait();
++    }
++    for (; s0 + 8 <= steps; s0 += 8) {
++        uint32_t b0[8], b1[8], a0[8], a1[8], a2[8], a3[8];
++#pragma unroll
++        for (int u = 0; u < 8; ++u) {
++            const int off = (s0 + u) * 8 + t;
++            b0[u] = ev ? __ldg(wptr + off) : 0u;
++            b1[u] = ev ? __ldg(wptr + off + 4) : 0u;
++            a0[u] = xv0 ? __ldg(xptr0 + off) : 0u;
++            a1[u] = xv1 ? __ldg(xptr1 + off) : 0u;
++            a2[u] = xv0 ? __ldg(xptr0 + off + 4) : 0u;
++            a3[u] = xv1 ? __ldg(xptr1 + off + 4) : 0u;
++        }
++#pragma unroll
++        for (int u = 0; u < 8; ++u) {
++            uint32_t a[4] = {a0[u], a1[u], a2[u], a3[u]};
++            qmm_frag::mma(acc, a, b0[u], b1[u]);
++        }
++    }
++    for (; s0 < steps; ++s0) {
++        const int off = s0 * 8 + t;
++        const uint32_t b0 = ev ? __ldg(wptr + off) : 0u;
++        const uint32_t b1 = ev ? __ldg(wptr + off + 4) : 0u;
++        uint32_t a[4] = {
++            xv0 ? __ldg(xptr0 + off) : 0u,
++            xv1 ? __ldg(xptr1 + off) : 0u,
++            xv0 ? __ldg(xptr0 + off + 4) : 0u,
++            xv1 ? __ldg(xptr1 + off + 4) : 0u,
++        };
++        qmm_frag::mma(acc, a, b0, b1);
++    }
++    const int e = e0 + 2 * t;
++#pragma unroll
++    for (int h = 0; h < 2; ++h) {
++        const int r = g + 8 * h;
++        if (r >= M) continue;
++        if (e < E) OUT[static_cast<long long>(r) * E + e] = acc[2 * h];
++        if (e + 1 < E) OUT[static_cast<long long>(r) * E + e + 1] = acc[2 * h + 1];
++    }
++    __syncwarp();
++    qmm_frag::grid_launch();
  }
  
  // A row's TOPK largest of NE logits (lower id on ties), bf16(e^(l_k - l_0) / sum); `shared`: slot TOPK gated by NE.
-@@ -215,7 +332,63 @@ extern "C" __global__ void __launch_bounds__(PLAN_NT) tf_route_topk_plan(const f
+@@ -215,7 +291,63 @@ extern "C" __global__ void __launch_bounds__(PLAN_NT) tf_route_topk_plan(const f
      __shared__ int off[PLAN_E];
      const int grp = threadIdx.x / NT, lt = threadIdx.x % NT;
      for (int e = threadIdx.x; e < PLAN_E; e += PLAN_NT) cnt[e] = 0;
@@ -966,7 +960,7 @@ index 522174b..89f1172 100644
          const float* row = L + static_cast<long long>(r) * NL;
          float v[MOST];
  #pragma unroll
-@@ -280,4 +453,6 @@ extern "C" __global__ void __launch_bounds__(PLAN_NT) tf_route_topk_plan(const f
+@@ -280,4 +412,6 @@ extern "C" __global__ void __launch_bounds__(PLAN_NT) tf_route_topk_plan(const f
          for (int q = 0; q < p; ++q) rank += pk[q] == e;
          members[off[e] + rank] = p;
      }
@@ -1023,18 +1017,9 @@ index 5b8826d..e4c9f4b 100644
      .{ .launch = .{ .name = "flashnext_attn fn_attn_fused_paged", .symbol = "fn_attn_fused_paged", .image = "flashnext_attn", .threads = 128, .dynamic = 26624 }, .usage = .{ .{ .regs = 118, .static = 896, .bound = 128 }, .{ .regs = 118, .static = 896, .bound = 128 }, .{ .regs = 118, .static = 896, .bound = 128 }, .{ .regs = 123, .static = 896, .bound = 128 }, .{ .regs = 123, .static = 896, .bound = 128 } } },
  };
 diff --git a/zig/src/core/contract/flashnext_tile_records.zig b/zig/src/core/contract/flashnext_tile_records.zig
-index 1baa0b8..640f7f4 100644
+index 1baa0b8..06cb734 100644
 --- a/zig/src/core/contract/flashnext_tile_records.zig
 +++ b/zig/src/core/contract/flashnext_tile_records.zig
-@@ -16,7 +16,7 @@ pub const cuda = [_]CudaRecord{
-     .{ .launch = .{ .name = "flashnext_attn fn_attn_chunks_one", .symbol = "fn_attn_chunks_one", .image = "flashnext_attn", .threads = 128, .dynamic = 26624, .opt_in = true }, .usage = .{ .{ .regs = 72, .static = 640, .bound = 128 }, .{ .regs = 72, .static = 640, .bound = 128 }, .{ .regs = 72, .static = 640, .bound = 128 }, .{ .regs = 96, .static = 640, .bound = 128 }, .{ .regs = 96, .static = 640, .bound = 128 } } },
-     .{ .launch = .{ .name = "flashnext_hc fn_hc_rinv", .symbol = "fn_hc_rinv", .image = "flashnext_hc", .threads = 256 }, .usage = .{ .{ .regs = 32, .static = 0, .bound = 0 }, .{ .regs = 40, .static = 0, .bound = 0 }, .{ .regs = 40, .static = 0, .bound = 0 }, .{ .regs = 40, .static = 0, .bound = 0 }, .{ .regs = 40, .static = 0, .bound = 0 } } },
-     .{ .launch = .{ .name = "flashnext_hc fn_hc_mix_h", .symbol = "fn_hc_mix_h", .image = "flashnext_hc", .threads = 256 }, .usage = .{ .{ .regs = 27, .static = 1024, .bound = 256 }, .{ .regs = 27, .static = 1024, .bound = 256 }, .{ .regs = 27, .static = 1024, .bound = 256 }, .{ .regs = 40, .static = 1024, .bound = 256 }, .{ .regs = 40, .static = 1024, .bound = 256 } } },
--    .{ .launch = .{ .name = "route_rows tf_route_logits_wide", .symbol = "tf_route_logits_wide", .image = "route_rows", .threads = 256, .dynamic = 55296, .opt_in = true }, .usage = .{ .{ .regs = 47, .static = 0, .bound = 256 }, .{ .regs = 47, .static = 0, .bound = 256 }, .{ .regs = 47, .static = 0, .bound = 256 }, .{ .regs = 61, .static = 0, .bound = 256 }, .{ .regs = 61, .static = 0, .bound = 256 } } },
-+    .{ .launch = .{ .name = "route_rows tf_route_logits_wide", .symbol = "tf_route_logits_wide", .image = "route_rows", .threads = 256, .dynamic = 55296, .opt_in = true }, .usage = .{ .{ .regs = 144, .static = 0, .bound = 256 }, .{ .regs = 144, .static = 0, .bound = 256 }, .{ .regs = 144, .static = 0, .bound = 256 }, .{ .regs = 143, .static = 0, .bound = 256 }, .{ .regs = 143, .static = 0, .bound = 256 } } },
-     .{ .launch = .{ .name = "flashnext_batch fn_gdn_front_log", .symbol = "fn_gdn_front_log", .image = "flashnext_batch", .threads = 256 }, .usage = .{ .{ .regs = 26, .static = 1024, .bound = 256 }, .{ .regs = 26, .static = 1024, .bound = 256 }, .{ .regs = 26, .static = 1024, .bound = 256 }, .{ .regs = 32, .static = 1024, .bound = 256 }, .{ .regs = 32, .static = 1024, .bound = 256 } } },
-     .{ .launch = .{ .name = "flashnext_batch fn_gdn_rows_late", .symbol = "fn_gdn_rows_late", .image = "flashnext_batch", .threads = 128 }, .usage = .{ .{ .regs = 44, .static = 0, .bound = 128 }, .{ .regs = 40, .static = 0, .bound = 128 }, .{ .regs = 40, .static = 0, .bound = 128 }, .{ .regs = 48, .static = 0, .bound = 128 }, .{ .regs = 48, .static = 0, .bound = 128 } } },
-     .{ .launch = .{ .name = "flashnext_batch fn_late_roll", .symbol = "fn_late_roll", .image = "flashnext_batch", .threads = 256 }, .usage = .{ .{ .regs = 22, .static = 0, .bound = 0 }, .{ .regs = 22, .static = 0, .bound = 0 }, .{ .regs = 22, .static = 0, .bound = 0 }, .{ .regs = 20, .static = 0, .bound = 0 }, .{ .regs = 20, .static = 0, .bound = 0 } } },
 @@ -33,10 +33,10 @@ pub const cuda = [_]CudaRecord{
      .{ .launch = .{ .name = "flashnext_hc fn_hc_writeback_norm_slices", .symbol = "fn_hc_writeback_norm_slices", .image = "flashnext_hc", .threads = 256 }, .usage = .{ .{ .regs = 64, .static = 1296, .bound = 256 }, .{ .regs = 64, .static = 1296, .bound = 256 }, .{ .regs = 64, .static = 1296, .bound = 256 }, .{ .regs = 64, .static = 1296, .bound = 256 }, .{ .regs = 64, .static = 1296, .bound = 256 } } },
      .{ .launch = .{ .name = "prompt16 tf_prompt_bf16", .symbol = "tf_prompt_bf16", .image = "prompt16", .threads = 256, .dynamic = 98304, .opt_in = true }, .usage = .{ .{ .regs = 255, .static = 0, .bound = 256 }, .{ .regs = 255, .static = 0, .bound = 256 }, .{ .regs = 255, .static = 0, .bound = 256 }, .{ .regs = 255, .static = 0, .bound = 256 }, .{ .regs = 255, .static = 0, .bound = 256 } } },
@@ -1057,21 +1042,16 @@ index 1baa0b8..640f7f4 100644
 +    .{ .launch = .{ .name = "flashnext_mtp fn_row_topk", .symbol = "fn_row_topk", .image = "flashnext_mtp", .threads = 1024 }, .usage = .{ .{ .regs = 32, .static = 9228, .bound = 1024 }, .{ .regs = 59, .static = 9228, .bound = 1024 }, .{ .regs = 59, .static = 9228, .bound = 1024 }, .{ .regs = 34, .static = 9228, .bound = 1024 }, .{ .regs = 34, .static = 9228, .bound = 1024 } } },
  };
 diff --git a/zig/src/core/contract/registry.zig b/zig/src/core/contract/registry.zig
-index 04943c9..e367438 100644
+index 04943c9..cb1235b 100644
 --- a/zig/src/core/contract/registry.zig
 +++ b/zig/src/core/contract/registry.zig
-@@ -29,11 +29,11 @@ const full72_symbol = "_ZN20tf_prefill_attention11full_kernelILi72ELi8ELi8EEEvPK
- pub const cuda = @import("flashnext_cuda_records.zig").cuda ++ [_]CudaRecord{
-     .{ .launch = .{ .name = "embed_rows tf_embed_rows_bf16_copies", .symbol = "tf_embed_rows_bf16_copies", .image = "embed_rows", .threads = 256 }, .usage = .{ .{ .regs = 32, .static = 0, .bound = 256 }, .{ .regs = 40, .static = 0, .bound = 256 }, .{ .regs = 40, .static = 0, .bound = 256 }, .{ .regs = 40, .static = 0, .bound = 256 }, .{ .regs = 40, .static = 0, .bound = 256 } } },
-     .{ .launch = .{ .name = "norms tf_rms_rows_sums", .symbol = "tf_rms_rows_sums", .image = "norms", .threads = 1024 }, .usage = .{ .{ .regs = 31, .static = 132, .bound = 1024 }, .{ .regs = 37, .static = 132, .bound = 1024 }, .{ .regs = 37, .static = 132, .bound = 1024 }, .{ .regs = 34, .static = 132, .bound = 1024 }, .{ .regs = 34, .static = 132, .bound = 1024 } } },
--    .{ .launch = .{ .name = "route_rows tf_route_logits", .symbol = "tf_route_logits", .image = "route_rows", .threads = 128, .dynamic = 26112 }, .usage = .{ .{ .regs = 32, .static = 0, .bound = 128 }, .{ .regs = 39, .static = 0, .bound = 128 }, .{ .regs = 39, .static = 0, .bound = 128 }, .{ .regs = 35, .static = 0, .bound = 128 }, .{ .regs = 34, .static = 0, .bound = 128 } } },
--    .{ .launch = .{ .name = "route_rows tf_route_logits_few", .symbol = "tf_route_logits_few", .image = "route_rows", .threads = 128, .dynamic = 76032, .opt_in = true }, .usage = .{ .{ .regs = 31, .static = 0, .bound = 128 }, .{ .regs = 40, .static = 0, .bound = 128 }, .{ .regs = 40, .static = 0, .bound = 128 }, .{ .regs = 35, .static = 0, .bound = 128 }, .{ .regs = 37, .static = 0, .bound = 128 } } },
-+    .{ .launch = .{ .name = "route_rows tf_route_logits", .symbol = "tf_route_logits", .image = "route_rows", .threads = 128, .dynamic = 26112 }, .usage = .{ .{ .regs = 31, .static = 0, .bound = 128 }, .{ .regs = 33, .static = 0, .bound = 128 }, .{ .regs = 33, .static = 0, .bound = 128 }, .{ .regs = 44, .static = 0, .bound = 128 }, .{ .regs = 44, .static = 0, .bound = 128 } } },
-+    .{ .launch = .{ .name = "route_rows tf_route_logits_few", .symbol = "tf_route_logits_few", .image = "route_rows", .threads = 128, .dynamic = 76032, .opt_in = true }, .usage = .{ .{ .regs = 31, .static = 0, .bound = 128 }, .{ .regs = 34, .static = 0, .bound = 128 }, .{ .regs = 34, .static = 0, .bound = 128 }, .{ .regs = 39, .static = 0, .bound = 128 }, .{ .regs = 39, .static = 0, .bound = 128 } } },
+@@ -32,8 +32,8 @@ pub const cuda = @import("flashnext_cuda_records.zig").cuda ++ [_]CudaRecord{
+     .{ .launch = .{ .name = "route_rows tf_route_logits", .symbol = "tf_route_logits", .image = "route_rows", .threads = 128, .dynamic = 26112 }, .usage = .{ .{ .regs = 32, .static = 0, .bound = 128 }, .{ .regs = 39, .static = 0, .bound = 128 }, .{ .regs = 39, .static = 0, .bound = 128 }, .{ .regs = 35, .static = 0, .bound = 128 }, .{ .regs = 34, .static = 0, .bound = 128 } } },
+     .{ .launch = .{ .name = "route_rows tf_route_logits_few", .symbol = "tf_route_logits_few", .image = "route_rows", .threads = 128, .dynamic = 76032, .opt_in = true }, .usage = .{ .{ .regs = 31, .static = 0, .bound = 128 }, .{ .regs = 40, .static = 0, .bound = 128 }, .{ .regs = 40, .static = 0, .bound = 128 }, .{ .regs = 35, .static = 0, .bound = 128 }, .{ .regs = 37, .static = 0, .bound = 128 } } },
      .{ .launch = .{ .name = "route_rows tf_route_topk", .symbol = "tf_route_topk", .image = "route_rows", .threads = 128 }, .usage = .{ .{ .regs = 39, .static = 64, .bound = 128 }, .{ .regs = 39, .static = 64, .bound = 128 }, .{ .regs = 39, .static = 64, .bound = 128 }, .{ .regs = 36, .static = 64, .bound = 128 }, .{ .regs = 36, .static = 64, .bound = 128 } } },
 -    .{ .launch = .{ .name = "route_rows tf_route_logits_spread", .symbol = "tf_route_logits_spread", .image = "route_rows", .threads = 32, .dynamic = 76032, .opt_in = true }, .usage = .{ .{ .regs = 44, .static = 0, .bound = 32 }, .{ .regs = 50, .static = 0, .bound = 32 }, .{ .regs = 46, .static = 0, .bound = 32 }, .{ .regs = 40, .static = 0, .bound = 32 }, .{ .regs = 40, .static = 0, .bound = 32 } } },
 -    .{ .launch = .{ .name = "route_rows tf_route_topk_plan", .symbol = "tf_route_topk_plan", .image = "route_rows", .threads = 1024 }, .usage = .{ .{ .regs = 36, .static = 13184, .bound = 1024 }, .{ .regs = 36, .static = 13184, .bound = 1024 }, .{ .regs = 36, .static = 13184, .bound = 1024 }, .{ .regs = 50, .static = 13184, .bound = 1024 }, .{ .regs = 50, .static = 13184, .bound = 1024 } } },
-+    .{ .launch = .{ .name = "route_rows tf_route_logits_spread", .symbol = "tf_route_logits_spread", .image = "route_rows", .threads = 256 }, .usage = .{ .{ .regs = 64, .static = 3584, .bound = 256 }, .{ .regs = 64, .static = 3584, .bound = 256 }, .{ .regs = 64, .static = 3584, .bound = 256 }, .{ .regs = 62, .static = 3584, .bound = 256 }, .{ .regs = 62, .static = 3584, .bound = 256 } } },
++    .{ .launch = .{ .name = "route_rows tf_route_logits_spread", .symbol = "tf_route_logits_spread", .image = "route_rows", .threads = 32 }, .usage = .{ .{ .regs = 64, .static = 0, .bound = 32 }, .{ .regs = 86, .static = 0, .bound = 32 }, .{ .regs = 80, .static = 0, .bound = 32 }, .{ .regs = 80, .static = 0, .bound = 32 }, .{ .regs = 74, .static = 0, .bound = 32 } } },
 +    .{ .launch = .{ .name = "route_rows tf_route_topk_plan", .symbol = "tf_route_topk_plan", .image = "route_rows", .threads = 1024 }, .usage = .{ .{ .regs = 38, .static = 13184, .bound = 1024 }, .{ .regs = 40, .static = 13184, .bound = 1024 }, .{ .regs = 40, .static = 13184, .bound = 1024 }, .{ .regs = 58, .static = 13184, .bound = 1024 }, .{ .regs = 58, .static = 13184, .bound = 1024 } } },
      .{ .launch = .{ .name = "norms tf_rms_rows_bf16", .symbol = "tf_rms_rows_bf16", .image = "norms", .threads = 256 }, .usage = .{ .{ .regs = 79, .static = 32, .bound = 256 }, .{ .regs = 79, .static = 32, .bound = 256 }, .{ .regs = 79, .static = 32, .bound = 256 }, .{ .regs = 80, .static = 32, .bound = 256 }, .{ .regs = 80, .static = 32, .bound = 256 } } },
      .{ .launch = .{ .name = "norms tf_rms_rows", .symbol = "tf_rms_rows", .image = "norms", .threads = 1024 }, .usage = .{ .{ .regs = 32, .static = 132, .bound = 1024 }, .{ .regs = 46, .static = 132, .bound = 1024 }, .{ .regs = 46, .static = 132, .bound = 1024 }, .{ .regs = 45, .static = 132, .bound = 1024 }, .{ .regs = 45, .static = 132, .bound = 1024 } } },
@@ -1220,6 +1200,52 @@ index 318a8ef..843d445 100644
      }
  
      /// e4m3 [n, k] of one expert as int32 [n/32][k/32][32][2][4]: lane (gq, t)'s half h, tile j (fp8/experts.py pack).
+diff --git a/zig/src/cuda/qmmf.zig b/zig/src/cuda/qmmf.zig
+index bf22ac8..3bf7b75 100644
+--- a/zig/src/cuda/qmmf.zig
++++ b/zig/src/cuda/qmmf.zig
+@@ -186,6 +186,7 @@ pub const Lane = struct {
+     half_n: ?@import("qmmf_half.zig").Set = null, // TF_QMMF_HALF_BN: FP4, FP8 and FP8G half tiles too
+     half_below: usize = half_below_default,
+     shared_down: [4]Function = undefined,
++    intra8_sk8: ?[2]Function = null,
+     /// Output columns from which this lane fuses a split-K cluster call; 0 keeps its original schedule.
+     fuse_split_n: usize = 0,
+     fuse_s: [2][2][2]Function = undefined, // by halfModeIndex, Out, row tile 16 then 32: the fused form at decode rows
+@@ -212,6 +213,7 @@ pub const Lane = struct {
+             l.f32_fns[mi] = try loadTiles(mod, mode, true);
+         }
+         for (&l.reduce, reduce_symbols) |*f, name| f.* = try mod.function(name);
++        l.intra8_sk8 = .{ try mod.function("tf_qmmf_bf16_intra8_sk8_bf16"), try mod.function("tf_qmmf_bf16_intra8_sk8_f32") };
+         inline for (.{ Mode.mxfp8, Mode.bf16 }, 0..) |mode, mi| inline for (.{ false, true }, 0..) |wide, oi| inline for (.{ false, true }, 0..) |cl, ci| {
+             const f = try mod.function(halfSymbol(mode, cl, wide));
+             try f.allowDynamicShared(halfShared(mode));
+@@ -300,6 +302,25 @@ pub const Lane = struct {
+         const hn = if (l.half_n != null) @import("qmmf_half.zig").index(w.mode) else null;
+         const half = (hm != null or hn != null) and p.bm == 16 and !p.fused and !fs and rows_t * ((w.n + bn - 1) / bn) * p.sk < l.half_below;
+         const f = if (k32) l.prompt_k32.?[@backingInt(out)] else if (prompt) l.prompt.?[@backingInt(out)][@intFromBool(p.fused)] else if (half) (if (hm) |i| l.half[i] else l.half_n.?[hn.?])[@backingInt(out)][@intFromBool(p.cluster)] else if (fs) (if (p.bm == 64) set[6] else l.fuse_s[hm.?][@backingInt(out)][@intFromBool(p.bm == 32)]) else if (p.fused) set[6] else set[ti * 2 + @intFromBool(p.cluster)];
++        if (l.intra8_sk8) |intra| {
++            if (w.mode == .bf16 and m <= 8 and p.sk == 8 and !p.fused and !fs and !prompt and w.n >= 1280 and w.n % 8 == 0 and (w.k / group) % 8 == 0) {
++                var ia: launch_.Args = .{};
++                ia.add(x);
++                ia.add(w.codes);
++                ia.add(w.scale);
++                ia.add(y);
++                ia.add(@as(i32, @intCast(m)));
++                ia.add(@as(i32, @intCast(w.n)));
++                ia.add(@as(i32, @intCast(w.k)));
++                ia.add(@as(i32, @intCast(if (m == 1) w.k else ldx)));
++                try launch_.launch(intra[@backingInt(out)], .{
++                    .grid = .{ .x = @intCast(w.n / 8), .y = 1, .z = 1 },
++                    .block = .{ .x = 256, .y = 1, .z = 1 },
++                    .pdl = l.pdl,
++                }, s, &ia);
++                return;
++            }
++        }
+         const cols: usize = if (prompt) 128 else if (half) 32 else bn;
+         const band = @max(1, @min(rows_t, (12 << 20) / (bm * w.k * 2)));
+         var args: launch_.Args = .{};
 diff --git a/zig/src/cuda/qmmf_shared.zig b/zig/src/cuda/qmmf_shared.zig
 index c881221..dbf482b 100644
 --- a/zig/src/cuda/qmmf_shared.zig
@@ -1233,7 +1259,7 @@ index c881221..dbf482b 100644
  }
  
 diff --git a/zig/src/cuda/route_rows.zig b/zig/src/cuda/route_rows.zig
-index e150e7d..f9ca94c 100644
+index e150e7d..9f13c8c 100644
 --- a/zig/src/cuda/route_rows.zig
 +++ b/zig/src/cuda/route_rows.zig
 @@ -18,8 +18,8 @@ pub const most_picks = 128;
@@ -1269,7 +1295,7 @@ index e150e7d..f9ca94c 100644
          a.add(out);
          for ([_]usize{ rows, d, e }) |v| a.add(@as(i32, @intCast(v)));
 -        try launch_.launch(g.spread_fn, .{ .grid = .{ .x = 1, .y = @intCast((e + 7) / 8), .z = 1 }, .block = .{ .x = 32 }, .shared = spread_shared }, s, &a);
-+        try launch_.launch(g.spread_fn, .{ .grid = .{ .x = 1, .y = @intCast((e + 7) / 8), .z = 1 }, .block = .{ .x = 256 }, .shared = spread_shared, .pdl = g.pdl }, s, &a);
++        try launch_.launch(g.spread_fn, .{ .grid = .{ .x = 1, .y = @intCast((e + 7) / 8), .z = 1 }, .block = .{ .x = 32 }, .shared = spread_shared, .pdl = g.pdl }, s, &a);
      }
  
      /// topkPlan's plan: picks as a rank's ids into `own` (`local` from `first`; null: as picked), `tile`-pair items.
@@ -1283,7 +1309,7 @@ index e150e7d..f9ca94c 100644
  
      /// Each row's top_k of its first `experts` logits into picks and weights [rows, slots]; `shared`: slot top_k too.
 diff --git a/zig/src/families/flashnext/cuda_batch.zig b/zig/src/families/flashnext/cuda_batch.zig
-index e1e66d5..12839b1 100644
+index e1e66d5..cb7b4e6 100644
 --- a/zig/src/families/flashnext/cuda_batch.zig
 +++ b/zig/src/families/flashnext/cuda_batch.zig
 @@ -293,7 +293,7 @@ pub fn Pass(comptime Tri: type) type {
@@ -1304,6 +1330,20 @@ index e1e66d5..12839b1 100644
                      if (!fused) {
                          const chunks = cdiv(@min(ends, wt.dense_keys), 512);
                          try self.tri.attnChunks(at.q + r0 * qr, kc, vc, pos, s.po, s.pm, s.pl, s.qids, s.qnk, s.qspr, m, h, chunks, true, pg);
+@@ -447,11 +447,12 @@ pub fn Pass(comptime Tri: type) type {
+             const pairs = n * s.slots;
+             try self.copy(keep.moe_x, s.mixed, n * dims * 2);
+             const plan: cuda.grouped.Plan = .{ .members = s.members, .items = s.items, .counts = s.counts, .rank = s.rank, .hist = s.hist };
++            const pre_side = if (lw.native_experts) |*native| try @import("cuda_batch_side.zig").forkPreRoute(self, native, n, pairs) else null;
+             const routed = try @import("cuda_route_fused.zig").route(self, lw, n, plan); // TF_FLASHNEXT_ROUTE_FUSED
+             try self.copy(keep.moe_ids, s.picks, pairs * 4);
+             try self.copy(keep.moe_wts, s.wts, pairs * 4);
+             const e = experts_n + 1;
+-            if (lw.native_experts) |*native| return @import("cuda_moe_slot16.zig").run(self, native, n, pairs, plan, routed, keep.moe_branch == 0);
++            if (lw.native_experts) |*native| return @import("cuda_moe_slot16.zig").runPre(self, native, n, pairs, plan, routed, keep.moe_branch == 0, pre_side);
+             if (n >= 64) {
+                 // prompt rows on 64-pair factored tiles, expert_rows' bits
+                 try self.k.router.route(self.stream, s.picks, pairs, e, tk.fexp_tile, plan);
 diff --git a/zig/src/families/flashnext/cuda_batch_kernels.zig b/zig/src/families/flashnext/cuda_batch_kernels.zig
 index f522af1..9c2a68c 100644
 --- a/zig/src/families/flashnext/cuda_batch_kernels.zig
@@ -1352,27 +1392,108 @@ index 381d428..ee69dd6 100644
  }
  
  /// rows x width 16-bit columns from src (src_pitch values a row) to dst (dst_pitch); dst 0: none.
+diff --git a/zig/src/families/flashnext/cuda_batch_side.zig b/zig/src/families/flashnext/cuda_batch_side.zig
+index a7b1727..7e2f592 100644
+--- a/zig/src/families/flashnext/cuda_batch_side.zig
++++ b/zig/src/families/flashnext/cuda_batch_side.zig
+@@ -15,6 +15,7 @@ pub fn on() bool {
+ pub const Side = struct {
+     stream: cuda.Stream,
+     fork: cuda.Event,
++    quant: cuda.Event,
+     join: cuda.Event,
+ 
+     pub fn init(d: *const cuda.Driver) !Side {
+@@ -22,16 +23,24 @@ pub const Side = struct {
+         errdefer st.deinit();
+         var f = try cuda.Event.init(d, false);
+         errdefer f.deinit();
+-        return .{ .stream = st, .fork = f, .join = try cuda.Event.init(d, false) };
++        var q = try cuda.Event.init(d, false);
++        errdefer q.deinit();
++        return .{ .stream = st, .fork = f, .quant = q, .join = try cuda.Event.init(d, false) };
+     }
+ 
+     pub fn deinit(x: *Side) void {
+         x.join.deinit();
++        x.quant.deinit();
+         x.fork.deinit();
+         x.stream.deinit();
+     }
+ };
+ 
++pub const PreRoute = struct {
++    side: Side,
++    quant_ready: bool = false,
++};
++
+ /// The shared expert over the pass's `n` rows on `st`: gate and up from the MoE input, SwiGLU, down, into y's slot.
+ pub fn run(pass: anytype, st: cuda.Stream, native: anytype, n: usize) !void {
+     const s = pass.s;
+@@ -64,6 +73,34 @@ pub fn down(pass: anytype, st: cuda.Stream, input: u64, native: anytype, n: usiz
+     try glue.sharedScatter(st, s.shared_out, s.y, n, dims, s.slots);
+ }
+ 
++/// Before routing (one GPU, decode/verify): fork ck.quant4 (when eligible) and the shared expert onto the side
++/// stream while the router and top-k plan run on pass.stream. Reads only s.mixed; writes disjoint buffers and y's
++/// shared slot (y is never cleared on world == 1), so every output bit is identical.
++pub fn forkPreRoute(pass: anytype, native: anytype, n: usize, pairs: usize) !?PreRoute {
++    const x = pass.s.side orelse return null;
++    if (native.rank != 0 or native.world != 1 or pass.hooks.prompt) return null;
++    if (@import("cuda_zero_slice.zig").clearsY(native.world, native.rank)) return null;
++    try x.fork.record(pass.stream);
++    try x.stream.wait(x.fork);
++    var quant_ready = false;
++    if (native.tfq3 == null and native.experts.format == .nvfp4) {
++        if (native.experts.ck) |*f| {
++            if (n < cuda.ck.prompt_tokens) {
++                if (pass.k.ck) |*ck_k| {
++                    const act = pass.s.moe_act;
++                    const rows = act + std.mem.alignForward(usize, cuda.ck.rowsBytes(pairs, native.experts.width), 256);
++                    try ck_k.quant4(x.stream, pass.s.mixed, dims, n, dims, f.up_act, rows);
++                    try x.quant.record(x.stream);
++                    quant_ready = true;
++                }
++            }
++        }
++    }
++    try run(pass, x.stream, native, n);
++    try x.join.record(x.stream);
++    return .{ .side = x, .quant_ready = quant_ready };
++}
++
+ /// After y is cleared: the shared expert forked onto the side stream (one GPU, not a prompt fill), or null.
+ pub fn fork(pass: anytype, native: anytype, n: usize) !?Side {
+     const x = pass.s.side orelse return null;
 diff --git a/zig/src/families/flashnext/cuda_ck_experts.zig b/zig/src/families/flashnext/cuda_ck_experts.zig
-index fbdf06d..e32de65 100644
+index fbdf06d..5b7c3d4 100644
 --- a/zig/src/families/flashnext/cuda_ck_experts.zig
 +++ b/zig/src/families/flashnext/cuda_ck_experts.zig
-@@ -135,12 +135,12 @@ pub fn load(a: std.mem.Allocator, d: *const cuda.Driver, store: anytype, prefix:
+@@ -135,12 +135,20 @@ pub fn load(a: std.mem.Allocator, d: *const cuda.Driver, store: anytype, prefix:
  }
  
  /// The routed pairs of an n-row pass: the layer's rows to NVFP4 once, SwiGLU up to NVFP4 pair rows, fp32 down into y.
 -pub fn run(self: anytype, owned: *const routed.Owned, f: *const Factors, picks: u64, n: usize, pairs: usize, plan: cuda.grouped.Plan) !void {
 -    return runOut(self, owned, f, picks, n, pairs, plan, self.s.y, @import("cuda_moe_slot16.zig").on(self));
 +pub fn run(self: anytype, owned: *const routed.Owned, f: *const Factors, picks: u64, n: usize, pairs: usize, plan: cuda.grouped.Plan, routed_plan: bool) !void {
-+    return runOut(self, owned, f, picks, n, pairs, plan, self.s.y, @import("cuda_moe_slot16.zig").on(self), routed_plan);
++    return runOutPre(self, owned, f, picks, n, pairs, plan, self.s.y, @import("cuda_moe_slot16.zig").on(self), routed_plan, null);
++}
++
++pub fn runPre(self: anytype, owned: *const routed.Owned, f: *const Factors, picks: u64, n: usize, pairs: usize, plan: cuda.grouped.Plan, routed_plan: bool, quant_ev: ?cuda.Event) !void {
++    return runOutPre(self, owned, f, picks, n, pairs, plan, self.s.y, @import("cuda_moe_slot16.zig").on(self), routed_plan, quant_ev);
  }
  
  /// Routed pairs into `out` (fp32 or bf16); TF_FLASHNEXT_MOE_FP4 runs the TMA prompt path.
 -pub fn runOut(self: anytype, owned: *const routed.Owned, f: *const Factors, picks: u64, n: usize, pairs: usize, plan: cuda.grouped.Plan, out: u64, y_bf16: bool) !void {
 +pub fn runOut(self: anytype, owned: *const routed.Owned, f: *const Factors, picks: u64, n: usize, pairs: usize, plan: cuda.grouped.Plan, out: u64, y_bf16: bool, routed_plan: bool) !void {
++    return runOutPre(self, owned, f, picks, n, pairs, plan, out, y_bf16, routed_plan, null);
++}
++
++pub fn runOutPre(self: anytype, owned: *const routed.Owned, f: *const Factors, picks: u64, n: usize, pairs: usize, plan: cuda.grouped.Plan, out: u64, y_bf16: bool, routed_plan: bool, quant_ev: ?cuda.Event) !void {
      const s = self.s;
      const k = &(self.k.ck orelse return error.PrecisionNotBuilt);
      const l = view(owned, f);
-@@ -170,7 +170,7 @@ pub fn runOut(self: anytype, owned: *const routed.Owned, f: *const Factors, pick
+@@ -170,12 +178,16 @@ pub fn runOut(self: anytype, owned: *const routed.Owned, f: *const Factors, pick
      }
      std.debug.assert(!y_bf16);
      const pt: usize = if (prompt) ck.prompt_tile else 16;
@@ -1381,6 +1502,16 @@ index fbdf06d..e32de65 100644
      const items = cuda.grouped.maxItems(pairs, owned.count + 1, pt);
      // moe_act holds down's NVFP4 pair rows, then the layer's NVFP4 rows (both far under its bf16 pair rows)
      const act = s.moe_act;
+     const rows = act + std.mem.alignForward(usize, ck.rowsBytes(pairs, owned.width), 256);
+-    try k.quant4(self.stream, s.mixed, wt.dims, n, wt.dims, l.up_act, rows);
++    if (quant_ev) |ev| {
++        try self.stream.wait(ev);
++    } else {
++        try k.quant4(self.stream, s.mixed, wt.dims, n, wt.dims, l.up_act, rows);
++    }
+     try k.swigluUp(self.stream, l, rows, n, wt.slots, plan, pairs, act, items, prompt);
+     try k.swigluDown(self.stream, l, act, pairs, n, plan, out, items, prompt);
+ }
 diff --git a/zig/src/families/flashnext/cuda_draft_draw.zig b/zig/src/families/flashnext/cuda_draft_draw.zig
 index 4ef9e04..37a20e3 100644
 --- a/zig/src/families/flashnext/cuda_draft_draw.zig
@@ -1512,19 +1643,42 @@ index 8344ae3..d0ba083 100644
              4 => {
                  ptrs(&a, &.{ h, hout, pss, branch, inj });
 diff --git a/zig/src/families/flashnext/cuda_moe_native.zig b/zig/src/families/flashnext/cuda_moe_native.zig
-index a2709a6..13957bf 100644
+index a2709a6..d89d91c 100644
 --- a/zig/src/families/flashnext/cuda_moe_native.zig
 +++ b/zig/src/families/flashnext/cuda_moe_native.zig
-@@ -34,7 +34,7 @@ pub fn run(self: anytype, native: *const mixed.Owned, n: usize, pairs: usize, pl
+@@ -13,13 +13,17 @@ const experts_n = wt.experts_n;
+ 
+ /// moeBlockKeep's native layer: each routed pair's fp32 row into y [pairs, dims], the shared slot's on rank 0.
+ pub fn run(self: anytype, native: *const mixed.Owned, n: usize, pairs: usize, plan: cuda.grouped.Plan, routed: bool) !void {
++    return runPre(self, native, n, pairs, plan, routed, null);
++}
++
++pub fn runPre(self: anytype, native: *const mixed.Owned, n: usize, pairs: usize, plan: cuda.grouped.Plan, routed: bool, pre_side: ?shared.PreRoute) !void {
+     // routed: tf_route_topk_plan wrote the own picks and the plan already (cuda_route_fused.zig)
+     const s = self.s;
+     if (native.tfq3) |*tl| {
+         const tk = if (self.k.tfq3) |*t| t else return error.UnsupportedQuantization;
+         const y_bytes = exchange.clearedRows(native.world, n) * s.slots * dims * 4;
+         if (zs.clearsY(native.world, native.rank)) try self.stream.d.check(self.stream.d.api.cuMemsetD8Async(s.y, 0, y_bytes, self.stream.handle), "cuMemsetD8Async");
+-        const side = try shared.fork(self, native, n);
++        const side = if (pre_side) |ps| ps.side else try shared.fork(self, native, n);
+         const sl: u32 = @intCast(s.slots);
+         try tk.moe(self.stream, tl.layer, s.mixed, dims, s.picks, sl, s.y, sl, n, sl - 1, 0.0, 1, true);
+         if (side != null) try shared.join(self, side, native, n) else try @import("cuda_shared_split.zig").run(self, native, n);
+@@ -32,9 +36,10 @@ pub fn run(self: anytype, native: *const mixed.Owned, n: usize, pairs: usize, pl
+     const picks = if (native.world == 1) s.picks else if (routed) s.picks_ep else try ownPicks(self, s.picks, s.picks_ep, pairs, owned.first, owned.count);
+     const y_bytes = exchange.clearedRows(native.world, n) * s.slots * dims * 4;
      if (zs.clearsY(native.world, native.rank)) try self.stream.d.check(self.stream.d.api.cuMemsetD8Async(s.y, 0, y_bytes, self.stream.handle), "cuMemsetD8Async");
-     const side = try shared.fork(self, native, n);
+-    const side = try shared.fork(self, native, n);
++    const side = if (pre_side) |ps| ps.side else try shared.fork(self, native, n);
++    const quant_ev: ?cuda.Event = if (pre_side) |ps| (if (ps.quant_ready) ps.side.quant else null) else null;
      switch (owned.format) {
 -        .nvfp4 => if (owned.ck) |*f| try @import("cuda_ck_experts.zig").run(self, owned, f, picks, n, pairs, plan) else {
-+        .nvfp4 => if (owned.ck) |*f| try @import("cuda_ck_experts.zig").run(self, owned, f, picks, n, pairs, plan, routed) else {
++        .nvfp4 => if (owned.ck) |*f| try @import("cuda_ck_experts.zig").runPre(self, owned, f, picks, n, pairs, plan, routed, quant_ev) else {
              const pt = nvfp4_tile.size(self.k, n);
              if (!routed) try self.k.router.route(self.stream, picks, pairs, e, pt, plan);
              const items = cuda.grouped.maxItems(pairs, e, pt);
-@@ -78,7 +78,7 @@ pub fn fp8(k: *const Kernels, stream: cuda.Stream, picks: u64, x: u64, layer: cu
+@@ -78,7 +83,7 @@ pub fn fp8(k: *const Kernels, stream: cuda.Stream, picks: u64, x: u64, layer: cu
  /// The tile the fused router (cuda_route_fused.zig) plans n rows by: NVFP4 only, else null.
  pub fn routeTile(k: *const Kernels, owned: anytype, n: usize) ?usize {
      return switch (owned.format) {
@@ -1533,6 +1687,24 @@ index a2709a6..13957bf 100644
          else => null,
      };
  }
+diff --git a/zig/src/families/flashnext/cuda_moe_slot16.zig b/zig/src/families/flashnext/cuda_moe_slot16.zig
+index 99a2936..b25e85c 100644
+--- a/zig/src/families/flashnext/cuda_moe_slot16.zig
++++ b/zig/src/families/flashnext/cuda_moe_slot16.zig
+@@ -41,8 +41,12 @@ pub fn on(pass: anytype) bool {
+ 
+ /// moeBlockKeep's native layer: the form decided (`plain`: nothing keeps the branch), then the experts.
+ pub fn run(pass: anytype, native: anytype, n: usize, pairs: usize, plan: cuda.grouped.Plan, routed: bool, plain: bool) !void {
++    return runPre(pass, native, n, pairs, plan, routed, plain, null);
++}
++
++pub fn runPre(pass: anytype, native: anytype, n: usize, pairs: usize, plan: cuda.grouped.Plan, routed: bool, plain: bool, pre_side: ?@import("cuda_batch_side.zig").PreRoute) !void {
+     pass.slot16 = plain and eligible(pass, native, n);
+-    return @import("cuda_moe_native.zig").run(pass, native, n, pairs, plan, routed);
++    return @import("cuda_moe_native.zig").runPre(pass, native, n, pairs, plan, routed, pre_side);
+ }
+ 
+ /// The pending MoE write-back over rows [r0, r0 + n): the bf16 form (mode 3) or the fp32 slots (mode 2).
 diff --git a/zig/src/families/flashnext/cuda_mtp.zig b/zig/src/families/flashnext/cuda_mtp.zig
 index 70b48b2..5c560ca 100644
 --- a/zig/src/families/flashnext/cuda_mtp.zig
@@ -1786,19 +1958,6 @@ index 066322c..f11923e 100644
      }
  };
  
-diff --git a/zig/tests/cuda/contract_route_rows.zig b/zig/tests/cuda/contract_route_rows.zig
-index cc62e11..cf90077 100644
---- a/zig/tests/cuda/contract_route_rows.zig
-+++ b/zig/tests/cuda/contract_route_rows.zig
-@@ -95,7 +95,7 @@ pub const Logits = struct {
-         const r = self.route;
-         switch (kind) {
-             .wide => try cuda.launch.launch(r.wide_fn, .{ .grid = .{ .x = @intCast((sh.n + 63) / 64), .y = @intCast((sh.rows + 127) / 128) }, .block = .{ .x = 256 }, .shared = rr.wide_shared }, self.rig.s, &a),
--            .spread => try cuda.launch.launch(r.spread_fn, .{ .grid = .{ .x = @intCast((sh.rows + 15) / 16), .y = @intCast((sh.n + 7) / 8) }, .block = .{ .x = 32 }, .shared = rr.spread_shared }, self.rig.s, &a),
-+            .spread => try cuda.launch.launch(r.spread_fn, .{ .grid = .{ .x = @intCast((sh.rows + 15) / 16), .y = @intCast((sh.n + 7) / 8) }, .block = .{ .x = 256 }, .shared = rr.spread_shared }, self.rig.s, &a),
-             .few => try cuda.launch.launch(r.few_fn, .{ .grid = .{ .x = @intCast((sh.rows + 15) / 16), .y = @intCast((sh.n + 31) / 32) }, .block = .{ .x = 128 }, .shared = rr.few_shared }, self.rig.s, &a),
-             .logits => try cuda.launch.launch(r.logits_fn, .{ .grid = .{ .x = @intCast((sh.rows + 15) / 16), .y = @intCast((sh.n + 31) / 32) }, .block = .{ .x = 128 }, .shared = rr.many_shared }, self.rig.s, &a),
-         }
 -- 
 2.43.0
 
