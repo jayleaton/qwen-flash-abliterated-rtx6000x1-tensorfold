@@ -1,20 +1,21 @@
-From c3afba9caa61e94b0a348ef423c1ed9713b4f3e8 Mon Sep 17 00:00:00 2001
+From ca51ef64639ef6612f8acdb4370ad1d9e3fa5b46 Mon Sep 17 00:00:00 2001
 From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
 Date: Tue, 1 Dec 2026 18:46:14 +0000
 Subject: [PATCH] flashnext: faster bit-exact SM12x decode (fused router, ck
  experts, PDL)
 
-- Reuse TF_FLASHNEXT_ROUTE_FUSED plans inside checkpoint NVFP4 decode experts
-  and lower tf_ck4_down_f32_skip_few to TJ=2 (64 regs, 2x occupancy) with
-  unified zero-SMEM __ldg loads across SM120 and SM121.
-- Replace tf_route_logits_spread with a zero-SMEM direct __ldg MMA kernel
-  and add a 1-warp-per-row warp-shuffle path for NE <= 512 in
-  tf_route_topk_plan (bit-exact with float64 and route-rows contracts).
+- Reuse TF_FLASHNEXT_ROUTE_FUSED plans inside checkpoint NVFP4 decode experts,
+  lower tf_ck4_down_f32_skip_few to TJ=2 (64 regs, 2x occupancy) with UR=4 on
+  both few-row SwiGLU/down kernels, and unify zero-SMEM __ldg loads across SM120/SM121.
+- Replace tf_route_logits_spread with a bit-exact zero-SMEM direct __ldg MMA kernel
+  (matching tf_route_logits_few/wide K-sum order bit-for-bit across all row counts)
+  and add a 1-warp-per-row warp-shuffle path for NE <= 512 in tf_route_topk_plan.
 - Overlap weight prefetching and valid-row normalization in fn_hcn_down_act.
 - Enable SM12x Programmatic Dependent Launch (PDL) across FlashNext decode
   qmmf lanes, shared_down, hcn readout, fused router, and checkpoint experts.
+- Update kernel-contract register usage records for SM12x.
 ---
- zig/kernels/cuda/ck_experts.cu                |  40 +++--
+ zig/kernels/cuda/ck_experts.cu                |  38 +++--
  zig/kernels/cuda/flashnext_hcn.cuh            |   2 +
  zig/kernels/cuda/flashnext_hcn_decode.cuh     |  26 ++--
  zig/kernels/cuda/route_rows.cu                | 138 +++++++++++++++++-
@@ -28,10 +29,10 @@ Subject: [PATCH] flashnext: faster bit-exact SM12x decode (fused router, ck
  .../families/flashnext/cuda_moe_native.zig    |   4 +-
  .../flashnext/cuda_readout_decode.zig         |   3 +-
  .../families/flashnext/cuda_tile_kernels.zig  |   2 +
- 14 files changed, 217 insertions(+), 54 deletions(-)
+ 14 files changed, 216 insertions(+), 53 deletions(-)
 
 diff --git a/zig/kernels/cuda/ck_experts.cu b/zig/kernels/cuda/ck_experts.cu
-index 0e68154..d9872fb 100644
+index 0e68154..3db28a9 100644
 --- a/zig/kernels/cuda/ck_experts.cu
 +++ b/zig/kernels/cuda/ck_experts.cu
 @@ -57,6 +57,7 @@ extern "C" __global__ void __launch_bounds__(128)
@@ -126,12 +127,11 @@ index 0e68154..d9872fb 100644
  // SwiGLU experts (gate and up n8 tiles paired) to down's NVFP4 rows, and fp32 down, dropping the skipped expert.
 -TF_CK4S(tf_ck4_swiglu_nvfp4, 2, 8, 1)
 -TF_CK4S(tf_ck4_down_f32_skip, 0, 8, 1)
--TF_CK4S(tf_ck4_swiglu_nvfp4_few, 2, 4, 4)
--TF_CK4S(tf_ck4_down_f32_skip_few, 0, 4, 4)
 +TF_CK4S(tf_ck4_swiglu_nvfp4, 2, 8, 2)
 +TF_CK4S(tf_ck4_down_f32_skip, 0, 8, 2)
-+TF_CK4S(tf_ck4_swiglu_nvfp4_few, 2, 4, 2)
-+TF_CK4S(tf_ck4_down_f32_skip_few, 0, 2, 2)
+ TF_CK4S(tf_ck4_swiglu_nvfp4_few, 2, 4, 4)
+-TF_CK4S(tf_ck4_down_f32_skip_few, 0, 4, 4)
++TF_CK4S(tf_ck4_down_f32_skip_few, 0, 2, 4)
  
  namespace tf_ck4 {
  
@@ -394,7 +394,7 @@ index 1d910d2..b88b083 100644
  };
  
 diff --git a/zig/src/core/contract/registry.zig b/zig/src/core/contract/registry.zig
-index 04943c9..373c06d 100644
+index 04943c9..cb1235b 100644
 --- a/zig/src/core/contract/registry.zig
 +++ b/zig/src/core/contract/registry.zig
 @@ -32,8 +32,8 @@ pub const cuda = @import("flashnext_cuda_records.zig").cuda ++ [_]CudaRecord{
@@ -414,8 +414,8 @@ index 04943c9..373c06d 100644
      .{ .launch = .{ .name = "qmmf reduce_kernel<true>", .symbol = "_ZN7tf_qmmf13reduce_kernelILb1EEEvPKfPvxif", .image = "qmmf", .threads = 256 }, .usage = .{ .{ .regs = 32, .static = 0, .bound = 0 }, .{ .regs = 36, .static = 0, .bound = 0 }, .{ .regs = 36, .static = 0, .bound = 0 }, .{ .regs = 40, .static = 0, .bound = 0 }, .{ .regs = 40, .static = 0, .bound = 0 } } },
 -    .{ .launch = .{ .name = "ck tf_ck4_up_relu2_few", .symbol = "tf_ck4_up_relu2_few", .image = "ck_experts", .threads = 128, .min_sm = 120 }, .usage = .{ .{ .regs = 19, .static = 0, .bound = 128 }, .{ .regs = 19, .static = 0, .bound = 128 }, .{ .regs = 19, .static = 0, .bound = 128 }, .{ .regs = 125, .static = 0, .bound = 128 }, .{ .regs = 125, .static = 0, .bound = 128 } } },
 -    .{ .launch = .{ .name = "ck tf_ck4_down_f32_few", .symbol = "tf_ck4_down_f32_few", .image = "ck_experts", .threads = 128, .min_sm = 120 }, .usage = .{ .{ .regs = 24, .static = 0, .bound = 128 }, .{ .regs = 24, .static = 0, .bound = 128 }, .{ .regs = 24, .static = 0, .bound = 128 }, .{ .regs = 128, .static = 0, .bound = 128 }, .{ .regs = 128, .static = 0, .bound = 128 } } },
-+    .{ .launch = .{ .name = "ck tf_ck4_up_relu2_few", .symbol = "tf_ck4_up_relu2_few", .image = "ck_experts", .threads = 128, .min_sm = 120 }, .usage = .{ .{ .regs = 19, .static = 0, .bound = 128 }, .{ .regs = 19, .static = 0, .bound = 128 }, .{ .regs = 19, .static = 0, .bound = 128 }, .{ .regs = 86, .static = 0, .bound = 128 }, .{ .regs = 86, .static = 0, .bound = 128 } } },
-+    .{ .launch = .{ .name = "ck tf_ck4_down_f32_few", .symbol = "tf_ck4_down_f32_few", .image = "ck_experts", .threads = 128, .min_sm = 120 }, .usage = .{ .{ .regs = 24, .static = 0, .bound = 128 }, .{ .regs = 24, .static = 0, .bound = 128 }, .{ .regs = 24, .static = 0, .bound = 128 }, .{ .regs = 86, .static = 0, .bound = 128 }, .{ .regs = 86, .static = 0, .bound = 128 } } },
++    .{ .launch = .{ .name = "ck tf_ck4_up_relu2_few", .symbol = "tf_ck4_up_relu2_few", .image = "ck_experts", .threads = 128, .min_sm = 120 }, .usage = .{ .{ .regs = 19, .static = 0, .bound = 128 }, .{ .regs = 19, .static = 0, .bound = 128 }, .{ .regs = 19, .static = 0, .bound = 128 }, .{ .regs = 96, .static = 0, .bound = 128 }, .{ .regs = 96, .static = 0, .bound = 128 } } },
++    .{ .launch = .{ .name = "ck tf_ck4_down_f32_few", .symbol = "tf_ck4_down_f32_few", .image = "ck_experts", .threads = 128, .min_sm = 120 }, .usage = .{ .{ .regs = 24, .static = 0, .bound = 128 }, .{ .regs = 24, .static = 0, .bound = 128 }, .{ .regs = 24, .static = 0, .bound = 128 }, .{ .regs = 96, .static = 0, .bound = 128 }, .{ .regs = 96, .static = 0, .bound = 128 } } },
      .{ .launch = .{ .name = "mamba tf_nemo_scan", .symbol = "tf_nemo_scan", .image = "nemotron_mamba", .threads = 128 }, .usage = .{ .{ .regs = 138, .static = 41088, .bound = 128 }, .{ .regs = 144, .static = 41088, .bound = 128 }, .{ .regs = 144, .static = 41088, .bound = 128 }, .{ .regs = 116, .static = 41088, .bound = 128 }, .{ .regs = 116, .static = 41088, .bound = 128 } } },
      .{ .launch = .{ .name = "rank_sum tf_rank_sum", .symbol = "tf_rank_sum", .image = "rank_sum", .threads = 256 }, .usage = .{ .{ .regs = 32, .static = 0, .bound = 256 }, .{ .regs = 40, .static = 0, .bound = 256 }, .{ .regs = 40, .static = 0, .bound = 256 }, .{ .regs = 40, .static = 0, .bound = 256 }, .{ .regs = 40, .static = 0, .bound = 256 } } },
      .{ .launch = .{ .name = "vit vision_kernel<80, 8> (RADIO)", .symbol = vision80_symbol, .image = "prefill_attention", .threads = 256, .dynamic = 45056 }, .usage = .{ .{ .regs = 143, .static = 0, .bound = 256 }, .{ .regs = 143, .static = 0, .bound = 256 }, .{ .regs = 143, .static = 0, .bound = 256 }, .{ .regs = 122, .static = 0, .bound = 256 }, .{ .regs = 122, .static = 0, .bound = 256 } } },
