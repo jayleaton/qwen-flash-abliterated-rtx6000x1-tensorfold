@@ -1,0 +1,302 @@
+{
+ "schema": 1,
+ "kind": "bench",
+ "testkit": "0.4.4",
+ "kit": "49a083939974785c9b5ccdd899c7dd6e6ddd359c",
+ "dev": false,
+ "recipe": "qwen-flash-abliterated-rtx6000x1",
+ "hardware": "rtx6000x1",
+ "engine": {
+  "name": "cuda",
+  "rev": "1a3a10d9194c58decd228ce3084f1ccae885a26a",
+  "tree": "51a06d86950278176a7a28d24e0e54926ec446a6",
+  "series": 49
+ },
+ "written": "2026-12-02T11:26:58Z",
+ "mock": false,
+ "arms": {
+  "optimised": {
+   "target": "optimised",
+   "profile": "optimised",
+   "ranks": 1,
+   "args": [
+    "--context",
+    "16384",
+    "--parallel",
+    "12"
+   ],
+   "env": {
+    "TF_FLASHNEXT_KEPT": "host",
+    "TF_FLASHNEXT_GDN_SPLIT": "1",
+    "TF_FLASHNEXT_CHUNK_SOLO": "8192",
+    "TF_FLASHNEXT_ATTN_LANES": "1",
+    "TF_FLASHNEXT_ROLL_BATCH": "1",
+    "TF_FLASHNEXT_ROUTE_FUSED": "1",
+    "TF_FLASHNEXT_READOUT_DECODE": "1",
+    "TF_FLASHNEXT_MOE_RT4": "1"
+   },
+   "experiments": {},
+   "prompt_cache_gib": "engine default",
+   "binary": {
+    "md5": "e53d285c695fd2932f498365dafdfe8b",
+    "sha256": "2d708b38b6e3e7cf491d255d29f772b7407c636478d78cc84e66377a5aed6007"
+   }
+  },
+  "default": {
+   "target": "default",
+   "profile": "default",
+   "ranks": 1,
+   "args": [
+    "--context",
+    "16384",
+    "--parallel",
+    "16"
+   ],
+   "env": {
+    "TF_FLASHNEXT_KEPT": "device"
+   },
+   "experiments": {},
+   "prompt_cache_gib": "engine default",
+   "binary": {
+    "md5": "e53d285c695fd2932f498365dafdfe8b",
+    "sha256": "2d708b38b6e3e7cf491d255d29f772b7407c636478d78cc84e66377a5aed6007"
+   }
+  },
+  "default-control": {
+   "target": "default",
+   "profile": "default",
+   "ranks": 1,
+   "args": [
+    "--context",
+    "16384",
+    "--parallel",
+    "16"
+   ],
+   "env": {
+    "TF_FLASHNEXT_KEPT": "device"
+   },
+   "experiments": {},
+   "prompt_cache_gib": "engine default",
+   "binary": {
+    "md5": "e53d285c695fd2932f498365dafdfe8b",
+    "sha256": "2d708b38b6e3e7cf491d255d29f772b7407c636478d78cc84e66377a5aed6007"
+   }
+  }
+ },
+ "order": [
+  "default-control",
+  "optimised",
+  "default",
+  "default",
+  "optimised",
+  "default-control"
+ ],
+ "cells": [
+  "decode.code.x1",
+  "decode.chat.x1",
+  "decode.code.x16",
+  "decode.chat.x16",
+  "cold.8192"
+ ],
+ "bar": 0.03,
+ "samples": [
+  {
+   "arm": "default-control",
+   "metrics": {
+    "decode.code.x1": 217.4675724339104,
+    "decode.chat.x1": 155.12461804177173,
+    "decode.code.x16": 1110.1,
+    "decode.chat.x16": 973.9,
+    "cold.8192": 7814
+   },
+   "hashes": {
+    "decode.code.x1": "80a5e186a17c",
+    "decode.chat.x1": "9b016afeff58",
+    "decode.code.x16": "80a5e186a17cb9dc1076cb5d158c82af51f32c9bac886f98686b4ab94cb67878",
+    "decode.chat.x16": "9b016afeff58e4538488e656b81e05ae3cc07661d9ce6f842d38f10b9388b2e5"
+   },
+   "unequal": 0,
+   "problems": [],
+   "boot_s": 117.10623301699525,
+   "bench_s": 29.231523925991496,
+   "clients_s": 29.225996751949424,
+   "cell_s": 147.1595916299848,
+   "cache": "not dropped (permission denied)",
+   "salt": "b6a006057c6e-01"
+  },
+  {
+   "arm": "optimised",
+   "metrics": {
+    "decode.code.x1": 233.43333529056528,
+    "decode.chat.x1": 163.773373988874,
+    "decode.code.x16": 1056.2,
+    "decode.chat.x16": 828.8,
+    "cold.8192": 9539
+   },
+   "hashes": {
+    "decode.code.x1": "80a5e186a17c",
+    "decode.chat.x1": "9b016afeff58",
+    "decode.code.x16": "80a5e186a17cb9dc1076cb5d158c82af51f32c9bac886f98686b4ab94cb67878",
+    "decode.chat.x16": "9b016afeff58e4538488e656b81e05ae3cc07661d9ce6f842d38f10b9388b2e5"
+   },
+   "unequal": 0,
+   "problems": [],
+   "boot_s": 119.09493687801296,
+   "bench_s": 29.002548385993578,
+   "clients_s": 28.997872283973265,
+   "cell_s": 149.26719090002007,
+   "cache": "not dropped (permission denied)",
+   "salt": "b6a006057c6e-02"
+  },
+  {
+   "arm": "default",
+   "metrics": {
+    "decode.code.x1": 231.26191953429972,
+    "decode.chat.x1": 161.572408588779,
+    "decode.code.x16": 1114.6,
+    "decode.chat.x16": 974.3,
+    "cold.8192": 7933
+   },
+   "hashes": {
+    "decode.code.x1": "80a5e186a17c",
+    "decode.chat.x1": "9b016afeff58",
+    "decode.code.x16": "80a5e186a17cb9dc1076cb5d158c82af51f32c9bac886f98686b4ab94cb67878",
+    "decode.chat.x16": "9b016afeff58e4538488e656b81e05ae3cc07661d9ce6f842d38f10b9388b2e5"
+   },
+   "unequal": 0,
+   "problems": [],
+   "boot_s": 118.08757870300906,
+   "bench_s": 28.753103838011157,
+   "clients_s": 28.74833502896945,
+   "cell_s": 147.7079026819847,
+   "cache": "not dropped (permission denied)",
+   "salt": "b6a006057c6e-03"
+  },
+  {
+   "arm": "default",
+   "metrics": {
+    "decode.code.x1": 232.22134636552963,
+    "decode.chat.x1": 161.3418524733535,
+    "decode.code.x16": 1118.2,
+    "decode.chat.x16": 987.6,
+    "cold.8192": 7943
+   },
+   "hashes": {
+    "decode.code.x1": "80a5e186a17c",
+    "decode.chat.x1": "9b016afeff58",
+    "decode.code.x16": "80a5e186a17cb9dc1076cb5d158c82af51f32c9bac886f98686b4ab94cb67878",
+    "decode.chat.x16": "9b016afeff58e4538488e656b81e05ae3cc07661d9ce6f842d38f10b9388b2e5"
+   },
+   "unequal": 0,
+   "problems": [],
+   "boot_s": 118.08684008498676,
+   "bench_s": 28.655830687988782,
+   "clients_s": 28.65103276199079,
+   "cell_s": 147.66352520199143,
+   "cache": "not dropped (permission denied)",
+   "salt": "b6a006057c6e-04"
+  },
+  {
+   "arm": "optimised",
+   "metrics": {
+    "decode.code.x1": 233.7240405245924,
+    "decode.chat.x1": 163.949667067232,
+    "decode.code.x16": 1061.4,
+    "decode.chat.x16": 829.2,
+    "cold.8192": 9560
+   },
+   "hashes": {
+    "decode.code.x1": "80a5e186a17c",
+    "decode.chat.x1": "9b016afeff58",
+    "decode.code.x16": "80a5e186a17cb9dc1076cb5d158c82af51f32c9bac886f98686b4ab94cb67878",
+    "decode.chat.x16": "9b016afeff58e4538488e656b81e05ae3cc07661d9ce6f842d38f10b9388b2e5"
+   },
+   "unequal": 0,
+   "problems": [],
+   "boot_s": 120.08306696399814,
+   "bench_s": 29.002243586000986,
+   "clients_s": 28.996379800024442,
+   "cell_s": 150.0025482249912,
+   "cache": "not dropped (permission denied)",
+   "salt": "b6a006057c6e-05"
+  },
+  {
+   "arm": "default-control",
+   "metrics": {
+    "decode.code.x1": 220.29573058454363,
+    "decode.chat.x1": 155.91916656364538,
+    "decode.code.x16": 1077.2,
+    "decode.chat.x16": 946.2,
+    "cold.8192": 7734
+   },
+   "hashes": {
+    "decode.code.x1": "80a5e186a17c",
+    "decode.chat.x1": "9b016afeff58",
+    "decode.code.x16": "80a5e186a17cb9dc1076cb5d158c82af51f32c9bac886f98686b4ab94cb67878",
+    "decode.chat.x16": "9b016afeff58e4538488e656b81e05ae3cc07661d9ce6f842d38f10b9388b2e5"
+   },
+   "unequal": 0,
+   "problems": [],
+   "boot_s": 126.10512934401049,
+   "bench_s": 29.758697365992703,
+   "clients_s": 29.75337474499247,
+   "cell_s": 156.98196660500253,
+   "cache": "not dropped (permission denied)",
+   "salt": "b6a006057c6e-06"
+  }
+ ],
+ "verdict": {
+  "a": "optimised",
+  "b": "default",
+  "bar": 0.03,
+  "verdict": "worse",
+  "quick": false,
+  "primary": "decode.code.x1",
+  "means": {
+   "default-control": {
+    "decode.code.x1": 218.88165150922703,
+    "decode.chat.x1": 155.52189230270855,
+    "decode.code.x16": 1093.65,
+    "decode.chat.x16": 960.05,
+    "cold.8192": 7774
+   },
+   "optimised": {
+    "decode.code.x1": 233.57868790757885,
+    "decode.chat.x1": 163.861520528053,
+    "decode.code.x16": 1058.8000000000002,
+    "decode.chat.x16": 829.0,
+    "cold.8192": 9549.5
+   },
+   "default": {
+    "decode.code.x1": 231.74163294991467,
+    "decode.chat.x1": 161.45713053106624,
+    "decode.code.x16": 1116.4,
+    "decode.chat.x16": 980.95,
+    "cold.8192": 7938
+   }
+  },
+  "change": {
+   "decode.code.x1": -0.007864822660494819,
+   "decode.chat.x1": -0.014673304563746825,
+   "decode.code.x16": 0.05440120891575351,
+   "decode.chat.x16": 0.18329312424607958,
+   "cold.8192": -0.16875229069584796
+  },
+  "control": "default-control",
+  "control_drift": {
+   "decode.code.x1": 0.013004964919506534,
+   "decode.chat.x1": 0.005122001471485893,
+   "decode.code.x16": -0.02963696964237439,
+   "decode.chat.x16": -0.028442345209980457,
+   "cold.8192": -0.010238034297414877
+  },
+  "problems": []
+ },
+ "seconds": 899.276,
+ "capabilities": {
+  "tensorfold-native": {
+   "schema": 1,
+   "version": "0.0.0"
+  }
+ }
+}

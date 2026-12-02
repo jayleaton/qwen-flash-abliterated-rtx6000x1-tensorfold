@@ -42,11 +42,15 @@ session — and measuring 3,111 / 3,055 tok/s on a GB10; details in the
 
 | Machine | Configuration | code x1 | chat x1 | concurrent code | concurrent chat |
 | --- | --- | ---: | ---: | ---: | ---: |
-| **1x RTX PRO 6000** (550 W) | `default` (16K x 16) | **266.6** | **185.3** | **1,345.6** (x16) | **1,199.5** (x16) |
+| **1x RTX PRO 6000** (600 W) | `default` (16K x 16) | **231.7** | **161.5** | **1,116.4** (x16) | **981.0** (x16) |
 | **1x DGX Spark (GB10)** | 64K x 4 (prefill stack) | **55.8** | **41.1** | **164.3** (x4) | **130.8** (x4) |
 
+The RTX PRO 6000 row is `recipe bench optimised default` on `main` (engine tree `51a06d86`, kit `49a0839`, 600 W,
+2026-12-02; [receipt](qwen-flash-abliterated-rtx6000x1/receipts/rtx6000x1/bench-main-readme.json)). The RUNBOOK's R3
+(266.6 / 185.3 / 1,345.6 / 1,199.5) ran on a rented host at 550 W; R3's own engine measures the same as `main` on
+this host (code x1 230.3 against 231.1, same tokens), so the difference is the host, not the engine or the cap.
 For scale, the earlier one-GPU reference on NVIDIA's NVFP4 pack ran code x1 at 291 and cold 8K at 8,818 tok/s at
-600 W; different hosts and power caps are context, not a regression. The DGX Spark row is the ABBA mean from the
+600 W, on another host. The DGX Spark row is the ABBA mean from the
 same run as the 3,105 / 3,055 tok/s prefill numbers above (MTP drafting 4.34 tokens/round on code and 2.91 on chat).
 
 ### Quality and abliteration
