@@ -36,7 +36,7 @@ draft head on.
 
 | Machine / SKU | Power | Topology | TP/PP | Target | decode.code.x1 | decode.chat.x1 | decode.code.x16 | decode.chat.x16 | cold.8192 | cold.32768 | cold.131072 | % of roof | Verdict | Receipt |
 | --- | ---: | --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- | --- | --- |
-| 1x NVIDIA RTX PRO 6000 Blackwell Server Edition | 600 W | single | TP=1 PP=1 | `default` | 231.6 (+0.0%) | 197.7 (+0.0%) | 1359.8 (+0.0%) | 1243.0 (+0.0%) | 13881.2 (+0.0%) | 14419.8 (+0.0%) | 14062.2 (+0.0%) | prefill 41.5% / decode 145.2% | no difference | [bench-receipt.json](qwen-flash-abliterated-rtx6000x1/receipts/rtx6000x1/bench-receipt.json) |
+| 1x NVIDIA RTX PRO 6000 Blackwell Server Edition | 600 W | single | TP=1 PP=1 | `default` | 230.7 (+0.0%) | 196.5 (+0.0%) | 1344.7 (+0.0%) | 1231.7 (+0.0%) | 13785.0 (+0.0%) | 14385.8 (+0.0%) | 14024.2 (+0.0%) | prefill 41.3% / decode 144.6% | no difference | [bench-receipt.json](qwen-flash-abliterated-rtx6000x1/receipts/rtx6000x1/bench-receipt.json) |
 
 ### Score card
 
@@ -55,53 +55,70 @@ draft head on.
 Decode "% of roof" counts every emitted token as one full read of the active weights. MTP drafting emits several
 tokens a weight pass, so decode can pass 100%.
 
-#### Before / after vs `main` (1x RTX PRO 6000, 600 W, same-session 7-cell ABBA)
+#### Before / after vs `main` (1x RTX PRO 6000, 600 W, same host)
 
-| Configuration | Window | decode.code.x1 | decode.chat.x1 | decode.code.x16 | decode.chat.x16 | cold.8192 | cold.32768 | cold.131072 |
+*PR dependency:* `#42` depends on `#54` (`#54` lands first, correcting `main`'s README from rented-host 550 W
+`266.6 / 185.3 / 1,345.6 / 1,199.5` to same-host 600 W `231.7 / 161.5 / 1,116.4 / 981.0 / 7,938` via
+`bench-main-readme.json`; `#42` rebases once after `#54 -> #51 -> #52` merge). All `default` numbers below cite the
+committed `recipe bench` receipt above (`bench-receipt.json`), not standalone ABBA runs.
+
+*Like-for-like caveat:* The new `default` changes both the engine kernels and the served profile (`--precision
+checkpoint`, the prefill/decode kernel stack, `262K x 16` paged KV, `--vision`, and 32 GiB RAM + NVMe prompt cache vs
+`main`'s `16K x 16` `--precision full` `default`), so the bottom row reflects combined profile + kernel gains. The
+same-config `16K x 16` row isolates pure kernel gains on `#42`'s engine (`cf2e9ef4`) under `main`'s exact flags.
+
+| Configuration | Window / mode | decode.code.x1 | decode.chat.x1 | decode.code.x16 | decode.chat.x16 | cold.8192 | cold.32768 | cold.131072 |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `main` `default` (`--precision full`, `KEPT=device`) | 16K x 16 | 234.2 | 163.1 | 1,120.8 | 951.6 | 7,890.0 | 8,577.9† | 8,170.6† |
-| Earlier `moe-fp4` promotion (before decode series) | 16K x 12 | 225.3 | 161.7 | 930.1 | 770.8 | ~14,536 | ~14,388 | - |
-| **New `default` (`cf2e9ef4`, `--vision`, prompt cache on)** | **262K x 16** | **234.7** *(+0.2%)* | **197.4** *(+21.1%)* | **1,338.2** *(+19.4%)* | **1,231.7** *(+29.4%)* | **14,457.4** *(+83.2%)* | **14,522.0** *(+69.3%)* | **14,099.1** *(+72.6%)* |
+| `main` `default` (`#54` receipt, `51a06d86`, `--precision full`, `KEPT=device`) | 16K x 16 | 231.7 | 161.5 | 1,116.4 | 981.0 | 7,938.0 | 8,577.9† | 8,170.6† |
+| `#42` engine (`cf2e9ef4`) at `main`'s exact `default` flags *(same-config kernel delta)* | 16K x 16 | **242.3** *(+4.6%)* | **171.4** *(+6.1%)* | **1,150.6** *(+3.1%)* | **1,033.1** *(+5.3%)* | 7,899.0 *(-0.5%)* | - | - |
+| **New `default` (`bench-receipt.json`, `cf2e9ef4`, `--precision checkpoint`, `--vision`, prompt cache on)** | **262K x 16** | **230.7** *(-0.4%)* | **196.5** *(+21.7%)* | **1,344.7** *(+20.4%)* | **1,231.7** *(+25.6%)* | **13,785.0** *(+73.7%)* | **14,385.8** *(+67.7%)* | **14,024.2** *(+71.6%)* |
 
-*† `main`'s shipped `default` serves a 16K window and cannot run 32K or 128K; `main`'s 32K and 128K rows come from
-same-session `--context 139264 --parallel 1` (`KEPT=device`) on the `main` binary.* On `decode.code.x1`, per-round
-GPU latency dropped **-20.3%** (`18.60 -> 14.82 ms`). In the official 7-cell `recipe bench` receipt above
-(`no_regression: PASS` against `main` at the 3% bar, 6/6 arms `unequal=0`), `default` scores `code.x1 231.6`,
-`chat.x1 197.7` (+21.3%), `code.x16 1,359.8` (+21.5%), `chat.x16 1,243.0` (+30.7%), `cold.8192 13,881.2` (+76.1%),
-`cold.32768 14,419.8` (+68.1%), and `cold.131072 14,062.2` (+72.1%).
+*† `main`'s shipped `default` serves a 16K window and cannot run 32K or 128K; `main`'s 32K and 128K baselines come from
+same-session `--context 139264 --parallel 1` (`KEPT=device`) on the `main` binary.*
+
+*Note on `cold.8192` (`13,785` receipt vs `14,457` standalone ABBA vs `main`'s `14,536` README):*
+- `main`'s prior README `14,536` was `moe-fp4` at `64K x 4` with prompt cache off (`--prompt-cache-gib 0`, rented host);
+  on this host `main` reproduces `13,359` on `moe-fp4` and `7,938` on `default` (`16K x 16`, `#54`).
+- The ~4.6% gap between `bench-receipt.json` (`13,785.0`) and our standalone ABBA (`14,457.4`) comes from harness
+  methodology: `recipe bench` takes the median of 5 distinct salted cold prompts per cell (`COLD_REPEATS = 5`, with
+  `first` + `repeated` + `concurrent` writing prompt states to the 32 GiB RAM + NVMe cache) starting immediately after
+  `/health` while `TF_FLASHNEXT_TABLE_WARM` is still warming the 51 GB PLE n-gram table in host RAM, whereas the
+  standalone ABBA waited for `TABLE_WARM` to finish and ran 1 cold prompt per cell. By `cold.32768` (`14,385.8` vs
+  `14,522.0`, -0.9%) and `cold.131072` (`14,024.2` vs `14,099.1`, -0.5%) the two agree within 1%.
 
 #### Attribution (1x RTX PRO 6000, 600 W)
 
 | Step | code.x1 | chat.x1 | code.x16 | chat.x16 | cold.8192 | cold.32768 | cold.131072 | Key change |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
-| `main` `default` (16K x 16, `--precision full`) | 234.2 | 163.1 | 1,120.8 | 951.6 | 7,890 | 8,578† | 8,171† | Baseline (`code_gap50 18.60 ms`, `tpc 4.20`, `tools 8/8`) |
-| + `moe-fp4` prefill stack (`--precision checkpoint`, 16K x 12) | 225.3 | 161.7 | 930.1 | 770.8 | ~14,536 | ~14,388 | - | Prefill +84%, x16 decode regressed -17% to -23%, `GDN_WY` v3.1 dropped `tools` to 7/8 |
+| `main` `default` (`#54` receipt, 16K x 16, `--precision full`) | 231.7 | 161.5 | 1,116.4 | 981.0 | 7,938 | 8,578† | 8,171† | Same-host baseline (`code_gap50 18.60 ms`, `tpc 4.20`, `tools 8/8`) |
+| + `#42` engine (`cf2e9ef4`) at `main`'s exact `16K x 16` flags | 242.3 | 171.4 | 1,150.6 | 1,033.1 | 7,899 | - | - | Pure kernel delta: +3.1% to +6.1% decode, flat cold 8K (`unequal=0`) |
+| + `moe-fp4` prefill stack (`--precision checkpoint`, 16K x 12) | 225.3 | 161.7 | 930.1 | 770.8 | ~13,359 | ~14,388 | - | Prefill +68%, x16 decode regressed -17% to -23%, `GDN_WY` v3.1 dropped `tools` to 7/8 |
 | + `patches/dynkv-x16` + `patches/attn-lanes-paged` (262K x 16, `--vision`) | 215.8 | 164.3 | 1,334.5 | 1,193.7 | 14,326 | 14,541 | - | Shared KV pool (1,430 pages), lazy vision (-0.68 GiB), `shared::cta` TMA (+4.03 GiB VRAM), paged `ATTN_LANES` (+43% to +55% x16) |
 | + 4 decode switches (`QMMF_HALF_BN`, `WINDOW_GRAPH_PARITY`, `GRAPH_TAIL`, `GATHER_EARLY`) + `TABLE_WARM` | 218.7 | 166.9 | 1,356.2 | 1,233.9 | 14,337 | 14,459 | - | Half-tile qmmf, graph tail, early gather, PLE table read-ahead |
 | + `patches/gdn-wy-v34` (exact FP32 front, 16-bit BF16x2 `pl3`, 3 `__syncwarp` fixes) | 223.1 | 189.1 | 1,306.4 | 1,203.2 | 14,457 | 14,522 | 14,099 | Restores **`tools 8/8 PASS`** and 0 racecheck hazards (`code_gap50 15.73 ms`, `tpc 3.51`) |
-| + `patches/decode-fast` (`ck4` `TJ=2`/`UR=4`, `fp8 sk4`, MTP `HeadKey` graph + async pinned D2H, stack mmap gather, pre-route `shared + quant4` overlap, intra-block `SK=8` `o_proj`, race-free SM12x PDL) | **234.7** | **197.4** | **1,338.2** | **1,231.7** | **14,457** | **14,522** | **14,099** | `code_gap50 15.73 -> 14.82 ms` (-0.91 ms/round, 100% bit-exact with `v3.4`); beats `main` on all 7/7 cells with **9/9 gate PASS** |
+| + `patches/decode-fast` (`intra8 SK=8`, pre-route `shared + quant4` overlap, `fp8 sk4`, MTP `HeadKey` graph, stack mmap gather, race-free SM12x PDL; **receipt**) | **230.7** | **196.5** | **1,344.7** | **1,231.7** | **13,785** | **14,386** | **14,024** | `code_gap50 15.73 -> 14.82 ms` (-0.91 ms/round, 100% bit-exact with `v3.4`); **9/9 gate PASS**, `unequal=0` |
 
 #### Comparison vs vLLM 0.34.0 & hardware roofline (1x RTX PRO 6000, 600 W, same weights)
 
 Measured on the same host and weights (`--engram-config '{"disk_offload": true}'`, `--gpu-memory-utilization 0.92`,
-FlashInfer + CUTLASS NVFP4 MoE autotuned cache active; cold prompts with `--no-enable-prefix-caching`). Prefill
-roof uses measured `roofbench` ceilings (BF16 466 / FP8 932 / FP4 1,863 TFLOPS, DRAM 1,538 GB/s); decode roof uses
-`bytes / 1,538 GB/s` (MTP 1+3 verify round ceiling `333.3 tok/s` x1, `1,591.5 tok/s` x16; single-token ceiling
-`149.9` x1, `904.8` x16):
+FlashInfer + CUTLASS NVFP4 MoE autotuned cache active; cold prompts with `--no-enable-prefix-caching`). TensorFold
+column cites the official `bench-receipt.json` numbers above. Prefill roof uses measured `roofbench` ceilings (BF16 466
+/ FP8 932 / FP4 1,863 TFLOPS, DRAM 1,538 GB/s); decode roof uses `bytes / 1,538 GB/s` (MTP 1+3 verify round ceiling
+`333.3 tok/s` x1, `1,591.5 tok/s` x16; single-token ceiling `149.9` x1, `904.8` x16):
 
-| Cell | vLLM 0.34.0 (best TP=1) | **TensorFold `default`** (262K x 16, `--vision`) | Hardware Roof (measured) | **% of roof** | **x vLLM** |
+| Cell | vLLM 0.34.0 (best TP=1) | **TensorFold `default`** (`bench-receipt.json`, 262K x 16, `--vision`) | Hardware Roof (measured) | **% of roof** | **x vLLM** |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| `decode.code.x1` | 154.4 *(64K x 16 MTP k=2)* | **234.7** *(bench 231.6)* | 333.3 MTP *(149.9 1-tok)* | **70.4%** *(156.6% 1-tok)* | **1.52x** |
-| `decode.chat.x1` | 132.4 *(64K x 16 MTP k=2)* | **197.4** *(bench 197.7)* | 333.3 MTP *(149.9 1-tok)* | **59.2%** *(131.7% 1-tok)* | **1.49x** |
-| `decode.code.x16` | 753.4 *(64K x 16 MTP k=2)* | **1,338.2** *(bench 1,359.8)* | 1,591.5 MTP *(904.8 1-tok)* | **84.1%** *(147.9% 1-tok)* | **1.78x** |
-| `decode.chat.x16` | 624.1 *(64K x 16 MTP k=2)* | **1,231.7** *(bench 1,243.0)* | 1,591.5 MTP *(904.8 1-tok)* | **77.4%** *(136.1% 1-tok)* | **1.97x** |
-| `cold.8192` | 12,356.4 *(139K x 2 LM-only)* | **14,457.4** *(bench 13,881.2)* | 37,408 | **38.6%** | **1.17x** |
-| `cold.32768` | 11,873.3 *(139K x 2 LM-only)* | **14,522.0** *(bench 14,419.8)* | 37,127 | **39.1%** | **1.22x** |
-| `cold.131072` | 11,827.0 *(139K x 2 LM-only)* | **14,099.1** *(bench 14,062.2)* | 36,645 | **38.5%** | **1.19x** |
+| `decode.code.x1` | 154.4 *(64K x 16 MTP k=2)* | **230.7** | 333.3 MTP *(149.9 1-tok)* | **69.2%** *(153.9% 1-tok)* | **1.49x** |
+| `decode.chat.x1` | 132.4 *(64K x 16 MTP k=2)* | **196.5** | 333.3 MTP *(149.9 1-tok)* | **59.0%** *(131.1% 1-tok)* | **1.48x** |
+| `decode.code.x16` | 753.4 *(64K x 16 MTP k=2)* | **1,344.7** | 1,591.5 MTP *(904.8 1-tok)* | **84.5%** *(148.6% 1-tok)* | **1.78x** |
+| `decode.chat.x16` | 624.1 *(64K x 16 MTP k=2)* | **1,231.7** | 1,591.5 MTP *(904.8 1-tok)* | **77.4%** *(136.1% 1-tok)* | **1.97x** |
+| `cold.8192` | 12,356.4 *(139K x 2 LM-only)* | **13,785.0** | 37,408 | **36.9%** | **1.12x** |
+| `cold.32768` | 11,873.3 *(139K x 2 LM-only)* | **14,385.8** | 37,127 | **38.7%** | **1.21x** |
+| `cold.131072` | 11,827.0 *(139K x 2 LM-only)* | **14,024.2** | 36,645 | **38.3%** | **1.19x** |
 
 vLLM 0.34.0 OOMs at `262K x 16` (both with vision on: max 227K, and with `--language-model-only`: max 205K).
 TensorFold `default` boots `262K x 16` with `--vision` on a single 96 GB card (10.50 GiB shared KV pool, 3.9+ GiB
-headroom) and clears vLLM 0.34.0 by **1.17x–1.22x** on cold prefill (8K–128K) and **1.49x–1.97x** on decode.
+headroom) and clears vLLM 0.34.0 by **1.12x–1.21x** on cold prefill (8K–128K) and **1.48x–1.97x** on decode.
 
 ### 1x DGX Spark (GB10, `beta`)
 
