@@ -499,12 +499,12 @@ eval as main (`moe-fp4` MMLU 83.5, HumanEval 82.5; `fast` 85.5, 82.5); a 30-minu
 requests, none failed). A GB10 gains +2.0% cold 8K and +2.1% 32K, tokens unchanged: its longer pass hides most of the
 gather. About 43 ms remain at layer 1: the gather's reads miss the page cache and its sort is serial.
 
-## The read-out down on staged tiles
+## The read-out on staged tiles
 
-`patches/hc-down` (always on, bit for bit) runs the fused read-out's down on 48- or 96-row by 168-column tiles, H and
-weights staged by cp.async, the cheaper waves' tile picked: 0.34 ms a call at 8K rows against 0.50-0.55 on a 6000.
-Cold 8K A B B A: `moe-fp4` 14,659 and 14,673 to 15,059 and 15,059 (+2.7%), `fast` +1.9%; decode, hashes and gates as main.
-A GB10 gains +3.6% cold 8K and +3.5% 32K, tokens unchanged; a 30-minute `moe-fp4` soak is stable (1,908 requests).
+`patches/hc-down` and `patches/hc-up` (always on, bit for bit) stage the read-out's tiles. The down runs 48/96 x 168
+(0.34 ms at 8K rows against 0.50-0.55 on a 6000; `moe-fp4` cold 8K +2.7%); the up+mix runs 96 x 32 from 256 rows, a warp
+mixing its slice's four streams in registers with H prefetched to L2 (0.37 against 0.50 ms; `moe-fp4` cold 2K / 8K / 32K
++0.8 / +1.3 / +1.1%). Decode, hashes, parity, eval and soaks as main; a GB10 +3.6% and ~+1.5% cold 8K.
 
 ## The `moe-fp4` profile
 

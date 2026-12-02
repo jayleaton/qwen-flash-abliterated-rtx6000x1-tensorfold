@@ -1,0 +1,432 @@
+From fb9f8f3a304951a28e2718e49506c9810ce9eaa6 Mon Sep 17 00:00:00 2001
+From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
+Date: Tue, 1 Dec 2026 16:18:27 +0000
+Subject: [PATCH] flashnext cuda: the fused read-out up+mix on 96-row tiles
+ from 256 rows, each warp mixing its slice's streams
+
+fn_hcn_up3 lands a 48-row CTA's whole act tile and H columns before its first mma, holds every k-group's weight
+fragments in registers, and sums the four streams' gated terms through shared memory. fn_hcn_up96 (8 warps, 96 by 32)
+stages the weights' and act's half k-groups by cp.async over two stages; a warp owns one n8 slice of all four streams
+over 48 rows, so the gate, the normed stream and the four-stream sum stay in registers, and the H tile of the CTA 64
+launches ahead is prefetched into L2. The gate calls bsig as before: a per-CTA shared table filled by bsig runs no
+faster (8192 rows 0.374 ms, 512 rows 0.046) and a global one needs its own init launch. Below 256 rows the 96-row
+tile leaves the SMs short (64 rows 23 us against fn_hcn_up3's 17), so pickUp keeps fn_hcn_up3 there. Each output's
+mma order is upmix_body's: the contract gates pass bit for bit and the RAW control moves to fn_hcn_up96.
+On a 6000, the up+mix alone takes 0.37 ms at 8192 rows against fn_hcn_up3's 0.50, 0.11 at 2048 against 0.14; the
+fused read-out chain 724 us at 8192 rows against 819, 372 at 3072 against 398, 291 at 1536 against 308, 266 at 1024
+against 276 and 224 at 256 against 226.
+---
+ zig/kernels/cuda/contract_hcn_controls.cuh    |   6 +-
+ zig/kernels/cuda/flashnext_hcn.cu             |  10 +-
+ zig/kernels/cuda/flashnext_hcn.cuh            | 142 ++++++++++++++++++
+ .../core/contract/flashnext_tile_records.zig  |   1 +
+ .../families/flashnext/cuda_tile_kernels.zig  |  26 +++-
+ zig/src/families/flashnext/cuda_tiles.zig     |  25 ++-
+ zig/tests/cuda/contract_flashnext_hcn.zig     |  11 +-
+ zig/tests/cuda/flashnext_readout_fused.zig    |   5 +-
+ 8 files changed, 204 insertions(+), 22 deletions(-)
+
+diff --git a/zig/kernels/cuda/contract_hcn_controls.cuh b/zig/kernels/cuda/contract_hcn_controls.cuh
+index 63664ad..98760e5 100644
+--- a/zig/kernels/cuda/contract_hcn_controls.cuh
++++ b/zig/kernels/cuda/contract_hcn_controls.cuh
+@@ -1,4 +1,4 @@
+-// The fused read-out's planted controls: fn_hcn_down48 rounding toward zero, fn_hcn_up3 gating unrounded up rows.
++// The fused read-out's planted controls: fn_hcn_down48 rounding toward zero, fn_hcn_up96 gating unrounded up rows.
+ #pragma once
+ 
+ #include "flashnext_hcn.cuh"
+@@ -9,9 +9,9 @@ extern "C" __global__ void __launch_bounds__(hcn::DnShape<3, 1, 3>::THREADS, 1)
+     hcn::down_body<3, 1, 3, true>(H, PSS, SCALE, W, PART, M, N, K, SK, D, NC, SS, eps);
+ }
+ 
+-extern "C" __global__ void __launch_bounds__(256) tf_ctl_hcn_up3_raw(
++extern "C" __global__ void __launch_bounds__(hcn::Up96::THREADS, 2) tf_ctl_hcn_up96_raw(
+     const __nv_bfloat16* __restrict__ ACT, const uint2* __restrict__ W, const __nv_bfloat16* __restrict__ H,
+     const float* __restrict__ PSS, const float* __restrict__ SCALE, __nv_bfloat16* __restrict__ MIXED,
+     float* __restrict__ XSM, int M, int D, int NC, float eps) {
+-    hcn::upmix_body<3, 5, true>(ACT, W, H, PSS, SCALE, MIXED, XSM, M, D, NC, eps);
++    hcn::up96_body<true>(ACT, W, H, PSS, SCALE, MIXED, XSM, M, D, NC, eps);
+ }
+diff --git a/zig/kernels/cuda/flashnext_hcn.cu b/zig/kernels/cuda/flashnext_hcn.cu
+index 77aa8a6..63c61ba 100644
+--- a/zig/kernels/cuda/flashnext_hcn.cu
++++ b/zig/kernels/cuda/flashnext_hcn.cu
+@@ -1,4 +1,4 @@
+-// Flash Next's BF16 read-out prompt tiles: the down at two row tiles and the up+mix (flashnext_hcn.cuh's bodies).
++// Flash Next's BF16 read-out prompt tiles: the down and the up+mix at two row tiles each (flashnext_hcn.cuh's bodies).
+ #include "flashnext_hcn.cuh"
+ #include "flashnext_hcn_decode.cuh"
+ 
+@@ -14,6 +14,7 @@
+ HCN_DOWN(fn_hcn_down48, 3, 1, 3)
+ HCN_DOWN(fn_hcn_down96, 3, 2, 2)
+ 
++// the up+mix on 48 rows, and on 96 two CTAs an SM (hcn::Up96): tiles.pickUp takes the 96 from hcn_up96_from rows
+ extern "C" __global__ void __launch_bounds__(256) fn_hcn_up3(const __nv_bfloat16* __restrict__ ACT, const uint2* __restrict__ W,
+                                                              const __nv_bfloat16* __restrict__ H, const float* __restrict__ PSS,
+                                                              const float* __restrict__ SCALE, __nv_bfloat16* __restrict__ MIXED,
+@@ -21,6 +22,13 @@ extern "C" __global__ void __launch_bounds__(256) fn_hcn_up3(const __nv_bfloat16
+     hcn::upmix_body<3, 5>(ACT, W, H, PSS, SCALE, MIXED, XSM, M, D, NC, eps);
+ }
+ 
++extern "C" __global__ void __launch_bounds__(hcn::Up96::THREADS, 2) fn_hcn_up96(
++    const __nv_bfloat16* __restrict__ ACT, const uint2* __restrict__ W, const __nv_bfloat16* __restrict__ H,
++    const float* __restrict__ PSS, const float* __restrict__ SCALE, __nv_bfloat16* __restrict__ MIXED,
++    float* __restrict__ XSM, int M, int D, int NC, float eps) {
++    hcn::up96_body(ACT, W, H, PSS, SCALE, MIXED, XSM, M, D, NC, eps);
++}
++
+ // Decode rows (TF_FLASHNEXT_READOUT_DECODE): the up+mix a 16-row tile, and the down with the act and gates fused.
+ extern "C" __global__ void __launch_bounds__(256) fn_hcn_up1(const __nv_bfloat16* __restrict__ ACT, const uint2* __restrict__ W,
+                                                              const __nv_bfloat16* __restrict__ H, const float* __restrict__ PSS,
+diff --git a/zig/kernels/cuda/flashnext_hcn.cuh b/zig/kernels/cuda/flashnext_hcn.cuh
+index 6784951..bfd16c4 100644
+--- a/zig/kernels/cuda/flashnext_hcn.cuh
++++ b/zig/kernels/cuda/flashnext_hcn.cuh
+@@ -278,4 +278,146 @@ __device__ __forceinline__ void upmix_body(const __nv_bfloat16* __restrict__ ACT
+     }
+ }
+ 
++// up + mix on 96 x 32 tiles: a warp's n8 slice of all four streams mixed in registers, upmix_body's mma order
++struct Up96 {
++    static constexpr int MT = 3, BM = 96, THREADS = 256, KG = 5, K = KG * 64, SS = 4, ST = 2, PF = 64;
++    static constexpr int WB = SS * 4 * 512, STAGE = WB + BM * 64;  // per half k-group: 16 n8 halves, act's 64 bytes
++    static constexpr int MAIN = ST * STAGE;                        // later the mixed rows, BM * 33 floats
++    static constexpr int SMEM = MAIN + BM * SS * 4;
++    static_assert(MAIN >= BM * 33 * 4, "the mixed rows fit on the stages");
++};
++
++__device__ __forceinline__ void pf_l2(const void* p) { asm volatile("prefetch.global.L2 [%0];" ::"l"(p)); }
++
++// RAW gates the up rows before their bf16 rounding: the kernel contract's planted control, never an engine kernel
++template <bool RAW = false>
++__device__ __forceinline__ void up96_body(const __nv_bfloat16* __restrict__ ACT, const uint2* __restrict__ W,
++                                          const __nv_bfloat16* __restrict__ H, const float* __restrict__ PSS,
++                                          const float* __restrict__ SCALE, __nv_bfloat16* __restrict__ MIXED,
++                                          float* __restrict__ XSM, int M, int D, int NC, float eps) {
++    using S = Up96;
++    constexpr int MT = S::MT, BM = S::BM, NTH = S::THREADS, KG = S::KG, K = S::K, SS = S::SS, ST = S::ST, J = 2 * KG;
++    extern __shared__ __align__(128) unsigned char buf[];
++    float* rinv_s = reinterpret_cast<float*>(buf + S::MAIN);
++    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, g8 = lane >> 2, t4 = lane & 3;
++    const int dt = D / 32, m0 = (blockIdx.x / dt) * BM, d0 = (blockIdx.x % dt) * 32;
++    const int sl = warp & 3, rbase = (warp >> 2) * MT * 16;
++
++    auto load = [&](int j) {  // half k-group j = 2 g + hf: each stream's four n8 halves, the act rows' 32 columns
++        const int g = j >> 1, hf = j & 1;
++        unsigned char* p = buf + (j % ST) * S::STAGE;
++        for (int c = tid; c < SS * 4 * 32; c += NTH) {
++            const int s = c >> 7, t = (c >> 5) & 3, o = c & 31, c8 = s * D + d0 + t * 8;
++            const uint2* src = W + static_cast<size_t>(c8 >> 6) * KG * 1024 + ((c8 >> 3) & 7) * 128 + g * 1024 + hf * 64;
++            cp16z(p + s * 2048 + t * 512 + o * 16, reinterpret_cast<const unsigned char*>(src) + o * 16, true);
++        }
++        unsigned char* a = p + S::WB;
++        for (int c = tid; c < BM * 4; c += NTH) {
++            const int r = c >> 2, ch = c & 3, row = min(m0 + r, M - 1);
++            cp16z(a + r * 64 + (ch ^ ((r >> 1) & 3)) * 16, ACT + static_cast<size_t>(row) * K + g * 64 + hf * 32 + ch * 8,
++                  m0 + r < M);
++        }
++    };
++#pragma unroll
++    for (int s = 0; s < ST - 1; ++s) {
++        load(s);
++        commit();
++    }
++
++    // the lane's H pairs of its slice in every stream, read once; then the tile PF CTAs on, into L2
++    uint32_t hreg[MT][2][SS];
++#pragma unroll
++    for (int i = 0; i < MT; ++i)
++#pragma unroll
++        for (int h = 0; h < 2; ++h) {
++            const int row = min(m0 + rbase + i * 16 + g8 + 8 * h, M - 1);
++#pragma unroll
++            for (int s = 0; s < SS; ++s)
++                hreg[i][h][s] = __ldcs(reinterpret_cast<const unsigned int*>(H + static_cast<size_t>(row) * (SS * D) + s * D +
++                                                                             d0 + sl * 8 + 2 * t4));
++        }
++    if (blockIdx.x + S::PF < gridDim.x) {
++        const int nb = blockIdx.x + S::PF, pm0 = (nb / dt) * BM, pd0 = (nb % dt) * 32;
++        for (int c = tid; c < BM * SS * 2; c += NTH) {
++            const int r = c >> 3, s = (c >> 1) & 3, half = c & 1;
++            if (pm0 + r < M) pf_l2(H + static_cast<size_t>(pm0 + r) * (SS * D) + s * D + pd0 + half * 16);
++        }
++    }
++    for (int i = tid; i < BM * SS; i += NTH) rinv_s[i] = rinv_of(PSS, min(m0 + i / SS, M - 1), i % SS, NC, SS, D, eps);
++
++    float acc[MT][SS][4];
++#pragma unroll
++    for (int i = 0; i < MT; ++i)
++#pragma unroll
++        for (int s = 0; s < SS; ++s)
++#pragma unroll
++            for (int e = 0; e < 4; ++e) acc[i][s][e] = 0.0f;
++#pragma unroll 1
++    for (int j = 0; j < J; ++j) {
++        wait<ST - 2>();
++        __syncthreads();  // stage j landed for every thread, and stage j - 1 is free
++        if (j + ST - 1 < J) load(j + ST - 1);
++        commit();
++        const unsigned char* p = buf + (j % ST) * S::STAGE;
++#pragma unroll
++        for (int kk = 0; kk < 2; ++kk) {
++            uint32_t a[MT][4];
++#pragma unroll
++            for (int i = 0; i < MT; ++i) {
++                const int r = rbase + i * 16 + (lane & 7) + ((lane >> 3) & 1) * 8;
++                const int ch = kk * 2 + (lane >> 4);
++                ldmatrix4(a[i], p + S::WB + r * 64 + (ch ^ ((r >> 1) & 3)) * 16);
++            }
++            uint2 b[SS];
++#pragma unroll
++            for (int s = 0; s < SS; ++s) b[s] = *reinterpret_cast<const uint2*>(p + s * 2048 + sl * 512 + (kk * 32 + lane) * 8);
++#pragma unroll
++            for (int s = 0; s < SS; ++s)
++#pragma unroll
++                for (int i = 0; i < MT; ++i) mma(acc[i][s], a[i], b[s].x, b[s].y);
++        }
++    }
++    wait<0>();
++    __syncthreads();  // the stages are dead: their bytes now hold the mixed rows
++    float* mixed_s = reinterpret_cast<float*>(buf);
++    float2 sc[SS];
++#pragma unroll
++    for (int s = 0; s < SS; ++s) sc[s] = __ldg(reinterpret_cast<const float2*>(SCALE + s * D + d0 + sl * 8 + 2 * t4));
++#pragma unroll
++    for (int i = 0; i < MT; ++i)
++#pragma unroll
++        for (int h = 0; h < 2; ++h) {
++            const int rr = rbase + i * 16 + g8 + 8 * h;
++#pragma unroll
++            for (int q = 0; q < 2; ++q) {
++                float total = 0.0f;
++#pragma unroll
++                for (int s = 0; s < SS; ++s) {
++                    const uint32_t hp = hreg[i][h][s];
++                    const float hv = __uint_as_float(q ? (hp & 0xffff0000u) : (hp << 16));
++                    const float nv = rbf(__fmul_rn(__fmul_rn(hv, rinv_s[rr * SS + s]), q ? sc[s].y : sc[s].x));
++                    const float up = acc[i][s][2 * h + q];
++                    const float gate = RAW ? bsig(up) : bsig(rbf(up));
++                    total = __fadd_rn(total, rbf(__fmul_rn(gate, nv)));
++                }
++                mixed_s[rr * 33 + sl * 8 + 2 * t4 + q] = rbf(__fdiv_rn(total, static_cast<float>(SS)));
++            }
++        }
++    __syncthreads();
++    for (int c = tid; c < BM * 4; c += NTH) {
++        const int r = c >> 2, q = c & 3;
++        if (m0 + r >= M) continue;
++        __nv_bfloat16 o8[8];
++#pragma unroll
++        for (int k = 0; k < 8; ++k) o8[k] = __float2bfloat16_rn(mixed_s[r * 33 + q * 8 + k]);
++        *reinterpret_cast<uint4*>(MIXED + static_cast<size_t>(m0 + r) * D + d0 + q * 8) = *reinterpret_cast<const uint4*>(o8);
++    }
++    for (int r = tid; r < BM; r += NTH) {
++        if (m0 + r >= M) continue;
++        float sum = 0.0f;
++        for (int k = 0; k < 32; ++k) sum = __fadd_rn(sum, mixed_s[r * 33 + k]);
++        XSM[static_cast<size_t>(m0 + r) * dt + d0 / 32] = sum;
++    }
++}
++
+ }  // namespace hcn
+diff --git a/zig/src/core/contract/flashnext_tile_records.zig b/zig/src/core/contract/flashnext_tile_records.zig
+index 2074281..6b00df3 100644
+--- a/zig/src/core/contract/flashnext_tile_records.zig
++++ b/zig/src/core/contract/flashnext_tile_records.zig
+@@ -36,6 +36,7 @@ pub const cuda = [_]CudaRecord{
+     .{ .launch = .{ .name = "flashnext_hcn fn_hcn_down48", .symbol = "fn_hcn_down48", .image = "flashnext_hcn", .threads = 224, .dynamic = 84480, .opt_in = true }, .usage = .{ .{ .regs = 168, .static = 0, .bound = 224 }, .{ .regs = 168, .static = 0, .bound = 224 }, .{ .regs = 168, .static = 0, .bound = 224 }, .{ .regs = 157, .static = 0, .bound = 224 }, .{ .regs = 157, .static = 0, .bound = 224 } } },
+     .{ .launch = .{ .name = "flashnext_hcn fn_hcn_down96", .symbol = "fn_hcn_down96", .image = "flashnext_hcn", .threads = 448, .dynamic = 70656, .opt_in = true }, .usage = .{ .{ .regs = 128, .static = 0, .bound = 448 }, .{ .regs = 128, .static = 0, .bound = 448 }, .{ .regs = 128, .static = 0, .bound = 448 }, .{ .regs = 128, .static = 0, .bound = 448 }, .{ .regs = 128, .static = 0, .bound = 448 } } },
+     .{ .launch = .{ .name = "flashnext_hcn fn_hcn_up3", .symbol = "fn_hcn_up3", .image = "flashnext_hcn", .threads = 256, .dynamic = 43776 }, .usage = .{ .{ .regs = 126, .static = 0, .bound = 256 }, .{ .regs = 126, .static = 0, .bound = 256 }, .{ .regs = 126, .static = 0, .bound = 256 }, .{ .regs = 127, .static = 0, .bound = 256 }, .{ .regs = 127, .static = 0, .bound = 256 } } },
++    .{ .launch = .{ .name = "flashnext_hcn fn_hcn_up96", .symbol = "fn_hcn_up96", .image = "flashnext_hcn", .threads = 256, .dynamic = 30208 }, .usage = .{ .{ .regs = 119, .static = 0, .bound = 256 }, .{ .regs = 119, .static = 0, .bound = 256 }, .{ .regs = 119, .static = 0, .bound = 256 }, .{ .regs = 125, .static = 0, .bound = 256 }, .{ .regs = 125, .static = 0, .bound = 256 } } },
+     .{ .launch = .{ .name = "flashnext_hcn fn_hcn_up1", .symbol = "fn_hcn_up1", .image = "flashnext_hcn", .threads = 256, .dynamic = 14592 }, .usage = .{ .{ .regs = 117, .static = 0, .bound = 256 }, .{ .regs = 117, .static = 0, .bound = 256 }, .{ .regs = 117, .static = 0, .bound = 256 }, .{ .regs = 121, .static = 0, .bound = 256 }, .{ .regs = 121, .static = 0, .bound = 256 } } },
+     .{ .launch = .{ .name = "flashnext_hcn fn_hcn_down_act, cluster of 8", .symbol = "fn_hcn_down_act", .image = "flashnext_hcn", .threads = 128, .dynamic = 79616, .opt_in = true, .cluster = 8, .min_sm = 90 }, .usage = .{ .{ .regs = 48, .static = 0, .bound = 128 }, .{ .regs = 48, .static = 0, .bound = 128 }, .{ .regs = 48, .static = 0, .bound = 128 }, .{ .regs = 40, .static = 0, .bound = 128 }, .{ .regs = 40, .static = 0, .bound = 128 } } },
+ };
+diff --git a/zig/src/families/flashnext/cuda_tile_kernels.zig b/zig/src/families/flashnext/cuda_tile_kernels.zig
+index ef32fa5..f9c7553 100644
+--- a/zig/src/families/flashnext/cuda_tile_kernels.zig
++++ b/zig/src/families/flashnext/cuda_tile_kernels.zig
+@@ -16,14 +16,18 @@ pub const fexp_tile: usize = 64;
+ pub const cubin_fact_fold: [:0]const u8 = "_ZN4fact11fact_kernelILi64ELi128ELi2ELi4ELi3ELi2ELb0ELi2ELb1ELb1ELb1EEEvPK13__nv_bfloat16PKfPKjS3_S3_PvPfiiiiiii";
+ pub const fact_smem: u32 = 3 * (2 * 64 * 64 + 2 * 128 * 16 + 2 * 2 * 128 * 2 + 2 * 64 * 4);
+ /// The BF16 read-out's fused prompt tiles (flashnext_hcn.cu): the down on 48- or 96-row by 168-column CTAs, the up+mix
+-/// at mt 3. Each down tile's rows, threads and stages (hcn::DnShape), and its time a wave (a 6000's, 48-row tile 4).
++/// at 48 or 96 rows. Each down tile's rows, threads, stages (hcn::DnShape) and time a wave (a 6000's, 48-row tile 4).
+ pub const hcn_down_names = [_][:0]const u8{ "fn_hcn_down48", "fn_hcn_down96" };
+ pub const hcn_down_rows = [_]usize{ 48, 96 };
+ pub const hcn_down_threads = [_]u32{ 224, 448 };
+ const hcn_down_stages = [_]usize{ 3, 2 };
+ pub const hcn_down_cost = [_]usize{ 4, 7 };
+-pub const hcn_up_name: [:0]const u8 = "fn_hcn_up3";
+-pub const hcn_up_mt: usize = 3;
++/// The up+mix tiles (hcn::UpShape at mt 3, hcn::Up96), 256 threads each; tiles.pickUp takes the 96 from hcn_up96_from.
++pub const hcn_up_names = [_][:0]const u8{ "fn_hcn_up3", "fn_hcn_up96" };
++pub const hcn_up_rows = [_]usize{ 48, 96 };
++pub const hcn_up_threads: u32 = 256;
++/// The fewest rows on which the 96-row up+mix's fused read-out is no slower than the 48-row one's (a 6000's).
++pub const hcn_up96_from: usize = 256;
+ /// Decode rows' read-out (TF_FLASHNEXT_READOUT_DECODE): the down with act and gates in a cluster, the up+mix at mt 1.
+ pub const hcd_down_name: [:0]const u8 = "fn_hcn_down_act";
+ pub const hcn_up1_name: [:0]const u8 = "fn_hcn_up1";
+@@ -41,11 +45,19 @@ pub fn hcnDownSmem(i: usize) u32 {
+     return @intCast(hcn_down_stages[i] * (bm * 128 + 21 * 1024) + bm * 8 * 4);
+ }
+ 
++/// hcn::Up96's shared bytes: two stages of a half k-group's weights and act rows, then the rows' scales.
++pub const hcn_up96_smem: u32 = 2 * (8192 + 96 * 64) + 96 * 4 * 4;
++
+ /// hcn::UpShape's shared bytes at K = 320: the act rows (later the terms), the streams' columns and the rows' scales.
+ pub fn hcnUpSmem(mt: usize) u32 {
+     return @intCast(16 * mt * (640 + 256 + 16));
+ }
+ 
++/// Up tile `i`'s shared bytes: hcn::UpShape's at mt 3, then hcn::Up96's.
++pub fn hcnUpTileSmem(i: usize) u32 {
++    return if (i == 0) hcnUpSmem(3) else hcn_up96_smem;
++}
++
+ pub const TileKernels = struct {
+     fact_mod: cuda.Module,
+     fact: cuda.Function,
+@@ -55,7 +67,7 @@ pub const TileKernels = struct {
+     hcf_up: cuda.Function,
+     hcn_mod: cuda.Module,
+     hcn_down: [hcn_down_names.len]cuda.Function,
+-    hcn_up: cuda.Function,
++    hcn_up: [hcn_up_names.len]cuda.Function,
+     hcd_down: cuda.Function,
+     hcn_up1: cuda.Function,
+     /// The device's SMs, over which the fused read-out picks its down tile.
+@@ -90,8 +102,10 @@ pub const TileKernels = struct {
+             f.* = try k.hcn_mod.function(sym);
+             try f.allowDynamicShared(hcnDownSmem(i));
+         }
+-        k.hcn_up = try k.hcn_mod.function(hcn_up_name);
+-        try k.hcn_up.allowDynamicShared(hcnUpSmem(hcn_up_mt));
++        for (&k.hcn_up, hcn_up_names, 0..) |*f, sym, i| {
++            f.* = try k.hcn_mod.function(sym);
++            try f.allowDynamicShared(hcnUpTileSmem(i));
++        }
+         k.hcd_down = try k.hcn_mod.function(hcd_down_name);
+         try k.hcd_down.allowDynamicShared(hcd_down_smem);
+         k.hcn_up1 = try k.hcn_mod.function(hcn_up1_name);
+diff --git a/zig/src/families/flashnext/cuda_tiles.zig b/zig/src/families/flashnext/cuda_tiles.zig
+index 1a84cd5..b87bd35 100644
+--- a/zig/src/families/flashnext/cuda_tiles.zig
++++ b/zig/src/families/flashnext/cuda_tiles.zig
+@@ -128,14 +128,19 @@ pub fn fusedDown(f: cuda.Function, i: usize, stream: cuda.Stream, h: u64, pss: u
+     try cuda.launch.launch(f, .{ .grid = .{ .x = @intCast(grid) }, .block = .{ .x = tk.hcn_down_threads[i] }, .shared = tk.hcnDownSmem(i) }, stream, &a);
+ }
+ 
+-/// The fused up+mix over rows [0, n) on `f`: act times the BF16 up, gated onto the streams normed on chip, mixed.
+-pub fn fusedUpMix(f: cuda.Function, stream: cuda.Stream, act: u64, up: cuda.qmmf.Weight, h: u64, pss: u64, scale: u64, mixed: u64, xsm: u64, n: usize, e: f32) !void {
+-    const mt = tk.hcn_up_mt;
++/// The up tile for `n` rows: 48-row CTAs below tk.hcn_up96_from, where the 96-row tile leaves a 6000's SMs short.
++pub fn pickUp(n: usize) usize {
++    return @intFromBool(n >= tk.hcn_up96_from);
++}
++
++/// The fused up+mix over rows [0, n) on `f`, up tile `i`: act times the BF16 up, gated onto the streams normed, mixed.
++pub fn fusedUpMix(f: cuda.Function, i: usize, stream: cuda.Stream, act: u64, up: cuda.qmmf.Weight, h: u64, pss: u64, scale: u64, mixed: u64, xsm: u64, n: usize, e: f32) !void {
+     var b: cuda.Args = .{};
+     for ([_]u64{ act, up.codes, h, pss, scale, mixed, xsm }) |v| b.add(v);
+     for ([_]usize{ n, dims, dims / 256 }) |v| b.add(cint(v));
+     b.add(e);
+-    try cuda.launch.launch(f, .{ .grid = .{ .x = @intCast(cdiv(n, 16 * mt) * (dims / 32)) }, .block = .{ .x = 256 }, .shared = tk.hcnUpSmem(mt) }, stream, &b);
++    const grid = cdiv(n, tk.hcn_up_rows[i]) * (dims / 32);
++    try cuda.launch.launch(f, .{ .grid = .{ .x = @intCast(grid) }, .block = .{ .x = tk.hcn_up_threads }, .shared = tk.hcnUpTileSmem(i) }, stream, &b);
+ }
+ 
+ /// Rows [r0, r0 + n) of the BF16 read-out in three launches with the five launches' bytes; no normed rows in memory.
+@@ -151,7 +156,8 @@ pub fn readoutFused(tri: anytype, k: *const Kernels, stream: cuda.Stream, s: *Sc
+     const di = pickDown(n, k.tiles.sms);
+     try fusedDown(k.tiles.hcn_down[di], di, stream, h, pss, hc_w.scale.ptr, down, s.hc_part, n, eps);
+     try tri.hcReduceAct(s.hc_part, act, xs_act, inj, 1, n, streams, low, hc_w.n_down, hc_w.has_inj);
+-    try fusedUpMix(k.tiles.hcn_up, stream, act, up, h, pss, hc_w.scale.ptr, s.mixed + r0 * dims * 2, s.xsm + r0 * (dims / 32) * 4, n, eps);
++    const ui = pickUp(n);
++    try fusedUpMix(k.tiles.hcn_up[ui], ui, stream, act, up, h, pss, hc_w.scale.ptr, s.mixed + r0 * dims * 2, s.xsm + r0 * (dims / 32) * 4, n, eps);
+ }
+ 
+ test "fused read-out: the down tile is the one whose waves cost least" {
+@@ -163,6 +169,15 @@ test "fused read-out: the down tile is the one whose waves cost least" {
+     try std.testing.expectEqual(@as(usize, 96), tk.hcn_down_rows[pickDown(8192, 188)]);
+ }
+ 
++test "fused read-out: the up tile is 48 rows below hcn_up96_from and 96 from it" {
++    try std.testing.expectEqual(@as(usize, 48), tk.hcn_up_rows[pickUp(1)]);
++    try std.testing.expectEqual(@as(usize, 48), tk.hcn_up_rows[pickUp(193)]);
++    try std.testing.expectEqual(@as(usize, 48), tk.hcn_up_rows[pickUp(tk.hcn_up96_from - 1)]);
++    try std.testing.expectEqual(@as(usize, 96), tk.hcn_up_rows[pickUp(tk.hcn_up96_from)]);
++    try std.testing.expectEqual(@as(usize, 96), tk.hcn_up_rows[pickUp(512)]);
++    try std.testing.expectEqual(@as(usize, 96), tk.hcn_up_rows[pickUp(8192)]);
++}
++
+ /// The grouped experts on flashnext_fexp.cu's 64-pair tiles (expert_rows' bits), wn column blocks a CTA.
+ pub fn experts(stream: cuda.Stream, f: cuda.Function, wn: usize, x: u64, x_stride: usize, slot_n: usize, w: u64, kg: usize, nb: usize, plan: cuda.grouped.Plan, out: u64, n: usize, items: usize) !void {
+     var a = cuda.experts.Affine4Experts.argsOf(x, x_stride, slot_n, w, kg, nb, plan, out, n);
+diff --git a/zig/tests/cuda/contract_flashnext_hcn.zig b/zig/tests/cuda/contract_flashnext_hcn.zig
+index 5eb1c13..dd09cb7 100644
+--- a/zig/tests/cuda/contract_flashnext_hcn.zig
++++ b/zig/tests/cuda/contract_flashnext_hcn.zig
+@@ -27,11 +27,12 @@ pub const Entry = struct { name: []const u8, kind: Kind, di: usize = 1, fault: F
+ pub const entries = [_]Entry{
+     .{ .name = "cuda flashnext fn_hcn_down48 (normalize and fp32 down, 48 x 168 tiles, weights staged)", .kind = .down, .di = 0 },
+     .{ .name = "cuda flashnext fn_hcn_down96 (normalize and fp32 down, 96 x 168 tiles, weights staged)", .kind = .down, .di = 1 },
+-    .{ .name = "cuda flashnext fn_hcn_up3 (bf16 up, gates and the four-stream mix)", .kind = .up },
++    .{ .name = "cuda flashnext fn_hcn_up3 (bf16 up, gates and the four-stream mix, 48 x 32 tiles)", .kind = .up, .di = 0 },
++    .{ .name = "cuda flashnext fn_hcn_up96 (bf16 up, gates and the four-stream mix, 96 x 32 tiles, H prefetched)", .kind = .up },
+     .{ .name = "cuda flashnext fn_hcn_down_act (normalize, down in a cluster, act and gates, decode rows)", .kind = .decode_down },
+     .{ .name = "cuda flashnext fn_hcn_up1 (bf16 up, gates and the four-stream mix, decode rows)", .kind = .decode_up },
+     .{ .name = "control: fn_hcn_down48 rounding its normed rows toward zero", .kind = .down, .di = 0, .fault = .rz },
+-    .{ .name = "control: fn_hcn_up3 gating its up rows before their bf16 rounding", .kind = .up, .fault = .raw },
++    .{ .name = "control: fn_hcn_up96 gating its up rows before their bf16 rounding", .kind = .up, .fault = .raw },
+ };
+ 
+ fn noSums(_: c.Shape) usize {
+@@ -181,7 +182,7 @@ pub const Hcn = struct {
+             return tiles.decode.launchDown(self.t, s, self.h, self.pss, self.scale, self.w, per, o[0], o[1], o[2], m, 1);
+         }
+         if (self.entry.kind == .decode_up) return tiles.decode.launchUp(self.t, s, self.act, self.w, self.h, self.pss, self.scale, o[0], o[1], m);
+-        try tiles.fusedUpMix(self.ctl orelse self.t.hcn_up, s, self.act, self.w, self.h, self.pss, self.scale, o[0], o[1], m, eps);
++        try tiles.fusedUpMix(self.ctl orelse self.t.hcn_up[self.entry.di], self.entry.di, s, self.act, self.w, self.h, self.pss, self.scale, o[0], o[1], m, eps);
+     }
+ 
+     fn theirs(self: *Hcn, o: []const u64) !void {
+@@ -275,8 +276,8 @@ pub const Set = struct {
+         try set.lane.loadPrompt(gpu.d); // the engine's lane: qmmf's BF16 prompt tiles (TF_FLASHNEXT_PROMPT_BF16)
+         const rz = try set.ctl.function("tf_ctl_hcn_down48_rz");
+         try rz.allowDynamicShared(tk.hcnDownSmem(0));
+-        const raw = try set.ctl.function("tf_ctl_hcn_up3_raw");
+-        try raw.allowDynamicShared(tk.hcnUpSmem(tk.hcn_up_mt));
++        const raw = try set.ctl.function("tf_ctl_hcn_up96_raw");
++        try raw.allowDynamicShared(tk.hcn_up96_smem);
+         for (&set.items, entries) |*x, e| x.* = .{
+             .rig = .{ .gpu = gpu, .s = s },
+             .entry = e,
+diff --git a/zig/tests/cuda/flashnext_readout_fused.zig b/zig/tests/cuda/flashnext_readout_fused.zig
+index 9904577..9a66a6e 100644
+--- a/zig/tests/cuda/flashnext_readout_fused.zig
++++ b/zig/tests/cuda/flashnext_readout_fused.zig
+@@ -55,7 +55,8 @@ const Chain = struct {
+         const di = tiles.pickDown(c.rows, c.sms);
+         try tiles.fusedDown(c.t.hcn_down[di], di, s, c.h, c.pss, c.scale, c.wdown, c.part, c.rows, eps);
+         try c.g.hcReduceAct(s, c.part, c.act, c.xs, c.inj, 1, c.rows, streams, low, n_down, 1);
+-        try tiles.fusedUpMix(c.t.hcn_up, s, c.act, c.wup, c.h, c.pss, c.scale, c.mixed, c.xsm, c.rows, eps);
++        const ui = tiles.pickUp(c.rows);
++        try tiles.fusedUpMix(c.t.hcn_up[ui], ui, s, c.act, c.wup, c.h, c.pss, c.scale, c.mixed, c.xsm, c.rows, eps);
+     }
+ 
+     fn poison(c: *Chain) !void {
+@@ -160,7 +161,7 @@ pub fn run(gpu: check.Gpu) !void {
+             try c.fused();
+             try check.sameBytes("fused read-out", try c.outputs(a), want);
+         }
+-        check.pass("readout-fused: {d} rows, down tiles of {d}, {d} and {d} rows: every output byte equals the five launches'", .{ m, tk.hcn_down_rows[tiles.pickDown(m, 1)], tk.hcn_down_rows[tiles.pickDown(m, t.sms)], tk.hcn_down_rows[tiles.pickDown(m, 4096)] });
++        check.pass("readout-fused: {d} rows, down tiles of {d}, {d} and {d} rows, up tile of {d}: every output byte equals the five launches'", .{ m, tk.hcn_down_rows[tiles.pickDown(m, 1)], tk.hcn_down_rows[tiles.pickDown(m, t.sms)], tk.hcn_down_rows[tiles.pickDown(m, 4096)], tk.hcn_up_rows[tiles.pickUp(m)] });
+     }
+ 
+     c.sms = t.sms;
+-- 
+2.43.0
+

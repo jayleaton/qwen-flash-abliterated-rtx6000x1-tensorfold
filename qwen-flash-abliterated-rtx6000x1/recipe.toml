@@ -17,7 +17,7 @@ port = 8090
 rev = "49a083939974785c9b5ccdd899c7dd6e6ddd359c"
 testkit = ">=0.1,<1"
 
-# Upstream main plus twenty-one series, applied in order: patches/loader reads the shipped pack's ModelOpt config
+# Upstream main plus twenty-two series, applied in order: patches/loader reads the shipped pack's ModelOpt config
 # and fused BF16 MTP experts; patches/tp1 (to 0011) the one-GPU lanes, each series switch off by default
 # except TF_FLASHNEXT_KEPT; patches/re-pin reconciles the two series' own re-pin patches, which were each
 # written against its series alone and do not stack: it carries their union, every row the hash of this
@@ -62,11 +62,13 @@ testkit = ">=0.1,<1"
 # the PLE worker pool.
 # patches/hc-down runs the fused read-out's down on 48- and 96-row by 168-column tiles with H and its weights staged in
 # shared memory (fn_hcn_down2/3/4 read the weights from L2 for every 48 rows), always on and bit for bit.
+# patches/hc-up runs the read-out's up+mix on 96-row tiles from 256 rows, each warp mixing its slice's four streams in
+# registers with the next tiles' H prefetched to L2 (fn_hcn_up3 below 256 rows), always on and bit for bit.
 [engine.cuda]
 repo = "https://github.com/ashhart/TensorFold.git"
 rev = "1a3a10d9194c58decd228ce3084f1ccae885a26a"  # upstream main, 2026-11-26
-tree = "51a06d86950278176a7a28d24e0e54926ec446a6"
-series = ["patches/loader", "patches/tp1:0011", "patches/re-pin", "patches/disk", "patches/dynkv", "patches/precision", "patches/moe-rt4", "patches/hc-slot16", "patches/gdn-wy", "patches/moe-fp4", "patches/qsa-tc", "patches/dense-tma", "patches/attn-splitkv", "patches/gdn-v2", "patches/gdn-v3", "patches/parity", "patches/gdn-v31", "patches/hc-slot16-det", "patches/solo-pages", "patches/ple-stall", "patches/hc-down"]
+tree = "df94418a8e77daf04b29907f18644f0ff49b65e0"
+series = ["patches/loader", "patches/tp1:0011", "patches/re-pin", "patches/disk", "patches/dynkv", "patches/precision", "patches/moe-rt4", "patches/hc-slot16", "patches/gdn-wy", "patches/moe-fp4", "patches/qsa-tc", "patches/dense-tma", "patches/attn-splitkv", "patches/gdn-v2", "patches/gdn-v3", "patches/parity", "patches/gdn-v31", "patches/hc-slot16-det", "patches/solo-pages", "patches/ple-stall", "patches/hc-down", "patches/hc-up"]
 
 # vars are defaults that the environment overrides (NVCC=... GPU=... recipe prepare).
 # GPU is the -Dgpu target: sm_80, sm_86, sm_89, sm_110, sm_120, sm_121 or spark. CPU is the -Dcpu target: native
