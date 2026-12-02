@@ -504,7 +504,7 @@ gather. About 43 ms remain at layer 1: the gather's reads miss the page cache an
 `patches/hc-down` and `patches/hc-up` (always on, bit for bit) stage the read-out's tiles. The down runs 48/96 x 168
 (0.34 ms at 8K rows against 0.50-0.55 on a 6000; `moe-fp4` cold 8K +2.7%); the up+mix runs 96 x 32 from 256 rows, a warp
 mixing its slice's four streams in registers with H prefetched to L2 (0.37 against 0.50 ms; `moe-fp4` cold 2K / 8K / 32K
-+0.8 / +1.3 / +1.1%). Decode, hashes, parity, eval and soaks as main; a GB10 +3.6% and ~+1.5% cold 8K.
++0.8 / +1.3 / +2.2%). Decode, hashes, parity, eval and soaks as main; a GB10 +3.6% and ~+1.5% cold 8K.
 
 ## The `moe-fp4` profile
 
